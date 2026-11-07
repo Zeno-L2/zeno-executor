@@ -131,6 +131,10 @@ func (p *Plugin) prepareModule(deployer types.Address, preCodeHash types.Hash) (
 		return types.Hash{}, nil, false, fmt.Errorf("wasm: prepare module: memoize instrumented module for code hash %x: %w", derivedHash, err)
 	}
 
+	if _, err := p.storeShape(derivedHash, instrumented); err != nil {
+		return types.Hash{}, nil, false, fmt.Errorf("wasm: prepare module: memoize module shape for code hash %x: %w", derivedHash, err)
+	}
+
 	return derivedHash, record.Metadata, true, nil
 }
 

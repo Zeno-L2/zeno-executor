@@ -3,6 +3,8 @@ package engine
 import (
 	"errors"
 	"fmt"
+
+	"github.com/Zeno-L2/zeno-executor/domain"
 )
 
 // OutcomeKind is the deterministic classification Run assigns to one
@@ -35,6 +37,10 @@ type Outcome struct {
 	// It is a copy because it outlives the instance: the module instance, and its memory with
 	// it, is torn down before Run returns.
 	ResultBlob []byte
+	// Witnessed is every derived path a storage_len or storage_read of this run paid
+	// WitnessKeyCost for. It is set on every Outcome Run returns without error, empty when no
+	// host call ran; settle reads it for Returned only.
+	Witnessed map[domain.Path]struct{}
 }
 
 // abortError is the typed abort a contract raises by calling env.abort; classify maps it to

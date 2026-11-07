@@ -264,10 +264,15 @@ func (s *Session) applyReceipt(args codec.InputArgs, sender types.Address) (any,
 }
 
 // reserveGas refuses a plasmaLimit above the session's remaining gas
-// budget. A session without a budget accepts any plasmaLimit.
+// budget, and in a budgeted session above wasm.MaxInputGas, the ceiling
+// the plugin halts on. A session without a budget accepts any
+// plasmaLimit.
 func (s *Session) reserveGas(plasmaLimit uint64) *execError {
 	if s.budgeted && plasmaLimit > s.gasLeft {
 		return &execError{"bad_command", fmt.Sprintf("plasmaLimit %d exceeds the %d gas left in this session's budget; lower plasmaLimit, or use zeno-exec run for a larger one", plasmaLimit, s.gasLeft)}
+	}
+	if s.budgeted && plasmaLimit > wasm.MaxInputGas {
+		return &execError{"bad_command", fmt.Sprintf("plasmaLimit %d exceeds MaxInputGas %d, the most one call can use", plasmaLimit, uint64(wasm.MaxInputGas))}
 	}
 	return nil
 }

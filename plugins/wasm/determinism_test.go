@@ -147,15 +147,23 @@ func seedCodeStore(t *testing.T, p *Plugin, vec vectorJSON, warmInstrumented boo
 		if err := p.store.put(entryInstrumentedModule, key, instrumented); err != nil {
 			t.Fatalf("seedCodeStore: %s: put instrumented: %v", vec.ID, err)
 		}
+		if _, err := p.storeShape(instrumentedCodeHash, instrumented); err != nil {
+			t.Fatalf("seedCodeStore: %s: put shape: %v", vec.ID, err)
+		}
 	} else {
 		if err := p.store.delete(entryInstrumentedModule, key); err != nil {
 			t.Fatalf("seedCodeStore: %s: delete instrumented: %v", vec.ID, err)
 		}
+		if err := p.store.delete(entryModuleShape, key); err != nil {
+			t.Fatalf("seedCodeStore: %s: delete shape: %v", vec.ID, err)
+		}
 	}
-	if _, ok, err := p.store.get(entryInstrumentedModule, key); err != nil {
-		t.Fatalf("seedCodeStore: %s: get instrumented: %v", vec.ID, err)
-	} else if ok != warmInstrumented {
-		t.Fatalf("seedCodeStore: %s: instrumented tier present = %v, want %v", vec.ID, ok, warmInstrumented)
+	for _, kind := range []entryKind{entryInstrumentedModule, entryModuleShape} {
+		if _, ok, err := p.store.get(kind, key); err != nil {
+			t.Fatalf("seedCodeStore: %s: get kind %d: %v", vec.ID, kind, err)
+		} else if ok != warmInstrumented {
+			t.Fatalf("seedCodeStore: %s: kind %d present = %v, want %v", vec.ID, kind, ok, warmInstrumented)
+		}
 	}
 }
 
@@ -268,14 +276,18 @@ func runVector(t *testing.T, p *Plugin, vec vectorJSON, coldCache bool) runOutco
 			}
 			defer pe.Close()
 		}
-		result, err := pe.Run(
-			engine.HostContext{State: probeAcc, ContractID: mustHash(t, vec.Receipt.ContractID)},
-			mustHash(t, vec.InstrumentedCodeHash), instrumented, mustHex(t, vec.InputFrameHex), *vec.Input.PlasmaLimit)
-		if err != nil {
-			t.Fatalf("runVector: %s: probe engine.Run: %v", vec.ID, err)
-		}
-		if result.Kind == engine.Returned && result.Ret >= 0 {
-			out.ContractEffectsBlob = hex.EncodeToString(result.ResultBlob)
+		// A budget below the load charge never reaches the engine, so no blob exists.
+		loadCost := loadCostOf(t, raw)
+		if limit := *vec.Input.PlasmaLimit; limit >= loadCost {
+			result, err := pe.Run(
+				engine.HostContext{State: probeAcc, ContractID: mustHash(t, vec.Receipt.ContractID)},
+				mustHash(t, vec.InstrumentedCodeHash), instrumented, mustHex(t, vec.InputFrameHex), limit-loadCost)
+			if err != nil {
+				t.Fatalf("runVector: %s: probe engine.Run: %v", vec.ID, err)
+			}
+			if result.Kind == engine.Returned && result.Ret >= 0 {
+				out.ContractEffectsBlob = hex.EncodeToString(result.ResultBlob)
+			}
 		}
 	}
 

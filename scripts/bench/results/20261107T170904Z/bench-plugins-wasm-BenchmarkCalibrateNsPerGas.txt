@@ -1,0 +1,46 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Zeno-L2/zeno-executor/plugins/wasm
+cpu: Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1189	    886050 ns/op	    131074 gas/op	         6.760 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1320	    875661 ns/op	    131074 gas/op	         6.681 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1294	    872265 ns/op	    131074 gas/op	         6.655 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1232	    888362 ns/op	    131074 gas/op	         6.778 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1280	    871577 ns/op	    131074 gas/op	         6.649 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1267	    863980 ns/op	    131074 gas/op	         6.592 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1336	    880794 ns/op	    131074 gas/op	         6.720 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1280	    896168 ns/op	    131074 gas/op	         6.837 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1209	    871880 ns/op	    131074 gas/op	         6.652 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-1-2         	    1300	    869811 ns/op	    131074 gas/op	         6.636 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1225	    925229 ns/op	    262146 gas/op	         3.529 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1164	    937431 ns/op	    262146 gas/op	         3.576 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1204	    948712 ns/op	    262146 gas/op	         3.619 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1290	    927695 ns/op	    262146 gas/op	         3.539 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1192	    951921 ns/op	    262146 gas/op	         3.631 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1215	    937492 ns/op	    262146 gas/op	         3.576 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1215	    966386 ns/op	    262146 gas/op	         3.686 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1206	    933309 ns/op	    262146 gas/op	         3.560 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1208	    952443 ns/op	    262146 gas/op	         3.633 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-2-2         	    1183	    963386 ns/op	    262146 gas/op	         3.675 ns/gas	   74416 B/op	      57 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1218	    977200 ns/op	    262146 gas/op	         3.728 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1156	    981312 ns/op	    262146 gas/op	         3.743 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1158	    988664 ns/op	    262146 gas/op	         3.771 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1207	    994649 ns/op	    262146 gas/op	         3.794 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1245	    977410 ns/op	    262146 gas/op	         3.728 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1075	    999312 ns/op	    262146 gas/op	         3.812 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1207	    986554 ns/op	    262146 gas/op	         3.763 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1262	    965009 ns/op	    262146 gas/op	         3.681 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1172	    973190 ns/op	    262146 gas/op	         3.712 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-5-2         	    1240	    960914 ns/op	    262146 gas/op	         3.666 ns/gas	   74360 B/op	      56 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      70	  16484156 ns/op	   2654210 gas/op	         6.211 ns/gas	 3220288 B/op	  131133 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      67	  16533422 ns/op	   2654210 gas/op	         6.229 ns/gas	 3220288 B/op	  131133 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      66	  16505487 ns/op	   2654210 gas/op	         6.219 ns/gas	 3220288 B/op	  131133 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      66	  16597806 ns/op	   2654210 gas/op	         6.253 ns/gas	 3220288 B/op	  131133 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      72	  16565927 ns/op	   2654210 gas/op	         6.241 ns/gas	 3220288 B/op	  131133 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      67	  16441412 ns/op	   2654210 gas/op	         6.194 ns/gas	 3220288 B/op	  131133 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      60	  16681097 ns/op	   2654210 gas/op	         6.285 ns/gas	 3220288 B/op	  131133 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      67	  16711237 ns/op	   2654210 gas/op	         6.296 ns/gas	 3220288 B/op	  131133 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      69	  16506646 ns/op	   2654210 gas/op	         6.219 ns/gas	 3220288 B/op	  131133 allocs/op
+BenchmarkCalibrateNsPerGas/cost-10-2        	      69	  16777527 ns/op	   2654210 gas/op	         6.321 ns/gas	 3220288 B/op	  131133 allocs/op
+PASS
+ok  	github.com/Zeno-L2/zeno-executor/plugins/wasm	50.314s

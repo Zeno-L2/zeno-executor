@@ -12,7 +12,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 )
 
-// entryKind partitions the code store's flat key space into its five
+// entryKind partitions the code store's flat key space into its six
 // entry shapes. Kind and key together identify a stored value.
 type entryKind uint8
 
@@ -36,6 +36,10 @@ const (
 	// is encodeConsumedDeploy's. Written by DecodeInput on kind 4/5 and deleted by the next
 	// kind 2 of the pair; read by Prune and Rewind.
 	entryConsumedDeploy
+	// entryModuleShape holds encodeShape of the instrumented module's Shape, keyed by CodeHash.
+	// Written by Apply on kind 4/5 and on a kind-0/1 call that finds it absent; read by Apply
+	// on kinds 0/1.
+	entryModuleShape
 )
 
 func (k entryKind) dirName() string {
@@ -50,6 +54,8 @@ func (k entryKind) dirName() string {
 		return "instrumented"
 	case entryConsumedDeploy:
 		return "consumed-deploy"
+	case entryModuleShape:
+		return "module-shape"
 	default:
 		panic(fmt.Sprintf("wasm: code store: unknown entry kind %d", k))
 	}
@@ -76,7 +82,7 @@ var (
 	_ codeTier = (*memTier)(nil)
 )
 
-var allEntryKinds = []entryKind{entryDeployChunk, entryPendingRecord, entryAssembledModule, entryInstrumentedModule, entryConsumedDeploy}
+var allEntryKinds = []entryKind{entryDeployChunk, entryPendingRecord, entryAssembledModule, entryInstrumentedModule, entryConsumedDeploy, entryModuleShape}
 
 // codeStore is the local, non-consensus, checksummed disk tier that
 // Apply and DecodeInput read and memoize into. There is no in-memory
@@ -316,6 +322,10 @@ func (m *memTier) drop(h types.Hash) {
 }
 
 func (m *memTier) get(kind entryKind, key []byte) (value []byte, ok bool, err error) {
+	// A simulation derives the shape from the module it loads, so the entry is always absent.
+	if kind == entryModuleShape {
+		return nil, false, nil
+	}
 	if kind != entryInstrumentedModule && kind != entryAssembledModule {
 		return nil, false, refusedInSimulate("get", kind)
 	}
@@ -342,6 +352,9 @@ func (m *memTier) get(kind entryKind, key []byte) (value []byte, ok bool, err er
 }
 
 func (m *memTier) put(kind entryKind, key, value []byte) error {
+	if kind == entryModuleShape {
+		return nil
+	}
 	if kind != entryInstrumentedModule {
 		return refusedInSimulate("put", kind)
 	}

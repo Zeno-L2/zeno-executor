@@ -1,0 +1,76 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Zeno-L2/zeno-executor/plugins/wasm
+cpu: Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+BenchmarkInstantiateAtCaps/globals-2         	   13297	     89952 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/globals-2         	   13306	     89513 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/globals-2         	   13297	     88644 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/globals-2         	   13220	     93276 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/globals-2         	   13150	     91722 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/globals-2         	   13147	     90318 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/globals-2         	   13126	     89427 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/globals-2         	   13418	     90092 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/globals-2         	   13203	     88485 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/globals-2         	   13264	     89713 ns/op	         0 gas/op	   66856 B/op	    1060 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    5884	    174342 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    6226	    172730 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    5889	    175869 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    6213	    173901 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    6612	    173521 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    5962	    174724 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    6006	    173957 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    6134	    175065 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    6034	    175027 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/functions-2       	    6484	    174035 ns/op	         0 gas/op	  278360 B/op	      36 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   22494	     54370 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   22261	     53680 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   21338	     54581 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   21553	     53533 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   22713	     54666 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   21828	     53321 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   22134	     54818 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   22334	     53459 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   22374	     54459 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/data-segments-2   	   22335	     54031 ns/op	         0 gas/op	   35512 B/op	      37 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   11416	    108741 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   10000	    110814 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   10982	    115049 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   10760	    107491 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   10788	    110385 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   10000	    137985 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   11110	    108206 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   10903	    105240 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   11223	    110553 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/element-entries-2 	   11114	    109996 ns/op	         0 gas/op	   73936 B/op	      40 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   35590	     34937 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   34394	     34883 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   34406	     34271 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   34557	     33743 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   35424	     34041 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   35692	     34115 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   35628	     33600 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   34594	     33732 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   35162	     33965 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/table-entries-2   	   35896	     34309 ns/op	         0 gas/op	   90272 B/op	      39 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2646	    406432 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2620	    403963 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2794	    399977 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2796	    403890 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2811	    405300 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2978	    401321 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2634	    404539 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2534	    452397 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2660	    400139 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/all-2             	    2919	    410959 ns/op	         0 gas/op	  446304 B/op	    1065 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   28599	     41089 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   29114	     41393 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   28716	     41242 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   29828	     39880 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   29856	     40266 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   29034	     40261 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   29052	     41175 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   28497	     41190 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   28942	     41117 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+BenchmarkInstantiateAtCaps/data-bytes-2      	   29144	     39984 ns/op	      1002 gas/op	   74456 B/op	      57 allocs/op
+PASS
+ok  	github.com/Zeno-L2/zeno-executor/plugins/wasm	112.706s

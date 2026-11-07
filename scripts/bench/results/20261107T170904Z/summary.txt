@@ -1,0 +1,42 @@
+BenchmarkAbsentKeyWitness/leaves=1000-2 [ns/op]                                            median   104641.500  n=10  min 104167.000 max 106316.000
+BenchmarkAbsentKeyWitness/leaves=100000-2 [ns/op]                                          median   103180.500  n=10  min 102228.000 max 118069.000
+BenchmarkAbsentKeyWitness/leaves=1000000-2 [ns/op]                                         median    99602.000  n=10  min 98745.000 max 100179.000
+BenchmarkCalibrateNsPerGas/cost-1-2                                                        median        6.668  n=10  min 6.592 max 6.837
+BenchmarkCalibrateNsPerGas/cost-10-2                                                       median        6.235  n=10  min 6.194 max 6.321
+BenchmarkCalibrateNsPerGas/cost-2-2                                                        median        3.598  n=10  min 3.529 max 3.686
+BenchmarkCalibrateNsPerGas/cost-5-2                                                        median        3.736  n=10  min 3.666 max 3.812
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2 [ns/op]                                  median  7493825.000  n=10  min 7455971.000 max 9272789.000
+BenchmarkCompileMissAtBound/many-functions-2 [ns/op]                                       median 23799077.500  n=10  min 23454285.000 max 31409824.000
+BenchmarkCompileMissAtBound/unreachable-chain-2 [ns/op]                                    median 22228804.500  n=10  min 21867564.000 max 22666455.000
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2                                    median        6.709  n=10  min 6.580 max 7.414
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2                                    median        6.723  n=10  min 6.551 max 7.001
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2                           median        6.651  n=10  min 6.551 max 6.950
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2                           median        6.617  n=10  min 6.495 max 7.118
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                                  median        6.597  n=10  min 6.402 max 7.677
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                                  median        6.585  n=10  min 6.490 max 6.901
+BenchmarkInstantiateAtCaps/all-2 [ns/op]                                                   median   404251.000  n=10  min 399977.000 max 452397.000
+BenchmarkInstantiateAtCaps/data-bytes-2 [ns/op]                                            median    41103.000  n=10  min 39880.000 max 41393.000
+BenchmarkInstantiateAtCaps/data-segments-2 [ns/op]                                         median    54200.500  n=10  min 53321.000 max 54818.000
+BenchmarkInstantiateAtCaps/element-entries-2 [ns/op]                                       median   110190.500  n=10  min 105240.000 max 137985.000
+BenchmarkInstantiateAtCaps/functions-2 [ns/op]                                             median   174188.500  n=10  min 172730.000 max 175869.000
+BenchmarkInstantiateAtCaps/globals-2 [ns/op]                                               median    89832.500  n=10  min 88485.000 max 93276.000
+BenchmarkInstantiateAtCaps/table-entries-2 [ns/op]                                         median    34078.000  n=10  min 33600.000 max 34937.000
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2                                                  median        2.073  n=10  min 2.037 max 2.100
+BenchmarkLocalsLoopAtBudget/budget-100k-2                                                  median        5.043  n=10  min 4.863 max 5.149
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2                                                  median        2.133  n=10  min 2.040 max 2.398
+BenchmarkLocalsZeroing/deep-i64-8191-2                                                     median        3.909  n=10  min 3.807 max 4.126
+BenchmarkLocalsZeroing/flat-0-2                                                            median        6.873  n=10  min 6.763 max 7.034
+BenchmarkLocalsZeroing/flat-i32-1024-2                                                     median        2.247  n=10  min 2.230 max 2.298
+BenchmarkLocalsZeroing/flat-i32-64-2                                                       median        3.901  n=10  min 3.829 max 3.997
+BenchmarkLocalsZeroing/flat-i32-8192-2                                                     median        2.083  n=10  min 2.042 max 2.119
+BenchmarkLocalsZeroing/flat-i64-1024-2                                                     median        2.282  n=10  min 2.237 max 2.334
+BenchmarkLocalsZeroing/flat-i64-64-2                                                       median        3.958  n=10  min 3.807 max 4.060
+BenchmarkLocalsZeroing/flat-i64-8192-2                                                     median        2.101  n=10  min 2.060 max 2.674
+BenchmarkLocalsZeroing/wide-i64-8192-2                                                     median        4.483  n=10  min 4.359 max 4.596
+BenchmarkPresentKeyWitness/leaves=1000-2 [ns/op]                                           median     3289.500  n=10  min 3176.000 max 3870.000
+BenchmarkPresentKeyWitness/leaves=100000-2 [ns/op]                                         median     4978.000  n=10  min 4909.000 max 5133.000
+BenchmarkPresentKeyWitness/leaves=1000000-2 [ns/op]                                        median     6277.500  n=10  min 6027.000 max 8197.000
+BenchmarkResultBlobAtBound/min-entries-2 [ns/op]                                           median  4934584.000  n=10  min 4863747.000 max 4986552.000
+BenchmarkResultBlobAtTrueBound/min-entries-2 [ns/op]                                       median  4946969.000  n=10  min 4816915.000 max 4992950.000
+BenchmarkWithdrawals-2 [ns/op]                                                             median  9675140.000  n=10  min 9619820.000 max 11938480.000
+cpu steal: avg 0.00%  max 1%  over 1287 samples

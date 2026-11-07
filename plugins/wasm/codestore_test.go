@@ -317,6 +317,19 @@ func TestMemTierErrors(t *testing.T) {
 	}
 }
 
+func TestMemTierShapeAlwaysAbsent(t *testing.T) {
+	m := newMemTier(noFetch, 100, 4)
+	if err := m.put(entryModuleShape, hashKey(1), []byte{1}); err != nil {
+		t.Fatalf("put shape: %v", err)
+	}
+	if v, ok, err := m.get(entryModuleShape, hashKey(1)); err != nil || ok || v != nil {
+		t.Fatalf("get shape = %v, %v, %v, want absent", v, ok, err)
+	}
+	if len(m.mods) != 0 || m.bytes != 0 {
+		t.Errorf("shape put stored something: %s", memTierState(m))
+	}
+}
+
 func TestMemTierAssembledNotKept(t *testing.T) {
 	calls := 0
 	m := newMemTier(func(types.Hash) ([]byte, bool, error) { calls++; return []byte{1}, true, nil }, 8, 4)

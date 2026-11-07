@@ -12,6 +12,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/types"
 
+	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/module"
 )
 
@@ -140,9 +141,9 @@ func (e *Engine) rebuild(ctx context.Context) error {
 // plugins/wasm caller is the trust boundary and should be reviewed
 // against this precondition.
 //
-// gasBudget is the whole plasma_limit. Run applies the pre-execution initial-memory charge
-// itself, because it is the only code positioned to know the module's declared page count; a
-// caller must not subtract that charge a second time.
+// gasBudget is the budget left after the caller's pre-load charge. Run applies the
+// pre-execution initial-memory charge itself, because it is the only code positioned to know
+// the module's declared page count; a caller must not subtract that charge a second time.
 //
 // Run takes no context.Context: it builds its own context.Background()-derived one. A
 // caller-supplied cancellable context would make execution wall-clock dependent, i.e.
@@ -155,6 +156,7 @@ func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	hc.witnessed = make(map[domain.Path]struct{})
 	ctx := withHostContext(context.Background(), hc)
 
 	budget := gasBudget
@@ -191,7 +193,7 @@ func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []
 	// have moved it.
 	memCost := module.InitialMemoryCost(memDef.Min())
 	if budget < memCost {
-		return Outcome{Kind: OutOfGas, GasUsed: budget}, nil
+		return Outcome{Kind: OutOfGas, GasUsed: budget, Witnessed: hc.witnessed}, nil
 	}
 
 	mod, err := e.rt.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithName("").WithStartFunctions())
@@ -218,7 +220,7 @@ func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []
 		// The frame does not fit declared memory, which is a
 		// RUNTIME_FAULT. Nothing ran, so the only charge paid is the
 		// initial-memory one -- exactly the metered gas.
-		return Outcome{Kind: Trapped, GasUsed: memCost}, nil
+		return Outcome{Kind: Trapped, GasUsed: memCost, Witnessed: hc.witnessed}, nil
 	}
 
 	run := mod.ExportedFunction("run")
@@ -247,7 +249,7 @@ func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []
 		gasUsed = budget - uint64(gas)
 	}
 
-	out := Outcome{Kind: classify(callErr, gas), GasUsed: gasUsed}
+	out := Outcome{Kind: classify(callErr, gas), GasUsed: gasUsed, Witnessed: hc.witnessed}
 	switch out.Kind {
 	case Aborted:
 		var abortErr *abortError

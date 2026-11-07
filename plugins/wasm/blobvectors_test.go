@@ -75,25 +75,25 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 	}
 	maxKeyWrite := codec.LocalStateDiffEntry{LocalKey: bytes.Repeat([]byte("k"), codec.MaxStateKeySize), Value: []byte{0x01}}
 
-	specs = append(specs, orderVector(nextIndex(), "CV-ATTR-1",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ATTR-1",
 		"an event whose contract_id is another contract: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.Events = []codec.Event{{ContractID: repeatedHash(0x44), InputIndex: idx, EventIndex: 0, Data: []byte("evt")}}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ATTR-2",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ATTR-2",
 		"an L2 delivery whose source_contract is another, non-zero contract: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.Outbox = []codec.OutboxMessage{foreignSource(minimalDelivery(idx, 0), repeatedHash(0x44))}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ATTR-3",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ATTR-3",
 		"a capped withdrawal whose source_contract is bytes32(0), the runtime's refund marker, which a contract cannot emit: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, capsOfOne(),
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.Outbox = []codec.OutboxMessage{foreignSource(withdrawal(idx, 0, testAsset(), 1), types.Hash{})}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-1",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-1",
 		"a blob whose executionresult_version is 2: an unknown version is rejected, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -103,7 +103,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-2",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-2",
 		"an event whose input_index is not the executing input's: the decoder rejects it (§27.1a), so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -113,7 +113,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-3",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-3",
 		"an outbox message whose input_index is not the executing input's: the decoder rejects it (§27.1a), so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -123,7 +123,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-4",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-4",
 		"one trailing byte after claimed_deposit: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -132,7 +132,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return append(b, 0x00)
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-5",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-5",
 		"a blob that ends after ReturnData, omitting claimed_deposit: the field never defaults to 0, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -141,7 +141,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b[:len(b)-32]
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-6",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-6",
 		"a ReturnData length prefix one above the bytes present: the prefix is never repaired, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -151,7 +151,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-7",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-7",
 		"an outbox message of kind 2: only kinds 0 and 1 exist, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -161,7 +161,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-8",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-8",
 		"a zero-amount withdrawal naming a non-canonical AssetID whose only non-zero byte in [0:22] is byte 21, the last byte that must be zero: the decoder rejects it, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, capsOfOne(),
 		func(idx uint64) []byte {
@@ -188,7 +188,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 		})
 	}
 
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-10",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-10",
 		"two events with event_index 0 and 2: the gap is rejected, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -198,7 +198,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-11",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-11",
 		"two outbox messages with outbox_index 0 and 2: the gap is rejected, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -208,7 +208,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-1",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-1",
 		"a StateDiff local key of MaxStateKeySize + 1 bytes: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, seeded(), nil,
 		func(idx uint64) []byte {
@@ -219,13 +219,13 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-2",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-2",
 		"a StateDiff local key of exactly MaxStateKeySize bytes is accepted",
 		codec.StatusSuccess, callPlasmaLimit, seeded(), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{maxKeyWrite}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-3",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-3",
 		"a StateDiff value of MaxStateValueSize + 1 bytes, every byte present: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, seeded(), nil,
 		func(idx uint64) []byte {
@@ -236,7 +236,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-4",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-4",
 		"MaxEventsPerExecution + 1 events: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -247,13 +247,13 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-5",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-5",
 		"exactly MaxEventsPerExecution events are accepted",
 		codec.StatusSuccess, callPlasmaLimit, nil, nil,
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.Events = events64(idx)
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-6",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-6",
 		"an event with MaxTopicsPerEvent + 1 topics: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -265,13 +265,13 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-7",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-7",
 		"an event with exactly MaxTopicsPerEvent topics is accepted",
 		codec.StatusSuccess, callPlasmaLimit, nil, nil,
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.Events = []codec.Event{topicEvent(idx)}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-8",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-8",
 		"an event with MaxEventDataSize + 1 data bytes: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -282,13 +282,13 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-9",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-9",
 		"an event with exactly MaxEventDataSize data bytes is accepted",
 		codec.StatusSuccess, callPlasmaLimit, nil, nil,
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.Events = []codec.Event{dataEvent(idx)}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-10",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-10",
 		"an L2 delivery with a payload of MaxOutboxPayloadSize + 1 bytes: RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -299,13 +299,13 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-11",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-11",
 		"an L2 delivery with a payload of exactly MaxOutboxPayloadSize bytes is accepted",
 		codec.StatusSuccess, callPlasmaLimit, nil, nil,
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.Outbox = []codec.OutboxMessage{payloadDelivery(idx)}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-12",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-12",
 		"a blob with MaxOutboxPerExecution + 1 messages: the ExecutionResult's refund slot does not widen a contract's own bound, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -320,13 +320,13 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-LIMIT-13",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-LIMIT-13",
 		"a StateDiff value of exactly MaxStateValueSize bytes is accepted",
 		codec.StatusSuccess, callPlasmaLimit, seeded(), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{{LocalKey: []byte("v"), Value: bytes.Repeat([]byte{0xAB}, codec.MaxStateValueSize)}}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-12",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-12",
 		"a blob whose executionresult_version is 0: only version 1 is known, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -336,7 +336,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-13",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-13",
 		"a lone event with event_index 1: event indices start at 0, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -346,7 +346,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-14",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-14",
 		"a lone outbox message with outbox_index 1: outbox indices start at 0, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -356,7 +356,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-15",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-15",
 		"an outbox message of kind 2 followed by an L1_WITHDRAWAL body: only kinds 0 and 1 exist, and kind 2 is never read as a withdrawal, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, capsOfOne(),
 		func(idx uint64) []byte {
@@ -366,7 +366,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-16",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-16",
 		"an Events count prefix of 2 with one event present: the count is never treated as an upper bound, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -387,7 +387,7 @@ func blobOrderVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 
 	var specs []vectorSpec
 
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-17",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-17",
 		"a zero-amount withdrawal naming a non-canonical AssetID whose only non-zero byte in [0:22] is byte 0, the first byte that must be zero: the decoder rejects it, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, capsOfOne(),
 		func(idx uint64) []byte {
@@ -397,7 +397,7 @@ func blobOrderVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-18",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-18",
 		"three events with event_index 0, 2 and 1: the list is a gap-free permutation but not ascending, so the decoder rejects it, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -408,7 +408,7 @@ func blobOrderVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 				return b
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-DECODE-19",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-19",
 		"three outbox messages with outbox_index 0, 2 and 1: the list is a gap-free permutation but not ascending, so the decoder rejects it, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {

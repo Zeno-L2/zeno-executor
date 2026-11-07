@@ -1,0 +1,36 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Zeno-L2/zeno-executor/plugins/wasm
+cpu: Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2425	    504076 ns/op	    100000 gas/op	         5.041 ns/gas	  334799 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2107	    504573 ns/op	    100000 gas/op	         5.046 ns/gas	  334799 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2326	    492167 ns/op	    100000 gas/op	         4.922 ns/gas	  334797 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2062	    510742 ns/op	    100000 gas/op	         5.107 ns/gas	  334795 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2590	    497288 ns/op	    100000 gas/op	         4.973 ns/gas	  334796 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2234	    511558 ns/op	    100000 gas/op	         5.116 ns/gas	  334795 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2436	    493766 ns/op	    100000 gas/op	         4.938 ns/gas	  334793 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2235	    514859 ns/op	    100000 gas/op	         5.149 ns/gas	  334793 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2211	    507706 ns/op	    100000 gas/op	         5.077 ns/gas	  334799 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/budget-100k-2         	    2067	    486281 ns/op	    100000 gas/op	         4.863 ns/gas	  334787 B/op	     114 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      48	  21565421 ns/op	  10000000 gas/op	         2.157 ns/gas	  406940 B/op	    3119 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      48	  21369302 ns/op	  10000000 gas/op	         2.137 ns/gas	  406963 B/op	    3120 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      58	  23980501 ns/op	  10000000 gas/op	         2.398 ns/gas	  406941 B/op	    3119 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      56	  21968815 ns/op	  10000000 gas/op	         2.197 ns/gas	  406924 B/op	    3119 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      51	  22345627 ns/op	  10000000 gas/op	         2.235 ns/gas	  406956 B/op	    3120 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      55	  20755017 ns/op	  10000000 gas/op	         2.076 ns/gas	  406984 B/op	    3120 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      56	  21022160 ns/op	  10000000 gas/op	         2.102 ns/gas	  406949 B/op	    3119 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      49	  21294561 ns/op	  10000000 gas/op	         2.129 ns/gas	  406961 B/op	    3120 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      55	  21279926 ns/op	  10000000 gas/op	         2.128 ns/gas	  406962 B/op	    3120 allocs/op
+BenchmarkLocalsLoopAtBudget/plasmaLimit-2         	      57	  20404963 ns/op	  10000000 gas/op	         2.040 ns/gas	  406918 B/op	    3119 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 203729545 ns/op	 100000000 gas/op	         2.037 ns/gas	 1063120 B/op	   30452 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 206597463 ns/op	 100000000 gas/op	         2.066 ns/gas	 1063216 B/op	   30453 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 204473086 ns/op	 100000000 gas/op	         2.045 ns/gas	 1063030 B/op	   30451 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 209975050 ns/op	 100000000 gas/op	         2.100 ns/gas	 1063116 B/op	   30452 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 204969222 ns/op	 100000000 gas/op	         2.050 ns/gas	 1063030 B/op	   30451 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 206032203 ns/op	 100000000 gas/op	         2.060 ns/gas	 1062937 B/op	   30450 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 208277002 ns/op	 100000000 gas/op	         2.083 ns/gas	 1063209 B/op	   30453 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 208905666 ns/op	 100000000 gas/op	         2.089 ns/gas	 1063209 B/op	   30453 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 207955303 ns/op	 100000000 gas/op	         2.080 ns/gas	 1062974 B/op	   30451 allocs/op
+BenchmarkLocalsLoopAtBudget/MaxInputGas-2         	       5	 208972758 ns/op	 100000000 gas/op	         2.090 ns/gas	 1063123 B/op	   30452 allocs/op
+PASS
+ok  	github.com/Zeno-L2/zeno-executor/plugins/wasm	47.265s

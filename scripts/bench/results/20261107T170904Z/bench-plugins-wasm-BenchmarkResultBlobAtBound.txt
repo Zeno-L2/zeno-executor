@@ -1,0 +1,16 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Zeno-L2/zeno-executor/plugins/wasm
+cpu: Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+BenchmarkResultBlobAtBound/min-entries-2         	     247	   4863865 ns/op	    756172 gas/op	 1259263 B/op	   13224 allocs/op
+BenchmarkResultBlobAtBound/min-entries-2         	     244	   4971293 ns/op	    756172 gas/op	 1259250 B/op	   13224 allocs/op
+BenchmarkResultBlobAtBound/min-entries-2         	     242	   4986552 ns/op	    756172 gas/op	 1259303 B/op	   13224 allocs/op
+BenchmarkResultBlobAtBound/min-entries-2         	     241	   4958988 ns/op	    756172 gas/op	 1259326 B/op	   13224 allocs/op
+BenchmarkResultBlobAtBound/min-entries-2         	     243	   4929264 ns/op	    756172 gas/op	 1258795 B/op	   13222 allocs/op
+BenchmarkResultBlobAtBound/min-entries-2         	     243	   4890435 ns/op	    756172 gas/op	 1259064 B/op	   13223 allocs/op
+BenchmarkResultBlobAtBound/min-entries-2         	     240	   4874731 ns/op	    756172 gas/op	 1259320 B/op	   13224 allocs/op
+BenchmarkResultBlobAtBound/min-entries-2         	     249	   4863747 ns/op	    756172 gas/op	 1259125 B/op	   13223 allocs/op
+BenchmarkResultBlobAtBound/min-entries-2         	     241	   4939904 ns/op	    756172 gas/op	 1258845 B/op	   13222 allocs/op
+BenchmarkResultBlobAtBound/min-entries-2         	     241	   4945326 ns/op	    756172 gas/op	 1259097 B/op	   13223 allocs/op
+PASS
+ok  	github.com/Zeno-L2/zeno-executor/plugins/wasm	18.012s

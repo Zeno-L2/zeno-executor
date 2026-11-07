@@ -1,0 +1,16 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Zeno-L2/zeno-executor/plugins/wasm
+cpu: Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     159	   7476001 ns/op	         0 gas/op	 1057640 B/op	      13 allocs/op
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     159	   7478808 ns/op	         0 gas/op	 1057640 B/op	      13 allocs/op
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     159	   9272789 ns/op	         0 gas/op	 1057673 B/op	      13 allocs/op
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     159	   7492397 ns/op	         0 gas/op	 1057640 B/op	      13 allocs/op
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     160	   7455971 ns/op	         0 gas/op	 1057640 B/op	      13 allocs/op
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     159	   7506294 ns/op	         0 gas/op	 1057640 B/op	      13 allocs/op
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     158	   7465067 ns/op	         0 gas/op	 1057640 B/op	      13 allocs/op
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     160	   7499731 ns/op	         0 gas/op	 1057640 B/op	      13 allocs/op
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     159	   7499988 ns/op	         0 gas/op	 1057640 B/op	      13 allocs/op
+BenchmarkCodeStoreReloadAtBound/warm-page-cache-2         	     159	   7495253 ns/op	         0 gas/op	 1057640 B/op	      13 allocs/op
+PASS
+ok  	github.com/Zeno-L2/zeno-executor/plugins/wasm	20.995s

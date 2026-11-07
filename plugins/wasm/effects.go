@@ -69,6 +69,14 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 		return s.fail(codec.StatusResultTooLarge, metered), nil
 	}
 
+	// Step 0a: the result-blob charge, before the blob is decoded.
+	blobCharge := module.ResultBlobCost(len(out.ResultBlob))
+	if remaining < blobCharge {
+		return s.fail(codec.StatusOutOfGas, s.GasBudget), nil
+	}
+	metered += blobCharge
+	remaining -= blobCharge
+
 	// Step 1: decode the returned blob.
 	eff, err := codec.DecodeContractEffects(out.ResultBlob)
 	if err != nil {
@@ -176,21 +184,40 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 		}
 	}
 
-	// Step 6: the post-execution effect charge.
+	// Step 6: the post-execution effect charge, plus a witness charge for each
+	// StateDiff key the contract did not access through a host call.
 	charge := effectCharge(eff)
+	for _, e := range derived {
+		if _, accessed := out.Witnessed[e.Path]; !accessed {
+			charge += module.WitnessKeyCost()
+		}
+	}
 	if remaining < charge {
 		return s.fail(codec.StatusOutOfGas, s.GasBudget), nil
 	}
 	gasUsed := metered + charge
 
 	// Step 6a: charge the net growth of the contract's leaves against
-	// its storage quota, and add the updated quota leaf to the diff.
-	derived, quotaOK, err := s.chargeQuota(derived)
+	// its storage quota, and add the updated quota leaf to the diff. A
+	// non-zero growth makes the runtime read the quota leaf, so the key's
+	// witness charge is paid before the read.
+	delta, err := s.quotaDelta(derived)
 	if err != nil {
 		return domain.Effects{}, err
 	}
-	if !quotaOK {
-		return s.fail(codec.StatusStorageQuotaExceeded, gasUsed), nil
+	if delta != 0 {
+		if remaining-charge < module.WitnessKeyCost() {
+			return s.fail(codec.StatusOutOfGas, s.GasBudget), nil
+		}
+		gasUsed += module.WitnessKeyCost()
+		var quotaOK bool
+		derived, quotaOK, err = s.chargeQuota(derived, delta)
+		if err != nil {
+			return domain.Effects{}, err
+		}
+		if !quotaOK {
+			return s.fail(codec.StatusStorageQuotaExceeded, gasUsed), nil
+		}
 	}
 
 	// Step 7: return-data size.

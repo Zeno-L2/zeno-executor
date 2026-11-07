@@ -169,7 +169,13 @@ func TestChargeQuota(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok, err := quotaSettlement(tc.state).chargeQuota(append([]domain.StateDiffEntry(nil), tc.diff...))
+			s := quotaSettlement(tc.state)
+			got := append([]domain.StateDiffEntry(nil), tc.diff...)
+			ok := true
+			delta, err := s.quotaDelta(got)
+			if err == nil && delta != 0 {
+				got, ok, err = s.chargeQuota(got, delta)
+			}
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("chargeQuota: err = nil, want a halt error")
@@ -200,7 +206,7 @@ func TestChargeQuota(t *testing.T) {
 }
 
 // A diff netting zero reads no quota leaf: the accessor's witness set lacks the quota path.
-func TestChargeQuotaZeroDeltaLeavesQuotaOutOfWitnessSet(t *testing.T) {
+func TestQuotaDeltaZeroLeavesQuotaOutOfWitnessSet(t *testing.T) {
 	v8 := bytes.Repeat([]byte{8}, 8)
 	store := quotaStore(t, map[domain.Path][]byte{
 		quotaPath("a"):                 v8,
@@ -212,12 +218,9 @@ func TestChargeQuotaZeroDeltaLeavesQuotaOutOfWitnessSet(t *testing.T) {
 		{Path: quotaPath("a"), Value: nil},
 		{Path: quotaPath("b"), Value: v8},
 	}
-	got, ok, err := quotaSettlement(acc).chargeQuota(diff)
-	if err != nil || !ok {
-		t.Fatalf("chargeQuota: ok = %v, err = %v, want ok", ok, err)
-	}
-	if !reflect.DeepEqual(got, diff) {
-		t.Fatalf("diff = %+v, want it unchanged", got)
+	delta, err := quotaSettlement(acc).quotaDelta(diff)
+	if err != nil || delta != 0 {
+		t.Fatalf("quotaDelta: delta = %d, err = %v, want 0", delta, err)
 	}
 	seen := witnessedPaths(acc)
 	if seen[derive(quotaTestCID, keyQuota)] {
@@ -239,7 +242,12 @@ func TestChargeQuotaDeleteThenReuse(t *testing.T) {
 	})
 
 	first := store.Accessor()
-	diff, ok, err := quotaSettlement(first).chargeQuota([]domain.StateDiffEntry{{Path: quotaPath("a"), Value: nil}})
+	deleteDiff := []domain.StateDiffEntry{{Path: quotaPath("a"), Value: nil}}
+	delta, err := quotaSettlement(first).quotaDelta(deleteDiff)
+	if err != nil {
+		t.Fatalf("delete: quotaDelta: %v", err)
+	}
+	diff, ok, err := quotaSettlement(first).chargeQuota(deleteDiff, delta)
 	if err != nil || !ok {
 		t.Fatalf("delete: ok = %v, err = %v, want ok", ok, err)
 	}
@@ -252,7 +260,12 @@ func TestChargeQuotaDeleteThenReuse(t *testing.T) {
 	}
 
 	second := store.Accessor()
-	diff, ok, err = quotaSettlement(second).chargeQuota([]domain.StateDiffEntry{{Path: quotaPath("b"), Value: v8}})
+	reuseDiff := []domain.StateDiffEntry{{Path: quotaPath("b"), Value: v8}}
+	delta, err = quotaSettlement(second).quotaDelta(reuseDiff)
+	if err != nil {
+		t.Fatalf("reuse: quotaDelta: %v", err)
+	}
+	diff, ok, err = quotaSettlement(second).chargeQuota(reuseDiff, delta)
 	if err != nil || !ok {
 		t.Fatalf("reuse: ok = %v, err = %v, want ok", ok, err)
 	}

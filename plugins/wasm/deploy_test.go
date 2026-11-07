@@ -490,6 +490,19 @@ func TestApplyDeployFinalizeSuccess(t *testing.T) {
 			if CodeHash(gotInstrumented) != wantCodeHash {
 				t.Fatal("stored instrumented bytes do not hash to wantCodeHash")
 			}
+
+			record, ok, err := p.store.get(entryModuleShape, wantCodeHash[:])
+			if err != nil || !ok {
+				t.Fatalf("store.get(shape): ok=%v err=%v", ok, err)
+			}
+			gotShape, ok := decodeShape(record)
+			wantShape, err := module.ShapeOf(gotInstrumented)
+			if err != nil {
+				t.Fatalf("ShapeOf: %v", err)
+			}
+			if !ok || gotShape != wantShape {
+				t.Fatalf("stored shape = %+v (ok %v), want %+v", gotShape, ok, wantShape)
+			}
 		})
 	}
 }

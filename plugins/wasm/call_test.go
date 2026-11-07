@@ -507,7 +507,14 @@ func TestApplySuccessEndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DecodeContractEffects: %v", err)
 			}
-			wantGasUsed := wantOut.GasUsed + effectCharge(decodedForCharge)
+			shape, err := module.ShapeOf(f.instrumented)
+			if err != nil {
+				t.Fatalf("ShapeOf: %v", err)
+			}
+			// The blob writes "k", which the run never accessed, and grows state, so the
+			// quota key is read: two witness charges beyond the load charge.
+			wantGasUsed := module.LoadCost(shape) + wantOut.GasUsed + module.ResultBlobCost(len(wantOut.ResultBlob)) +
+				effectCharge(decodedForCharge) + 2*module.WitnessKeyCost()
 
 			eff, err := p.Apply(f.state(), in)
 			if err != nil {
@@ -622,4 +629,179 @@ func TestApplyStep1HaltPaths(t *testing.T) {
 			t.Fatal("Apply: got nil error for a 31-byte 0x0002 leaf, want a halt error")
 		}
 	})
+}
+
+// countingTier wraps a codeTier and counts get calls per entry kind.
+type countingTier struct {
+	codeTier
+	gets map[entryKind]int
+}
+
+func (c *countingTier) get(kind entryKind, key []byte) ([]byte, bool, error) {
+	c.gets[kind]++
+	return c.codeTier.get(kind, key)
+}
+
+// callWithLimit is the fixture's CallL2 input with its plasma_limit replaced.
+func (f successFixture) callWithLimit(limit uint64) Input {
+	in := f.input("CallL2")
+	args := in.Args.(codec.CallL2Args)
+	args.PlasmaLimit = limit
+	in.Args = args
+	return in
+}
+
+// seedPreload stores the fixture's shape entry and, when withModules is set, its module tiers.
+func seedPreload(t *testing.T, p *Plugin, f successFixture, withModules bool) uint64 {
+	t.Helper()
+	shape, err := p.storeShape(f.codeHash, f.instrumented)
+	if err != nil {
+		t.Fatalf("storeShape: %v", err)
+	}
+	if withModules {
+		if err := p.store.put(entryAssembledModule, f.preCodeHash[:], f.raw); err != nil {
+			t.Fatalf("store.put assembled: %v", err)
+		}
+		if err := p.store.put(entryInstrumentedModule, f.codeHash[:], f.instrumented); err != nil {
+			t.Fatalf("store.put instrumented: %v", err)
+		}
+	}
+	return module.LoadCost(shape)
+}
+
+func TestPreloadChargeShortBudgetSkipsModuleLoad(t *testing.T) {
+	f := buildSuccessFixture(t)
+	p := newTestPlugin(t)
+	loadCost := seedPreload(t, p, f, true)
+	tier := &countingTier{codeTier: p.store, gets: map[entryKind]int{}}
+	p.store = tier
+
+	for _, budget := range []uint64{1, loadCost - 1} {
+		eff, err := p.Apply(f.state(), f.callWithLimit(budget))
+		if err != nil {
+			t.Fatalf("budget %d: Apply: %v", budget, err)
+		}
+		if eff.Status != codec.StatusOutOfGas || eff.GasUsed != budget {
+			t.Fatalf("budget %d: Status/GasUsed = %v/%d, want OutOfGas/%d", budget, eff.Status, eff.GasUsed, budget)
+		}
+		if eff.CodeHash != f.codeHash {
+			t.Fatalf("budget %d: CodeHash = %x, want %x", budget, eff.CodeHash, f.codeHash)
+		}
+		if len(eff.OutboxMessages) != 1 {
+			t.Fatalf("budget %d: OutboxMessages = %+v, want exactly the deposit refund", budget, eff.OutboxMessages)
+		}
+		if w, ok := eff.OutboxMessages[0].Target.(codec.L1Withdrawal); !ok || w.Amount != u256(1000) {
+			t.Fatalf("budget %d: refund = %+v, want the full 1000 deposit", budget, eff.OutboxMessages[0].Target)
+		}
+	}
+	if n := tier.gets[entryInstrumentedModule] + tier.gets[entryAssembledModule]; n != 0 {
+		t.Fatalf("module tier reads = %d, want 0", n)
+	}
+	if tier.gets[entryModuleShape] == 0 {
+		t.Fatal("shape entry was never read")
+	}
+}
+
+func TestPreloadChargeWithoutModuleTiers(t *testing.T) {
+	f := buildSuccessFixture(t)
+	p := newTestPlugin(t)
+	loadCost := seedPreload(t, p, f, false)
+
+	eff, err := p.Apply(f.state(), f.callWithLimit(loadCost-1))
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if eff.Status != codec.StatusOutOfGas || eff.GasUsed != loadCost-1 {
+		t.Fatalf("Status/GasUsed = %v/%d, want OutOfGas/%d", eff.Status, eff.GasUsed, loadCost-1)
+	}
+}
+
+func TestPreloadChargeBoundary(t *testing.T) {
+	f := buildSuccessFixture(t)
+	p := newTestPlugin(t)
+	loadCost := seedPreload(t, p, f, true)
+	tier := &countingTier{codeTier: p.store, gets: map[entryKind]int{}}
+	p.store = tier
+
+	// The fixture declares one page, whose initial-memory charge the 0 gas left cannot pay.
+	eff, err := p.Apply(f.state(), f.callWithLimit(loadCost))
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if eff.Status != codec.StatusOutOfGas || eff.GasUsed != loadCost {
+		t.Fatalf("Status/GasUsed = %v/%d, want OutOfGas/%d", eff.Status, eff.GasUsed, loadCost)
+	}
+	if tier.gets[entryInstrumentedModule] != 1 {
+		t.Fatalf("instrumented reads = %d, want 1", tier.gets[entryInstrumentedModule])
+	}
+}
+
+func TestModuleShapeFallback(t *testing.T) {
+	f := buildSuccessFixture(t)
+	p := newTestPlugin(t)
+	if err := p.store.put(entryAssembledModule, f.preCodeHash[:], f.raw); err != nil {
+		t.Fatalf("store.put assembled: %v", err)
+	}
+	if err := p.store.put(entryInstrumentedModule, f.codeHash[:], f.instrumented); err != nil {
+		t.Fatalf("store.put instrumented: %v", err)
+	}
+
+	first, err := p.Apply(f.state(), f.input("CallL2"))
+	if err != nil {
+		t.Fatalf("Apply (shape absent): %v", err)
+	}
+	record, ok, err := p.store.get(entryModuleShape, f.codeHash[:])
+	if err != nil || !ok {
+		t.Fatalf("shape entry after Apply: ok = %v, err = %v, want present", ok, err)
+	}
+	got, ok := decodeShape(record)
+	want, err := module.ShapeOf(f.instrumented)
+	if err != nil {
+		t.Fatalf("ShapeOf: %v", err)
+	}
+	if !ok || got != want {
+		t.Fatalf("stored shape = %+v (ok %v), want %+v", got, ok, want)
+	}
+
+	second, err := p.Apply(f.state(), f.input("CallL2"))
+	if err != nil {
+		t.Fatalf("Apply (shape present): %v", err)
+	}
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("Effects differ between the fallback and the stored shape:\nfirst=%+v\nsecond=%+v", first, second)
+	}
+
+	// A malformed entry is treated as absent and rewritten.
+	if err := p.store.put(entryModuleShape, f.codeHash[:], []byte{1, 2, 3}); err != nil {
+		t.Fatalf("store.put shape: %v", err)
+	}
+	third, err := p.Apply(f.state(), f.input("CallL2"))
+	if err != nil {
+		t.Fatalf("Apply (shape malformed): %v", err)
+	}
+	if !reflect.DeepEqual(first, third) {
+		t.Fatalf("Effects differ for a malformed shape entry:\nfirst=%+v\nthird=%+v", first, third)
+	}
+	if record, _, _ := p.store.get(entryModuleShape, f.codeHash[:]); !reflect.DeepEqual(record, encodeShape(want)) {
+		t.Fatalf("shape entry = %x, want it rewritten to %x", record, encodeShape(want))
+	}
+}
+
+func TestDecodeShapeRejects(t *testing.T) {
+	good := encodeShape(module.Shape{InstrumentedBytes: 1, Globals: 2, Functions: 3, DataSegments: 4, ElementEntries: 5, TableEntries: 6})
+	if shape, ok := decodeShape(good); !ok || shape.TableEntries != 6 || shape.InstrumentedBytes != 1 {
+		t.Fatalf("decodeShape(good) = %+v, %v", shape, ok)
+	}
+	wrongVersion := append([]byte(nil), good...)
+	wrongVersion[0] = 2
+	for name, b := range map[string][]byte{
+		"24 bytes":  good[:24],
+		"26 bytes":  append(append([]byte(nil), good...), 0),
+		"version 2": wrongVersion,
+		"empty":     nil,
+	} {
+		if _, ok := decodeShape(b); ok {
+			t.Errorf("%s: decodeShape ok = true, want false", name)
+		}
+	}
 }

@@ -20,6 +20,7 @@ import (
 type HostContext struct {
 	State      domain.StateAccess
 	ContractID types.Hash
+	witnessed  map[domain.Path]struct{} // set by Run; callers leave it nil
 }
 
 type hostContextKey struct{}
@@ -99,6 +100,16 @@ func chargeGas(ctx context.Context, mod api.Module, cost uint64) {
 	}
 }
 
+// chargeWitness charges WitnessKeyCost the first time this input accesses path, before the
+// state lookup, and records path. Called only from host function bodies.
+func chargeWitness(ctx context.Context, mod api.Module, hc HostContext, path domain.Path) {
+	if _, seen := hc.witnessed[path]; seen {
+		return
+	}
+	chargeGas(ctx, mod, module.WitnessKeyCost())
+	hc.witnessed[path] = struct{}{}
+}
+
 // storageLen implements env.storage_len(key_ptr, key_len) -> i64.
 func storageLen(ctx context.Context, mod api.Module, stack []uint64) {
 	chargeGas(ctx, mod, module.HostCost(module.HostStorageLen, 0))
@@ -114,7 +125,9 @@ func storageLen(ctx context.Context, mod api.Module, stack []uint64) {
 	}
 
 	hc := hostContext(ctx)
-	n, present, err := hc.State.Len(keys.Derive(hc.ContractID, key))
+	path := keys.Derive(hc.ContractID, key)
+	chargeWitness(ctx, mod, hc, path)
+	n, present, err := hc.State.Len(path)
 	if err != nil {
 		panic(&internalFault{err})
 	}
@@ -143,7 +156,9 @@ func storageRead(ctx context.Context, mod api.Module, stack []uint64) {
 	}
 
 	hc := hostContext(ctx)
-	value, present, err := hc.State.Read(keys.Derive(hc.ContractID, key))
+	path := keys.Derive(hc.ContractID, key)
+	chargeWitness(ctx, mod, hc, path)
+	value, present, err := hc.State.Read(path)
 	if err != nil {
 		panic(&internalFault{err})
 	}

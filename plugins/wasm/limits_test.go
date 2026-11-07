@@ -28,6 +28,12 @@ func TestModuleLimitsMapping(t *testing.T) {
 	}
 }
 
+func TestMaxInputGasMatchesSettlement(t *testing.T) {
+	if MaxInputGas != constants.MaxInputGas {
+		t.Fatalf("MaxInputGas = %d, Settlement's constants.MaxInputGas = %d", uint64(MaxInputGas), constants.MaxInputGas)
+	}
+}
+
 func TestMaxExecutionResultMatchesSettlement(t *testing.T) {
 	if MaxExecutionResult != constants.MaxExecutionResult {
 		t.Fatalf("MaxExecutionResult = %d, Settlement's constants.MaxExecutionResult = %d", MaxExecutionResult, constants.MaxExecutionResult)

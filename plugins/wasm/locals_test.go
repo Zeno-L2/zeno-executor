@@ -10,9 +10,9 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 )
 
-// testLocalsPerGas is the gas table's function_entry.locals_per_gas, written out so tests that
+// testGasPerLocal is the gas table's function_entry.gas_per_local, written out so tests that
 // re-derive the entry charge do not reuse the code that computes it.
-const testLocalsPerGas = 2
+const testGasPerLocal = 2
 
 // localsDecl returns a locals vector declaring n locals of value type vt as one group, or the
 // empty vector (0x00) when n is 0.
@@ -47,9 +47,9 @@ func localsCallModule(locals, tail []byte, data []dataSeg) []byte {
 }
 
 // TestLocalsEntryCharge checks the exact gas of one call to a function that declares locals:
-// the entry segment pays ceil(declared / locals_per_gas) once, summed over every locals group.
+// the entry segment pays gas_per_local * declared once, summed over every locals group.
 func TestLocalsEntryCharge(t *testing.T) {
-	k := uint32(testLocalsPerGas)
+	k := uint32(testGasPerLocal)
 	twoGroups := []byte{0x02}
 	twoGroups = appendVarU32(twoGroups, k)
 	twoGroups = append(twoGroups, 0x7F)
@@ -61,8 +61,8 @@ func TestLocalsEntryCharge(t *testing.T) {
 		locals []byte
 		entry  uint64
 	}{
-		{"cap", localsDecl(MaxLocalsPerFunction, 0x7E), (MaxLocalsPerFunction + testLocalsPerGas - 1) / testLocalsPerGas},
-		{"two groups", twoGroups, 3},
+		{"cap", localsDecl(MaxLocalsPerFunction, 0x7E), MaxLocalsPerFunction * testGasPerLocal},
+		{"two groups", twoGroups, (2*testGasPerLocal + 1) * testGasPerLocal},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
