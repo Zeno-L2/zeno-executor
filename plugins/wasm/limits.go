@@ -15,8 +15,10 @@ const (
 	MaxResultBlob = 64 << 10
 	// MaxInputGas is the ceiling on a CallL2 or Deposit plasma_limit, and so on the gas budget
 	// one input can authorize. Settlement rejects a larger plasma_limit at send validation, so
-	// a budget above this is one no admitted input carries.
-	MaxInputGas = 1_000_000_000
+	// a budget above this is one no admitted input carries. At the reference-hardware gas
+	// prices one input of this size runs about 0.7 s and a worst-case batch about 43 s, inside
+	// the 60 s batch budget.
+	MaxInputGas = 100_000_000
 	// MaxCodeSize bounds a pre-instrumentation assembled module.
 	MaxCodeSize = 256 << 10
 	// MaxChunkCount bounds a chunked deployment's declared chunk_count.

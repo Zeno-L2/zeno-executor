@@ -1,0 +1,16 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Zeno-L2/zeno-executor/internal/batch
+cpu: Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+BenchmarkWithdrawals-2   	     123	   9672054 ns/op	 6055285 B/op	   33982 allocs/op
+BenchmarkWithdrawals-2   	     122	   9720613 ns/op	 6055284 B/op	   33982 allocs/op
+BenchmarkWithdrawals-2   	     122	   9687692 ns/op	 6055287 B/op	   33982 allocs/op
+BenchmarkWithdrawals-2   	     120	  11938480 ns/op	 6055327 B/op	   33982 allocs/op
+BenchmarkWithdrawals-2   	     123	   9678226 ns/op	 6055284 B/op	   33982 allocs/op
+BenchmarkWithdrawals-2   	     123	   9647654 ns/op	 6055285 B/op	   33982 allocs/op
+BenchmarkWithdrawals-2   	     123	   9671551 ns/op	 6055288 B/op	   33982 allocs/op
+BenchmarkWithdrawals-2   	     122	   9633652 ns/op	 6055281 B/op	   33982 allocs/op
+BenchmarkWithdrawals-2   	     123	   9696144 ns/op	 6055283 B/op	   33982 allocs/op
+BenchmarkWithdrawals-2   	     123	   9619820 ns/op	 6055285 B/op	   33982 allocs/op
+PASS
+ok  	github.com/Zeno-L2/zeno-executor/internal/batch	22.116s

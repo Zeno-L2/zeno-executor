@@ -484,9 +484,26 @@ func TestSessionGasBudget(t *testing.T) {
 func TestSessionWithoutBudgetAcceptsLargeLimit(t *testing.T) {
 	s := newSession(t)
 	id := decode(t, exec(t, s, deployLine(noopModule())))["contractId"].(string)
-	got := exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","plasmaLimit":900000000}`, senderHex, id))
+	got := exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","plasmaLimit":100000000}`, senderHex, id))
 	if strings.Contains(got, `"error"`) {
-		t.Fatalf("call with a 900M plasmaLimit = %s, want a receipt", got)
+		t.Fatalf("call with a 100M plasmaLimit = %s, want a receipt", got)
+	}
+}
+
+func TestSessionBudgetedRefusesLimitAboveMaxInputGas(t *testing.T) {
+	s := newSession(t)
+	id := decode(t, exec(t, s, deployLine(noopModule())))["contractId"].(string)
+	call := func(limit uint64) string {
+		return exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","plasmaLimit":%d}`, senderHex, id, limit))
+	}
+	s.budgeted, s.gasLeft = true, 300_000_000
+
+	got := call(wasm.MaxInputGas + 1)
+	if errKind(t, got) != "bad_command" || !strings.Contains(got, "MaxInputGas") {
+		t.Fatalf("call above MaxInputGas = %s, want a bad_command naming MaxInputGas", got)
+	}
+	if got := call(wasm.MaxInputGas); strings.Contains(got, `"error"`) {
+		t.Fatalf("call at MaxInputGas = %s, want a receipt", got)
 	}
 }
 

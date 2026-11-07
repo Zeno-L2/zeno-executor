@@ -15,6 +15,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/engine"
+	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/module"
 )
 
 // testContractID, testCodeHash and testL1Sender are the fixture identities every effects_test
@@ -136,9 +137,21 @@ func assertRefundOnlyShape(t *testing.T, s settlement, eff domainEffects) {
 	}
 }
 
+// blobMetered is the gas a status past the result-blob charge reports before any later charge:
+// the engine's metered gas plus the charge for eff's encoded blob.
+func blobMetered(t *testing.T, metered uint64, eff codec.ContractEffects) uint64 {
+	t.Helper()
+	return metered + module.ResultBlobCost(len(encodeEffects(t, eff)))
+}
+
 func TestSettleStatusMap(t *testing.T) {
 	s := baseSettlement()
 	metered := uint64(100_000)
+
+	// w is one witness charge. validEffects writes k1 and deletes k2, neither accessed by the
+	// run, so step 6 charges two, and its net growth makes step 6a charge a third for the
+	// quota key.
+	w := module.WitnessKeyCost()
 
 	validBlobEff := validEffects(s, 500)
 	validCharge := effectCharge(validBlobEff)
@@ -184,14 +197,14 @@ func TestSettleStatusMap(t *testing.T) {
 		{"Trapped", s, engine.Outcome{Kind: engine.Trapped, GasUsed: metered}, codec.StatusRuntimeFault, metered, 0},
 		{"Aborted", s, engine.Outcome{Kind: engine.Aborted, GasUsed: metered, AbortCode: 7}, codec.StatusRevert, metered, 7},
 		{"ReturnedNegative", s, engine.Outcome{Kind: engine.Returned, Ret: -5, GasUsed: metered}, codec.StatusRevert, metered, 5},
-		{"ValidBlob", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, validBlobEff)}, codec.StatusSuccess, metered + validCharge, 0},
-		{"MalformedBlob", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: []byte{0xFF, 0xFF}}, codec.StatusRuntimeFault, metered, 0},
-		{"ForgedEventContractID", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, forgedEventEff)}, codec.StatusRuntimeFault, metered, 0},
-		{"ReservedKeyWrite", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, reservedKeyEff)}, codec.StatusUnauthorized, metered, 0},
+		{"ValidBlob", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, validBlobEff)}, codec.StatusSuccess, blobMetered(t, metered, validBlobEff) + validCharge + 3*w, 0},
+		{"MalformedBlob", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: []byte{0xFF, 0xFF}}, codec.StatusRuntimeFault, metered + module.ResultBlobCost(2), 0},
+		{"ForgedEventContractID", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, forgedEventEff)}, codec.StatusRuntimeFault, blobMetered(t, metered, forgedEventEff), 0},
+		{"ReservedKeyWrite", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, reservedKeyEff)}, codec.StatusUnauthorized, blobMetered(t, metered, reservedKeyEff), 0},
 		{"UnaffordableEffectCharge", unaffordableSettlement, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, unaffordableEff)}, codec.StatusOutOfGas, unaffordableSettlement.GasBudget, 0},
-		{"StorageQuotaExceeded", quotaExceededSettlement, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, validBlobEff)}, codec.StatusStorageQuotaExceeded, metered + validCharge, 0},
-		{"ResultTooLargeReturnData", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, oversizedReturnEff)}, codec.StatusResultTooLarge, metered + oversizedReturnCharge, 0},
-		{"ResultTooLargeExecutionResult", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, oversizedResultEff)}, codec.StatusResultTooLarge, metered + oversizedResultCharge, 0},
+		{"StorageQuotaExceeded", quotaExceededSettlement, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, validBlobEff)}, codec.StatusStorageQuotaExceeded, blobMetered(t, metered, validBlobEff) + validCharge + 3*w, 0},
+		{"ResultTooLargeReturnData", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, oversizedReturnEff)}, codec.StatusResultTooLarge, blobMetered(t, metered, oversizedReturnEff) + oversizedReturnCharge + 3*w, 0},
+		{"ResultTooLargeExecutionResult", s, engine.Outcome{Kind: engine.Returned, Ret: 0, GasUsed: metered, ResultBlob: encodeEffects(t, oversizedResultEff)}, codec.StatusResultTooLarge, blobMetered(t, metered, oversizedResultEff) + oversizedResultCharge + 4*w, 0},
 	}
 
 	for _, tc := range cases {
@@ -416,8 +429,8 @@ func TestSettleAttribution(t *testing.T) {
 		if err != nil {
 			t.Fatalf("settle: %v", err)
 		}
-		if got.Status != codec.StatusRuntimeFault || got.GasUsed != metered {
-			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, metered)
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
 		}
 		assertRefundOnlyShape(t, s, got)
 	})
@@ -429,8 +442,8 @@ func TestSettleAttribution(t *testing.T) {
 		if err != nil {
 			t.Fatalf("settle: %v", err)
 		}
-		if got.Status != codec.StatusRuntimeFault || got.GasUsed != metered {
-			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, metered)
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
 		}
 		assertRefundOnlyShape(t, s, got)
 	})
@@ -442,8 +455,8 @@ func TestSettleAttribution(t *testing.T) {
 		if err != nil {
 			t.Fatalf("settle: %v", err)
 		}
-		if got.Status != codec.StatusRuntimeFault || got.GasUsed != metered {
-			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, metered)
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
 		}
 		assertRefundOnlyShape(t, s, got)
 	})
@@ -457,8 +470,8 @@ func TestSettleAttribution(t *testing.T) {
 		if err != nil {
 			t.Fatalf("settle: %v", err)
 		}
-		if got.Status != codec.StatusRuntimeFault || got.GasUsed != metered {
-			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, metered)
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
 		}
 	})
 
@@ -472,8 +485,8 @@ func TestSettleAttribution(t *testing.T) {
 		if err != nil {
 			t.Fatalf("settle: %v", err)
 		}
-		if got.Status != codec.StatusRuntimeFault || got.GasUsed != metered {
-			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, metered)
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
 		}
 	})
 
@@ -861,6 +874,7 @@ func TestSettleStep5aCaps(t *testing.T) {
 		asset  codec.AssetID
 		amount uint64
 	}
+	var lastEff codec.ContractEffects
 	settle := func(t *testing.T, s settlement, ws ...withdrawal) (domain.Effects, error) {
 		t.Helper()
 		eff := validEffects(s, 0)
@@ -871,6 +885,7 @@ func TestSettleStep5aCaps(t *testing.T) {
 				Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: w.asset, Amount: u256(w.amount)},
 			})
 		}
+		lastEff = eff
 		return s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
 	}
 	table := func(m capTable) capFunc {
@@ -890,8 +905,8 @@ func TestSettleStep5aCaps(t *testing.T) {
 		s := baseSettlement()
 		s.Caps = table(capTable{assetA: u256(10)})
 		got, err := settle(t, s, withdrawal{assetA, 6}, withdrawal{assetA, 5})
-		if err != nil || got.Status != codec.StatusRuntimeFault || got.GasUsed != metered {
-			t.Fatalf("settle = %v, gas %d, %v; want RUNTIME_FAULT at %d", got.Status, got.GasUsed, err, metered)
+		if err != nil || got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, lastEff) {
+			t.Fatalf("settle = %v, gas %d, %v; want RUNTIME_FAULT at %d", got.Status, got.GasUsed, err, blobMetered(t, metered, lastEff))
 		}
 		if want := s.refund(codec.U256{}, 0); !reflect.DeepEqual(got.OutboxMessages, want) {
 			t.Fatalf("OutboxMessages = %+v, want the refund %+v", got.OutboxMessages, want)
@@ -965,8 +980,8 @@ func TestSettleStep5aRejects(t *testing.T) {
 		if err != nil {
 			t.Fatalf("settle: %v", err)
 		}
-		if got.Status != codec.StatusRuntimeFault || got.GasUsed != metered {
-			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, metered)
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
 		}
 	}
 
@@ -1075,6 +1090,168 @@ func TestSettleStep5aAdmits(t *testing.T) {
 		want := s.refund(codec.U256{}, 0)
 		if !reflect.DeepEqual(got.OutboxMessages, want) {
 			t.Fatalf("OutboxMessages = %+v, want %+v (refund untouched by step 5a)", got.OutboxMessages, want)
+		}
+	})
+}
+
+// chargeFixture is a settlement over a recording state plus a ContractEffects carrying only the
+// given StateDiff, so each charge point is exercised alone.
+func chargeFixture(diff []codec.LocalStateDiffEntry, existing map[domain.Path][]byte, purchased uint64) (settlement, *mapState, codec.ContractEffects) {
+	s := baseSettlement()
+	values := map[domain.Path][]byte{derive(testContractID, keyQuota): encodeQuota(purchased, 0)}
+	for p, v := range existing {
+		values[p] = v
+	}
+	st := &mapState{values: values}
+	s.State = st
+	return s, st, codec.ContractEffects{
+		Version:          codec.ExecutionResultVersion,
+		GlobalInputIndex: s.GlobalInputIndex,
+		StateDiff:        diff,
+	}
+}
+
+func quotaWasRead(st *mapState) bool {
+	for _, p := range st.reads {
+		if p == derive(testContractID, keyQuota) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSettleResultBlobCharge(t *testing.T) {
+	const metered = 1000
+	s, _, eff := chargeFixture(nil, nil, 1<<20)
+	blob := encodeEffects(t, eff)
+	blobCharge := module.ResultBlobCost(len(blob))
+	full := metered + blobCharge + effectCharge(eff)
+
+	got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob})
+	if err != nil || got.Status != codec.StatusSuccess || got.GasUsed != full {
+		t.Fatalf("settle = %v, gas %d, %v; want SUCCESS at %d", got.Status, got.GasUsed, err, full)
+	}
+
+	short := s
+	short.GasBudget = metered + blobCharge - 1
+	got, err = short.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob})
+	if err != nil || got.Status != codec.StatusOutOfGas || got.GasUsed != short.GasBudget {
+		t.Fatalf("one short: settle = %v, gas %d, %v; want OUT_OF_GAS at %d", got.Status, got.GasUsed, err, short.GasBudget)
+	}
+
+	// A malformed blob still pays for its length before it is decoded.
+	got, err = s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: []byte{0xFF}})
+	if err != nil || got.Status != codec.StatusRuntimeFault || got.GasUsed != metered+module.ResultBlobCost(1) {
+		t.Fatalf("malformed: settle = %v, gas %d, %v; want RUNTIME_FAULT at %d", got.Status, got.GasUsed, err, metered+module.ResultBlobCost(1))
+	}
+
+	got, err = s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: make([]byte, MaxResultBlob+1)})
+	if err != nil || got.Status != codec.StatusResultTooLarge || got.GasUsed != metered {
+		t.Fatalf("over-long: settle = %v, gas %d, %v; want RESULT_TOO_LARGE at %d with no blob charge", got.Status, got.GasUsed, err, metered)
+	}
+}
+
+func TestSettleWitnessCharge(t *testing.T) {
+	const metered = 1000
+	w := module.WitnessKeyCost()
+	pathA := derive(testContractID, []byte("a"))
+	diff := []codec.LocalStateDiffEntry{
+		{LocalKey: []byte("a"), Value: []byte("12")},
+		{LocalKey: []byte("c"), Value: []byte("34")},
+	}
+	s, _, eff := chargeFixture(diff, map[domain.Path][]byte{pathA: []byte("ab")}, 1<<20)
+	blob := encodeEffects(t, eff)
+	witnessed := map[domain.Path]struct{}{pathA: {}}
+	base := metered + module.ResultBlobCost(len(blob)) + effectCharge(eff)
+
+	// "c" was never accessed: one step 6 charge. Its creation grows state: one step 6a charge.
+	got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob, Witnessed: witnessed})
+	if err != nil || got.Status != codec.StatusSuccess || got.GasUsed != base+2*w {
+		t.Fatalf("settle = %v, gas %d, %v; want SUCCESS at %d", got.Status, got.GasUsed, err, base+2*w)
+	}
+
+	short := s
+	short.GasBudget = base + w - 1
+	got, err = short.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob, Witnessed: witnessed})
+	if err != nil || got.Status != codec.StatusOutOfGas || got.GasUsed != short.GasBudget {
+		t.Fatalf("one short of step 6: settle = %v, gas %d, %v; want OUT_OF_GAS at %d", got.Status, got.GasUsed, err, short.GasBudget)
+	}
+
+	// A nil Witnessed charges every StateDiff entry.
+	got, err = s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob})
+	if err != nil || got.Status != codec.StatusSuccess || got.GasUsed != base+3*w {
+		t.Fatalf("nil Witnessed: settle = %v, gas %d, %v; want SUCCESS at %d", got.Status, got.GasUsed, err, base+3*w)
+	}
+}
+
+func TestSettleQuotaWitnessCharge(t *testing.T) {
+	const metered = 1000
+	w := module.WitnessKeyCost()
+	pathA := derive(testContractID, []byte("a"))
+	pathC := derive(testContractID, []byte("c"))
+	witnessed := map[domain.Path]struct{}{pathA: {}, pathC: {}}
+	existing := map[domain.Path][]byte{pathA: []byte("ab")}
+
+	t.Run("ZeroGrowthReadsNoQuota", func(t *testing.T) {
+		s, st, eff := chargeFixture([]codec.LocalStateDiffEntry{{LocalKey: []byte("a"), Value: []byte("12")}}, existing, 1<<20)
+		blob := encodeEffects(t, eff)
+		want := metered + module.ResultBlobCost(len(blob)) + effectCharge(eff)
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob, Witnessed: witnessed})
+		if err != nil || got.Status != codec.StatusSuccess || got.GasUsed != want {
+			t.Fatalf("settle = %v, gas %d, %v; want SUCCESS at %d", got.Status, got.GasUsed, err, want)
+		}
+		if quotaWasRead(st) {
+			t.Fatal("quota key was read for a zero-growth diff")
+		}
+	})
+
+	growing := []codec.LocalStateDiffEntry{{LocalKey: []byte("c"), Value: []byte("34")}}
+
+	t.Run("GrowthChargesOnce", func(t *testing.T) {
+		s, st, eff := chargeFixture(growing, existing, 1<<20)
+		blob := encodeEffects(t, eff)
+		want := metered + module.ResultBlobCost(len(blob)) + effectCharge(eff) + w
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob, Witnessed: witnessed})
+		if err != nil || got.Status != codec.StatusSuccess || got.GasUsed != want {
+			t.Fatalf("settle = %v, gas %d, %v; want SUCCESS at %d", got.Status, got.GasUsed, err, want)
+		}
+		if !quotaWasRead(st) {
+			t.Fatal("quota key was not read for a growing diff")
+		}
+	})
+
+	t.Run("OneShortIsOutOfGasAndNeverReadsQuota", func(t *testing.T) {
+		// purchased 0: the growth would also exceed the quota, but the unpaid read never happens.
+		s, st, eff := chargeFixture(growing, existing, 0)
+		blob := encodeEffects(t, eff)
+		s.GasBudget = metered + module.ResultBlobCost(len(blob)) + effectCharge(eff) + w - 1
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob, Witnessed: witnessed})
+		if err != nil || got.Status != codec.StatusOutOfGas || got.GasUsed != s.GasBudget {
+			t.Fatalf("settle = %v, gas %d, %v; want OUT_OF_GAS at %d", got.Status, got.GasUsed, err, s.GasBudget)
+		}
+		if quotaWasRead(st) {
+			t.Fatal("quota key was read although its witness charge was unaffordable")
+		}
+	})
+
+	t.Run("QuotaExceededIncludesCharge", func(t *testing.T) {
+		s, _, eff := chargeFixture(growing, existing, 0)
+		blob := encodeEffects(t, eff)
+		want := metered + module.ResultBlobCost(len(blob)) + effectCharge(eff) + w
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob, Witnessed: witnessed})
+		if err != nil || got.Status != codec.StatusStorageQuotaExceeded || got.GasUsed != want {
+			t.Fatalf("settle = %v, gas %d, %v; want STORAGE_QUOTA_EXCEEDED at %d", got.Status, got.GasUsed, err, want)
+		}
+	})
+
+	t.Run("ResultTooLargeAtStep7IncludesCharge", func(t *testing.T) {
+		s, _, eff := chargeFixture(growing, existing, 1<<20)
+		eff.ReturnData = make([]byte, codec.MaxReturnData+1)
+		blob := encodeEffects(t, eff)
+		want := metered + module.ResultBlobCost(len(blob)) + effectCharge(eff) + w
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: blob, Witnessed: witnessed})
+		if err != nil || got.Status != codec.StatusResultTooLarge || got.GasUsed != want {
+			t.Fatalf("settle = %v, gas %d, %v; want RESULT_TOO_LARGE at %d", got.Status, got.GasUsed, err, want)
 		}
 	})
 }

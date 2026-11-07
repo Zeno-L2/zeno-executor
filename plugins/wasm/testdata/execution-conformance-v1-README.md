@@ -19,9 +19,10 @@ vectors.
 
 1. §10.6 fixes both the §10.4 charge/size-check ordering and the per-status `gas_used` table
    (§10.6), so both are normative rather than open.
-2. `SPEC.md` §30 `OD-4`: its named remedy is a `len(ResultBlob)`-proportional pre-decode charge,
-   i.e. a `metering_version` increment, with the same blast radius — every `gas_used` and
-   every `receipt_hex`.
+2. `SPEC.md` §30 `OD-4`: its named remedy, a `len(ResultBlob)`-proportional pre-decode charge,
+   is in force under `metering_version = 1`, together with the per-input load charge (which
+   includes the two code-hash keys the runtime proves on every call) and the per-key witness
+   charge. Each moves every `gas_used` and every `receipt_hex`.
 3. §25.1's table now carries the nine structural caps this plugin enforces (§25.1), so the
    cap set is normative rather than open. It re-dates no vector in this file: the `CV-REJECT-*`
    vectors freeze §7.2's prohibited *capabilities* — WASI, floats, threads/atomics, SIMD,
@@ -282,7 +283,7 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-UPGRADE-SAMEHASH-2` | an authorized upgrade to a different module that instruments to the contract's current `CodeHash` is `VALIDATION_FAILED`: the comparison is on `CodeHash`, not `code_hash` |
 | `EXEC-FAIL-OUTBOX-1` | a failed input carrying a deposit, proving §14.3's discard |
 | `CV-FRAME-1` | the contract returns the frame's `momentum_hash` as its `ReturnData` and takes its `input_index` from the frame: `SUCCESS`, and `return_hash` commits the momentum hash |
-| `CV-LOCALS-1` | a function declaring `MaxLocalsPerFunction` (8,192) `i64` locals pays `ceil(8192 / locals_per_gas)` once at entry: `SUCCESS` at the metered gas |
+| `CV-LOCALS-1` | a function declaring `MaxLocalsPerFunction` (8,192) `i64` locals pays `gas_per_local × 8192` once at entry: `SUCCESS` at the metered gas |
 | `CV-LOCALS-2` | the same call one gas short of that function's entry segment: `OUT_OF_GAS` before its first instruction runs |
 | `CV-TRAP-DIV-1` | integer division by zero (`i32.div_u`) traps: `RUNTIME_FAULT` at the metered gas |
 | `CV-TRAP-OVF-1` | `i32.div_s` of `-2^31` by `-1` overflows and traps: `RUNTIME_FAULT` at the metered gas |
@@ -293,7 +294,7 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-NEG-1` | `run` returns `-7`: `REVERT` with `abort_code` 7, empty revert data and a zero `return_hash` |
 | `CV-NEG-2` | `run` returns `-2^63`: `(-r)` truncated to `i32` is 0, so `REVERT` with `abort_code` 0 |
 | `CV-FRAME-2` | the input frame is written after the data segments: a segment over bytes 0 to 265 keeps only its bytes past the 258-byte frame, and memory past the segment is zero |
-| `CV-FRAME-3` | a module declaring 0 initial pages cannot hold the frame: `RUNTIME_FAULT`, `run` is never called, and `gas_used` is the initial-memory charge, 0 |
+| `CV-FRAME-3` | a module declaring 0 initial pages cannot hold the frame: `RUNTIME_FAULT`, `run` is never called, and `gas_used` is the per-input load charge; the module declares no memory, so the initial-memory charge is 0 |
 | `CV-GROW-2` | a module declaring a memory maximum of 1 page: `memory.grow` by 1 returns `-1` and pays no per-page surcharge |
 | `CV-GROW-3` | a module declaring no memory maximum grows from 1 page to exactly `MaxMemory` (64 pages), and one more page returns `-1` |
 | `CV-GROW-4` | a module declaring a memory maximum of 65 pages is capped at `MaxMemory`: it grows to 64 pages, and one more page returns `-1` |
@@ -335,6 +336,10 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-EXPORT-RUNSIG-1` | a deploy of a module whose `run` is `(i32, i32) -> i32` is `VALIDATION_FAILED` |
 | `CV-EXPORT-RUNIMPORT-1` | a deploy of a module whose `run` export names its `env.storage_len` import, which has `run`'s signature, is `VALIDATION_FAILED`: `run` must be a function the module defines |
 | `CV-INSTR-SIZE-1` | a deploy of a module under `MaxCodeSize` whose `run` is `i64.const 0` then 151,000 `return`s: each `return` instruments to 7 bytes, so the instrumented module exceeds `MaxInstrumentedCodeSize` (1 MiB) and the deploy is `VALIDATION_FAILED` |
+| `CV-PRELOAD-OOG-1` | a `plasma_limit` one short of the per-input load charge: `OUT_OF_GAS` at the whole `plasma_limit` before the module loads; the witness set is only the two keys the runtime reads on every call, which the load charge prices |
+| `CV-BLOB-OOG-1` | a `plasma_limit` one short of the result-blob charge for the returned blob: `OUT_OF_GAS`, and the blob is never decoded |
+| `CV-WITNESS-1` | `storage_len` and `storage_read` of A, `storage_read` of an absent B, then a `StateDiff` overwriting A and creating C that the run never read: `SUCCESS`, with one witness charge for each of A, B and C, one for the quota key the net growth makes the runtime read, and two inside the load charge for the code-hash keys: six in all, matching the six keys in `witness_keys` |
+| `CV-WITNESS-OOG-1` | a `storage_len` whose host base charge is affordable but whose witness charge is one gas short: `OUT_OF_GAS`, the state is never read, and `witness_keys` holds only the two keys the runtime reads on every call |
 | `CV-LEB-PADDED-1` | a deploy of a module whose only defect is `run`'s locals vector count 0 encoded in two bytes (`80 00`), within Core 1.0's five-byte limit, is `VALIDATION_FAILED`: every LEB128 integer must use its shortest encoding |
 | `CV-DEPOSIT-UNDEPLOYED-1` | a `Deposit` of 1000 naming a `target_contract` with no code-hash leaf is `VALIDATION_FAILED` at `gas_used` 0 with a zero receipt `code_hash`; the full deposit is refunded as the only outbox message, and the witness set is exactly the target's absent `0x0001` and `0x0002` leaves |
 | `CV-CALL-UNDEPLOYED-1` | a payable `CallL2` with a payload and a deposit of 1000 naming a `target_contract` with no code-hash leaf has the same outcome as a `Deposit`: `VALIDATION_FAILED` at `gas_used` 0, the full deposit refunded, and a witness set of exactly the target's absent `0x0001` and `0x0002` leaves |

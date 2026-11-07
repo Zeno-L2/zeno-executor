@@ -47,7 +47,7 @@ func exportsRun() []wasmExport {
 // declared locals, parameters, a callee reached through call_indirect, one charge per call, and
 // a callee whose body loops.
 func TestLocalsEntryChargeEdges(t *testing.T) {
-	big := uint64((MaxLocalsPerFunction + testLocalsPerGas - 1) / testLocalsPerGas)
+	big := uint64(MaxLocalsPerFunction * testGasPerLocal)
 	runTy := wasmFuncType{Params: []byte{0x7F, 0x7F}, Results: []byte{0x7E}}
 
 	t.Run("zero declared locals", func(t *testing.T) {

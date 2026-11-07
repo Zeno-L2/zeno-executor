@@ -310,10 +310,10 @@ func BenchmarkResultBlobAtBound(b *testing.B) {
 	if warmEff.Status != codec.StatusRuntimeFault {
 		b.Fatalf("warm-up settle: Status = %v, want StatusRuntimeFault", warmEff.Status)
 	}
-	if warmEff.GasUsed != out.GasUsed {
-		b.Fatalf("warm-up settle: GasUsed = %d, want %d", warmEff.GasUsed, out.GasUsed)
+	if want := out.GasUsed + module.ResultBlobCost(len(out.ResultBlob)); warmEff.GasUsed != want {
+		b.Fatalf("warm-up settle: GasUsed = %d, want %d", warmEff.GasUsed, want)
 	}
-	gas := out.GasUsed
+	gas := warmEff.GasUsed
 
 	b.Run("min-entries", func(b *testing.B) {
 		b.ResetTimer()
@@ -398,10 +398,10 @@ func BenchmarkResultBlobAtTrueBound(b *testing.B) {
 	if warmEff.Status != codec.StatusRuntimeFault {
 		b.Fatalf("warm-up settle: Status = %v, want StatusRuntimeFault", warmEff.Status)
 	}
-	if warmEff.GasUsed != out.GasUsed {
-		b.Fatalf("warm-up settle: GasUsed = %d, want %d", warmEff.GasUsed, out.GasUsed)
+	if want := out.GasUsed + module.ResultBlobCost(len(out.ResultBlob)); warmEff.GasUsed != want {
+		b.Fatalf("warm-up settle: GasUsed = %d, want %d", warmEff.GasUsed, want)
 	}
-	gas := out.GasUsed
+	gas := warmEff.GasUsed
 
 	b.Run("min-entries", func(b *testing.B) {
 		b.ResetTimer()
@@ -682,7 +682,7 @@ func BenchmarkLocalsZeroing(b *testing.B) {
 	}
 	flat := func(name string, n uint32, vt byte) child {
 		callee := wasmFunc{TypeIdx: 1, Locals: localsDecl(n, vt), Body: []byte{0x0B}}
-		return child{name, sixteen, 4096, []wasmFuncType{{}}, []wasmFunc{callee}, 16 * 4096}
+		return child{name, sixteen, 256, []wasmFuncType{{}}, []wasmFunc{callee}, 16 * 256}
 	}
 
 	children := []child{flat("flat-0", 0, 0x7F)}
@@ -702,7 +702,7 @@ func BenchmarkLocalsZeroing(b *testing.B) {
 		wideCalls = appendVarU32(wideCalls, uint32(i))
 		wideCallees = append(wideCallees, wasmFunc{TypeIdx: 1, Locals: localsDecl(8192, 0x7E), Body: []byte{0x0B}})
 	}
-	children = append(children, child{"wide-i64-8192", wideCalls, 512, []wasmFuncType{{}}, wideCallees, 127 * 512})
+	children = append(children, child{"wide-i64-8192", wideCalls, 32, []wasmFuncType{{}}, wideCallees, 127 * 32})
 
 	deepCalls := []byte{0x41}
 	deepCalls = appendVarS64(deepCalls, 510)
@@ -712,7 +712,7 @@ func BenchmarkLocalsZeroing(b *testing.B) {
 		Locals:  localsDecl(8191, 0x7E),
 		Body:    []byte{0x20, 0x00, 0x04, 0x40, 0x20, 0x00, 0x41, 0x01, 0x6B, 0x10, 0x01, 0x0B, 0x0B},
 	}
-	children = append(children, child{"deep-i64-8191", deepCalls, 128, []wasmFuncType{{Params: []byte{0x7F}}}, []wasmFunc{deepCallee}, 511 * 128})
+	children = append(children, child{"deep-i64-8191", deepCalls, 8, []wasmFuncType{{Params: []byte{0x7F}}}, []wasmFunc{deepCallee}, 511 * 8})
 
 	eng := newBenchEngine(b)
 	frame := benchFrame(b)
@@ -799,5 +799,90 @@ func BenchmarkLocalsLoopAtBudget(b *testing.B) {
 			b.ReportMetric(float64(c.budget), "gas/op")
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(c.budget), "ns/gas")
 		})
+	}
+}
+
+// BenchmarkControlTransferLoopAtBudget times call, call_indirect and return, each in its
+// least-gas loop shape, until its gas budget runs out, at the default plasmaLimit and at
+// MaxInputGas, and reports ns/gas over the budget. Each loop iteration makes 16 transfers to a
+// function with no locals and closes with br (2 gas). Per transfer, call costs 79 gas (call 78,
+// the callee's end 1), call_indirect 81 (i32.const 1, call_indirect 79, the callee's end 1) and
+// return 80 (call 78, the callee's return 2).
+func BenchmarkControlTransferLoopAtBudget(b *testing.B) {
+	const perIter = 16
+
+	shapes := []struct {
+		name     string
+		transfer []byte
+		callee   []byte
+		indirect bool
+	}{
+		{"call", []byte{0x10, 0x01}, []byte{0x0B}, false},
+		{"call_indirect", []byte{0x41, 0x00, 0x11, 0x01, 0x00}, []byte{0x0B}, true},
+		{"return", []byte{0x10, 0x01}, []byte{0x0F, 0x0B}, false},
+	}
+
+	eng := newBenchEngine(b)
+	frame := benchFrame(b)
+
+	for _, s := range shapes {
+		body := []byte{0x03, 0x40}
+		body = append(body, bytes.Repeat(s.transfer, perIter)...)
+		body = append(body, 0x0C, 0x00, 0x0B, 0x42, 0x00, 0x0B)
+
+		spec := wasmModuleSpec{
+			Types: []wasmFuncType{
+				{Params: []byte{0x7F, 0x7F}, Results: []byte{0x7E}},
+				{},
+			},
+			Funcs: []wasmFunc{
+				{TypeIdx: 0, Locals: []byte{0x00}, Body: body},
+				{TypeIdx: 1, Locals: []byte{0x00}, Body: s.callee},
+			},
+			MemoryPages: 1,
+			Exports: []wasmExport{
+				{Name: "memory", Kind: 0x02, Index: 0},
+				{Name: "run", Kind: 0x00, Index: 0},
+			},
+		}
+		if s.indirect {
+			spec.TableMin = 1
+			spec.Elements = []wasmElem{{Offset: 0, Funcs: []uint32{1}}}
+		}
+		m := instrumentFor(b, buildWasmModule(spec))
+
+		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit)
+		if err != nil {
+			b.Fatalf("%s: warm-up Run: %v", s.name, err)
+		}
+		if out.Kind != engine.OutOfGas {
+			b.Fatalf("%s: warm-up Run: Kind = %v, want OutOfGas", s.name, out.Kind)
+		}
+		if out.GasUsed != callPlasmaLimit {
+			b.Fatalf("%s: warm-up Run: GasUsed = %d, want %d", s.name, out.GasUsed, uint64(callPlasmaLimit))
+		}
+
+		for _, c := range []struct {
+			name   string
+			budget uint64
+		}{
+			{"plasmaLimit", callPlasmaLimit},
+			{"MaxInputGas", MaxInputGas},
+		} {
+			b.Run(s.name+"/"+c.name, func(b *testing.B) {
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, c.budget)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if out.Kind != engine.OutOfGas {
+						b.Fatalf("Kind = %v, want OutOfGas", out.Kind)
+					}
+				}
+				b.ReportMetric(float64(c.budget), "gas/op")
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(c.budget), "ns/gas")
+			})
+		}
 	}
 }

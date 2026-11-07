@@ -315,7 +315,7 @@ func TestRunInitialMemoryUnaffordable(t *testing.T) {
 	t.Run("affordable runs normally", func(t *testing.T) {
 		e := newTestEngine(t)
 		accessor := newTestState(t, nil)
-		budget := memCost + segTotal + hostCost
+		budget := memCost + segTotal + hostCost + module.WitnessKeyCost()
 		out, err := e.Run(testHostContext(t, accessor), codeHash, instrumented, nil, budget)
 		if err != nil {
 			t.Fatalf("Run: %v", err)

@@ -235,6 +235,20 @@ func stdCtx(idx uint64) domain.InputContext {
 	}
 }
 
+// loadCostOf is the per-input load charge of the raw (pre-instrumentation) module raw.
+func loadCostOf(t *testing.T, raw []byte) uint64 {
+	t.Helper()
+	instrumented, err := module.Instrument(raw, moduleLimits())
+	if err != nil {
+		t.Fatalf("loadCostOf: Instrument: %v", err)
+	}
+	shape, err := module.ShapeOf(instrumented)
+	if err != nil {
+		t.Fatalf("loadCostOf: ShapeOf: %v", err)
+	}
+	return module.LoadCost(shape)
+}
+
 // callPlasmaLimit is the plasma_limit every call-path vector uses unless its whole point is a
 // boundary plasma_limit (the four CV-OOG-* vectors).
 const callPlasmaLimit = 10_000_000
@@ -262,9 +276,18 @@ func withdrawal(idx uint64, i uint32, asset codec.AssetID, amount uint64) codec.
 // seeded is cid2's quota leaf alone: purchased vectorQuota, used 0.
 func seeded() map[domain.Path][]byte { return seedQuota(cid2, nil, vectorQuota) }
 
+// leavesNothingForEffects is the plasma_limit orderVector replaces with the exact budget that
+// pays the load, initial-memory, run and result-blob charges and leaves nothing for the step 6
+// effect charge. The blob's length does not depend on idx, so it is read from build(0).
+const leavesNothingForEffects = ^uint64(0)
+
 // orderVector is the batch-2 CallL2 vectorSpec to cid2 at index idx whose module returns
 // build(idx).
-func orderVector(idx uint64, id, purpose string, status codec.Status, plasmaLimit uint64, preState map[domain.Path][]byte, caps capTable, build func(idx uint64) []byte) vectorSpec {
+func orderVector(t *testing.T, idx uint64, id, purpose string, status codec.Status, plasmaLimit uint64, preState map[domain.Path][]byte, caps capTable, build func(idx uint64) []byte) vectorSpec {
+	if plasmaLimit == leavesNothingForEffects {
+		probe := build(0)
+		plasmaLimit = loadCostOf(t, blobModule(probe)) + module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B) + module.ResultBlobCost(len(probe))
+	}
 	return vectorSpec{
 		ID:             id,
 		Purpose:        purpose,
@@ -778,13 +801,14 @@ func callVectors(t *testing.T) []vectorSpec {
 	{
 		idx := nextIndex()
 		blob := encodeEffects(t, codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx})
+		loadCost := loadCostOf(t, blobModule(blob))
 		specs = append(specs, vectorSpec{
 			ID:         "CV-OOG-1",
 			Purpose:    "pre-execution initial-memory charge; nothing runs",
 			Shape:      "call",
 			BatchID:    2,
 			Ctx:        stdCtx(idx),
-			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: module.InitialMemoryCost(1) - 1},
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCost + module.InitialMemoryCost(1) - 1},
 			ContractID: cid2,
 			Module:     blobModule(blob),
 			WantStatus: codec.StatusOutOfGas,
@@ -794,13 +818,14 @@ func callVectors(t *testing.T) []vectorSpec {
 	{
 		idx := nextIndex()
 		blob := encodeEffects(t, codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx})
+		loadCost := loadCostOf(t, blobModule(blob))
 		specs = append(specs, vectorSpec{
 			ID:         "CV-OOG-2",
 			Purpose:    "an injected segment charge",
 			Shape:      "call",
 			BatchID:    2,
 			Ctx:        stdCtx(idx),
-			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: module.InitialMemoryCost(1)},
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCost + module.InitialMemoryCost(1)},
 			ContractID: cid2,
 			Module:     blobModule(blob),
 			WantStatus: codec.StatusOutOfGas,
@@ -820,13 +845,14 @@ func callVectors(t *testing.T) []vectorSpec {
 		body = append(body, returnBlobBody(1032, len(blob))...)
 		mod := buildWasmModule(runModuleSpec([]string{"storage_len"}, 1, []byte{0x00}, body,
 			[]dataSeg{{offset: 1024, bytes: key}, {offset: 1032, bytes: blob}}))
+		loadCost := loadCostOf(t, mod)
 		specs = append(specs, vectorSpec{
 			ID:         "CV-OOG-3",
 			Purpose:    "a host-function charge",
 			Shape:      "call",
 			BatchID:    2,
 			Ctx:        stdCtx(idx),
-			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x10, 0x1A, 0x42, 0x0B)},
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCost + module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x10, 0x1A, 0x42, 0x0B)},
 			ContractID: cid2,
 			Module:     mod,
 			WantStatus: codec.StatusOutOfGas,
@@ -841,13 +867,14 @@ func callVectors(t *testing.T) []vectorSpec {
 			StateDiff:        []codec.LocalStateDiffEntry{{LocalKey: []byte("x"), Value: []byte{0x01}}},
 			ReturnData:       []byte{0x02},
 		})
+		loadCost := loadCostOf(t, blobModule(blob))
 		specs = append(specs, vectorSpec{
 			ID:            "CV-OOG-4",
 			Purpose:       "the §10.4 effect charge, step 6",
 			Shape:         "call",
 			BatchID:       2,
 			Ctx:           stdCtx(idx),
-			Args:          codec.CallL2Args{TargetContract: cid2, PlasmaLimit: module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B)},
+			Args:          codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCost + module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B) + module.ResultBlobCost(len(blob))},
 			ContractID:    cid2,
 			Module:        blobModule(blob),
 			ExtraPreState: seedQuota(cid2, nil, vectorQuota),
@@ -1441,13 +1468,14 @@ func callVectors(t *testing.T) []vectorSpec {
 			StateDiff:        []codec.LocalStateDiffEntry{{LocalKey: []byte("c"), Value: []byte{0x01}}},
 			Outbox:           []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 1001)},
 		})
+		loadCost := loadCostOf(t, blobModule(blob))
 		specs = append(specs, vectorSpec{
 			ID:             "CV-CAP-7",
 			Purpose:        "a withdrawal over its cap at a plasma_limit that leaves nothing for the §10.4 effect charge: RUNTIME_FAULT from step 5a, not OUT_OF_GAS from step 6",
 			Shape:          "call",
 			BatchID:        2,
 			Ctx:            stdCtx(idx),
-			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B)},
+			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCost + module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B) + module.ResultBlobCost(len(blob))},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
 			WithdrawalCaps: capsOfOne(),
@@ -1598,36 +1626,36 @@ func callVectors(t *testing.T) []vectorSpec {
 	plainWrite := codec.LocalStateDiffEntry{LocalKey: []byte("x"), Value: []byte{0x01}}
 	dupA := codec.LocalStateDiffEntry{LocalKey: []byte("dup"), Value: []byte("a")}
 	dupB := codec.LocalStateDiffEntry{LocalKey: []byte("dup"), Value: []byte("b")}
-	zeroChargeLimit := module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B)
+	zeroChargeLimit := leavesNothingForEffects
 	oversizedReturn := bytes.Repeat([]byte{0xAB}, codec.MaxReturnData+1)
 
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-1",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-1",
 		"a wrong input index and a reserved-key write: step 2 precedes step 3, so RUNTIME_FAULT, not UNAUTHORIZED",
 		codec.StatusRuntimeFault, callPlasmaLimit, seeded(), nil,
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.GlobalInputIndex = idx + 1
 			eff.StateDiff = []codec.LocalStateDiffEntry{reservedWrite}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-2",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-2",
 		"an event attributed to another contract and a reserved-key write: step 2's attribution check precedes step 3, so RUNTIME_FAULT, not UNAUTHORIZED",
 		codec.StatusRuntimeFault, callPlasmaLimit, seeded(), nil,
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.Events = []codec.Event{{ContractID: repeatedHash(0x44), InputIndex: idx, EventIndex: 0, Data: []byte("evt")}}
 			eff.StateDiff = []codec.LocalStateDiffEntry{reservedWrite}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-3",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-3",
 		"a duplicated local key, then a reserved key: the step 3 scan runs in blob order and meets the duplicate first, so RUNTIME_FAULT, not UNAUTHORIZED",
 		codec.StatusRuntimeFault, callPlasmaLimit, seeded(), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{dupA, dupB, reservedWrite}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-4",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-4",
 		"a reserved key, then a duplicated local key: the step 3 scan runs in blob order and meets the reserved key first, so UNAUTHORIZED, not RUNTIME_FAULT",
 		codec.StatusUnauthorized, callPlasmaLimit, seeded(), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{reservedWrite, dupA, dupB}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-5",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-5",
 		"a reserved-key write followed by one trailing byte: step 1 decodes the whole blob before step 3 scans it, so RUNTIME_FAULT, not UNAUTHORIZED",
 		codec.StatusRuntimeFault, callPlasmaLimit, seeded(), nil,
 		func(idx uint64) []byte {
@@ -1638,60 +1666,60 @@ func callVectors(t *testing.T) []vectorSpec {
 			})
 			return append(blob, 0x00)
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-6",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-6",
 		"a reserved-key write and a non-zero claim with no deposit: step 3 precedes step 4, so UNAUTHORIZED, not RUNTIME_FAULT",
 		codec.StatusUnauthorized, callPlasmaLimit, seeded(), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{reservedWrite}
 			eff.ClaimedDeposit = u256(1)
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-7",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-7",
 		"a reserved-key write and a withdrawal over its cap: step 3 precedes step 5a, so UNAUTHORIZED, not RUNTIME_FAULT",
 		codec.StatusUnauthorized, callPlasmaLimit, seeded(), capsOfOne(),
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{reservedWrite}
 			eff.Outbox = []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 1001)}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-8",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-8",
 		"a wrong input index at a plasma_limit that leaves nothing for the effect charge: step 2 precedes step 6, so RUNTIME_FAULT, not OUT_OF_GAS",
 		codec.StatusRuntimeFault, zeroChargeLimit, seeded(), nil,
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.GlobalInputIndex = idx + 1
 			eff.StateDiff = []codec.LocalStateDiffEntry{plainWrite}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-9",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-9",
 		"a reserved-key write at a plasma_limit that leaves nothing for the effect charge: step 3 precedes step 6, so UNAUTHORIZED, not OUT_OF_GAS",
 		codec.StatusUnauthorized, zeroChargeLimit, seeded(), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{reservedWrite}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-10",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-10",
 		"a non-zero claim with no deposit at a plasma_limit that leaves nothing for the effect charge: step 4 precedes step 6, so RUNTIME_FAULT, not OUT_OF_GAS",
 		codec.StatusRuntimeFault, zeroChargeLimit, seeded(), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{plainWrite}
 			eff.ClaimedDeposit = u256(1)
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-11",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-11",
 		"a write one byte over the remaining quota at a plasma_limit that leaves nothing for the effect charge: step 6 precedes step 6a, so OUT_OF_GAS, not STORAGE_QUOTA_EXCEEDED",
 		codec.StatusOutOfGas, zeroChargeLimit, seedQuota(cid2, nil, 64), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{plainWrite}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-12",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-12",
 		"a write one byte over the remaining quota and ReturnData over MaxReturnData: step 6a precedes step 7, so STORAGE_QUOTA_EXCEEDED at metered plus effect gas, not RESULT_TOO_LARGE",
 		codec.StatusStorageQuotaExceeded, callPlasmaLimit, seedQuota(cid2, nil, 64), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{plainWrite}
 			eff.ReturnData = oversizedReturn
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-13",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-13",
 		"ReturnData over MaxReturnData at a plasma_limit that leaves nothing for the effect charge: step 6 precedes step 7, so OUT_OF_GAS, not RESULT_TOO_LARGE",
 		codec.StatusOutOfGas, zeroChargeLimit, nil, nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.ReturnData = oversizedReturn
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-14",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-14",
 		"an outbox message whose source_contract is another contract, and a reserved-key write: step 2's outbox attribution check precedes step 3, so RUNTIME_FAULT, not UNAUTHORIZED",
 		codec.StatusRuntimeFault, callPlasmaLimit, seeded(), capsOfOne(),
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
@@ -1703,13 +1731,13 @@ func callVectors(t *testing.T) []vectorSpec {
 	footprintBreach := func(idx uint64) []codec.OutboxMessage {
 		return append(footprintOutbox(idx), withdrawal(idx, 16, assetsTestAssetDistinct(17), 1))
 	}
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-15",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-15",
 		"withdrawals naming 17 distinct capped assets at a plasma_limit that leaves nothing for the effect charge: the step 5a footprint check precedes step 6, so RUNTIME_FAULT, not OUT_OF_GAS",
 		codec.StatusRuntimeFault, zeroChargeLimit, nil, capsOf(1000, assetsTestAssetRange(1, 17)...),
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
 			eff.Outbox = footprintBreach(idx)
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-ORDER-16",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-ORDER-16",
 		"withdrawals naming 17 distinct capped assets and a reserved-key write: step 3 precedes the step 5a footprint check, so UNAUTHORIZED, not RUNTIME_FAULT",
 		codec.StatusUnauthorized, callPlasmaLimit, seeded(), capsOf(1000, assetsTestAssetRange(1, 17)...),
 		effectsBlob(t, func(idx uint64, eff *codec.ContractEffects) {
@@ -1721,13 +1749,13 @@ func callVectors(t *testing.T) []vectorSpec {
 
 	// --- state, reserved-key, quota and deposit rows.
 
-	specs = append(specs, orderVector(nextIndex(), "CV-STATE-1",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-STATE-1",
 		"deleting a key absent from the pre-state: a well-formed no-op that commits its EMPTY entry, leaves the root unchanged and reads no quota leaf",
 		codec.StatusSuccess, callPlasmaLimit, nil, nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{{LocalKey: []byte("gone"), Value: nil}}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-STATE-2",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-STATE-2",
 		"an EMPTY deletion sentinel followed by stray value bytes: EMPTY carries no value bytes, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
@@ -1736,14 +1764,14 @@ func callVectors(t *testing.T) []vectorSpec {
 				return append(append(append([]byte{}, b[:26]...), 0x00, 0x00, 0x00, 0x01, 0xAB), b[26:]...)
 			})
 		}))
-	specs = append(specs, orderVector(nextIndex(), "CV-STATE-3",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-STATE-3",
 		"rewriting a key with its current value: the entry is committed, the root is unchanged, and the net quota change is 0, so no quota entry is committed",
 		codec.StatusSuccess, callPlasmaLimit,
 		seedQuota(cid2, map[domain.Path][]byte{derive(cid2, []byte("same")): {0x07}}, vectorQuota), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
 			eff.StateDiff = []codec.LocalStateDiffEntry{{LocalKey: []byte("same"), Value: []byte{0x07}}}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-RESERVED-1",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-RESERVED-1",
 		"writes to 0x00, 0x0000, 0x0006 and 0x000100, each near a reserved key but none equal to one: reserved keys match exactly, never by prefix or range, so SUCCESS",
 		codec.StatusSuccess, callPlasmaLimit, seeded(), nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
@@ -1754,7 +1782,7 @@ func callVectors(t *testing.T) []vectorSpec {
 				{LocalKey: []byte{0x00, 0x01, 0x00}, Value: []byte{0x01}},
 			}
 		})))
-	specs = append(specs, orderVector(nextIndex(), "CV-QUOTA-9",
+	specs = append(specs, orderVector(t, nextIndex(), "CV-QUOTA-9",
 		"a write by a contract with no quota leaf: an absent leaf means purchased = used = 0, so STORAGE_QUOTA_EXCEEDED at metered plus effect gas",
 		codec.StatusStorageQuotaExceeded, callPlasmaLimit, nil, nil,
 		effectsBlob(t, func(_ uint64, eff *codec.ContractEffects) {
@@ -1803,13 +1831,14 @@ func callVectors(t *testing.T) []vectorSpec {
 	{
 		idx := nextIndex()
 		blob := encodeEffects(t, codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx})
+		loadCost := loadCostOf(t, blobModule(blob))
 		specs = append(specs, vectorSpec{
 			ID:             "EXEC-DEP-8",
 			Purpose:        "the pre-execution initial-memory charge is unaffordable on an input carrying a deposit: OUT_OF_GAS, and the full deposit is refunded",
 			Shape:          "call",
 			BatchID:        2,
 			Ctx:            stdCtx(idx),
-			Args:           codec.DepositArgs{TargetContract: cid2, PlasmaLimit: module.InitialMemoryCost(1) - 1, DepositAsset: testAsset(), DepositAmount: u256(1000)},
+			Args:           codec.DepositArgs{TargetContract: cid2, PlasmaLimit: loadCost + module.InitialMemoryCost(1) - 1, DepositAsset: testAsset(), DepositAmount: u256(1000)},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
 			WithdrawalCaps: capsOfOne(),
@@ -1891,7 +1920,7 @@ func callVectors(t *testing.T) []vectorSpec {
 		blob := segBlob(t, idx)
 		specs = append(specs, vectorSpec{
 			ID:         "CV-LOCALS-1",
-			Purpose:    "a function declaring `MaxLocalsPerFunction` (8,192) `i64` locals pays `ceil(8192 / locals_per_gas)` once at entry: `SUCCESS` at the metered gas",
+			Purpose:    "a function declaring `MaxLocalsPerFunction` (8,192) `i64` locals pays `gas_per_local × 8192` once at entry: `SUCCESS` at the metered gas",
 			Shape:      "call",
 			BatchID:    2,
 			Ctx:        stdCtx(idx),
@@ -1905,20 +1934,150 @@ func callVectors(t *testing.T) []vectorSpec {
 	{
 		idx := nextIndex()
 		blob := segBlob(t, idx)
+		localsMod := localsCallModule(localsDecl(MaxLocalsPerFunction, 0x7E), returnBlobBody(blobOffset, len(blob)), []dataSeg{{offset: blobOffset, bytes: blob}})
 		specs = append(specs, vectorSpec{
 			ID:         "CV-LOCALS-2",
 			Purpose:    "the same call one gas short of that function's entry segment: `OUT_OF_GAS` before its first instruction runs",
 			Shape:      "call",
 			BatchID:    2,
 			Ctx:        stdCtx(idx),
-			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: module.InitialMemoryCost(1) + costOf(t, 0x10, 0x42, 0x0B, 0x0B) + module.LocalsEntryCost(MaxLocalsPerFunction) - 1},
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCostOf(t, localsMod) + module.InitialMemoryCost(1) + costOf(t, 0x10, 0x42, 0x0B, 0x0B) + module.LocalsEntryCost(MaxLocalsPerFunction) - 1},
 			ContractID: cid2,
-			Module:     localsCallModule(localsDecl(MaxLocalsPerFunction, 0x7E), returnBlobBody(blobOffset, len(blob)), []dataSeg{{offset: blobOffset, bytes: blob}}),
+			Module:     localsMod,
 			WantStatus: codec.StatusOutOfGas,
 		})
 	}
 
 	specs = append(specs, moduleVectors(t, nextIndex)...)
+	specs = append(specs, chargeVectors(t, nextIndex)...)
+
+	return specs
+}
+
+// chargeVectors returns the vectors for the per-input load charge, the result-blob charge and
+// the per-key witness charge, drawing their indices from nextIndex.
+func chargeVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	var specs []vectorSpec
+
+	{
+		idx := nextIndex()
+		blob := encodeEffects(t, codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx})
+		mod := blobModule(blob)
+		specs = append(specs, vectorSpec{
+			ID:         "CV-PRELOAD-OOG-1",
+			Purpose:    "a plasma_limit one short of the per-input load charge: `OUT_OF_GAS` at the whole plasma_limit before the module loads; the witness set is only the two keys the runtime reads on every call, which the load charge prices",
+			Shape:      "call",
+			BatchID:    2,
+			Ctx:        stdCtx(idx),
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCostOf(t, mod) - 1},
+			ContractID: cid2,
+			Module:     mod,
+			WantStatus: codec.StatusOutOfGas,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		blob := encodeEffects(t, codec.ContractEffects{
+			Version:          codec.ExecutionResultVersion,
+			GlobalInputIndex: idx,
+			ReturnData:       []byte{0x01},
+		})
+		mod := blobModule(blob)
+		specs = append(specs, vectorSpec{
+			ID:         "CV-BLOB-OOG-1",
+			Purpose:    "a plasma_limit one short of the result-blob charge for the returned blob: `OUT_OF_GAS`, and the blob is never decoded",
+			Shape:      "call",
+			BatchID:    2,
+			Ctx:        stdCtx(idx),
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCostOf(t, mod) + module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B) + module.ResultBlobCost(len(blob)) - 1},
+			ContractID: cid2,
+			Module:     mod,
+			WantStatus: codec.StatusOutOfGas,
+		})
+	}
+
+	keyA, keyB := []byte("keyA"), []byte("keyB")
+	const (
+		keyAOffset        = 1024
+		keyBOffset        = 1040
+		witnessBlobOffset = 1056
+		witnessOutPtr     = 2048
+	)
+	pathA := derive(cid2, keyA)
+	valueA := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+
+	{
+		idx := nextIndex()
+		blob := encodeEffects(t, codec.ContractEffects{
+			Version:          codec.ExecutionResultVersion,
+			GlobalInputIndex: idx,
+			StateDiff: []codec.LocalStateDiffEntry{
+				{LocalKey: keyA, Value: []byte{9, 9, 9, 9, 9, 9, 9, 9}},
+				{LocalKey: []byte("keyC"), Value: []byte{7, 7, 7, 7}},
+			},
+		})
+		var body []byte
+		i32 := func(v int64) {
+			body = append(body, 0x41)
+			body = appendVarS64(body, v)
+		}
+		i32(keyAOffset)
+		i32(int64(len(keyA)))
+		body = append(body, 0x10, 0x00, 0x1A) // storage_len(A); drop
+		for _, k := range []struct {
+			off int64
+			key []byte
+		}{{keyAOffset, keyA}, {keyBOffset, keyB}} {
+			i32(k.off)
+			i32(int64(len(k.key)))
+			i32(witnessOutPtr)
+			i32(32)
+			body = append(body, 0x10, 0x01, 0x1A) // storage_read; drop
+		}
+		body = append(body, returnBlobBody(witnessBlobOffset, len(blob))...)
+		mod := buildWasmModule(runModuleSpec([]string{"storage_len", "storage_read"}, 1, []byte{0x00}, body,
+			[]dataSeg{{offset: keyAOffset, bytes: keyA}, {offset: keyBOffset, bytes: keyB}, {offset: witnessBlobOffset, bytes: blob}}))
+		specs = append(specs, vectorSpec{
+			ID:            "CV-WITNESS-1",
+			Purpose:       "storage_len and storage_read of A, storage_read of an absent B, then a StateDiff overwriting A and creating C that the run never read: `SUCCESS`, with one witness charge for each of A, B and C, one for the quota key the net growth makes the runtime read, and two inside the load charge for the code-hash keys: six in all, matching the six keys in `witness_keys`",
+			Shape:         "call",
+			BatchID:       2,
+			Ctx:           stdCtx(idx),
+			Args:          codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
+			ContractID:    cid2,
+			Module:        mod,
+			ExtraPreState: seedQuota(cid2, map[domain.Path][]byte{pathA: valueA}, vectorQuota),
+			WantStatus:    codec.StatusSuccess,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		blob := encodeEffects(t, codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx})
+		body := []byte{0x41}
+		body = appendVarS64(body, keyAOffset)
+		body = append(body, 0x41)
+		body = appendVarS64(body, int64(len(keyA)))
+		body = append(body, 0x10, 0x00, 0x1A) // storage_len(A); drop
+		body = append(body, returnBlobBody(witnessBlobOffset, len(blob))...)
+		mod := buildWasmModule(runModuleSpec([]string{"storage_len"}, 1, []byte{0x00}, body,
+			[]dataSeg{{offset: keyAOffset, bytes: keyA}, {offset: witnessBlobOffset, bytes: blob}}))
+		specs = append(specs, vectorSpec{
+			ID:            "CV-WITNESS-OOG-1",
+			Purpose:       "a storage_len whose host base charge is affordable but whose witness charge is one gas short: `OUT_OF_GAS`, the state is never read, and `witness_keys` holds only the two keys the runtime reads on every call",
+			Shape:         "call",
+			BatchID:       2,
+			Ctx:           stdCtx(idx),
+			Args:          codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCostOf(t, mod) + module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x10, 0x1A, 0x42, 0x0B) + module.HostCost(module.HostStorageLen, 0) + module.WitnessKeyCost() - 1},
+			ContractID:    cid2,
+			Module:        mod,
+			ExtraPreState: seedQuota(cid2, map[domain.Path][]byte{pathA: valueA}, vectorQuota),
+			WantStatus:    codec.StatusOutOfGas,
+		})
+	}
 
 	return specs
 }
@@ -1969,7 +2128,7 @@ func abortVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 	}
 
 	exhausted := callArgs
-	exhausted.PlasmaLimit = module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x41, 0x10, 0x42, 0x0B) + module.HostCost(module.HostAbort, 64) - 1
+	exhausted.PlasmaLimit = loadCostOf(t, abortModule(abortCallBody(7, blobOffset, 64), atBlob(revertPattern(64)))) + module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x41, 0x10, 0x42, 0x0B) + module.HostCost(module.HostAbort, 64) - 1
 	payable := callArgs
 	payable.DepositAsset = testAsset()
 	payable.DepositAmount = u256(1000)

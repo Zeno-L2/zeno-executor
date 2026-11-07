@@ -9,7 +9,7 @@ env:
   # go.mod replaces go-zenon with ../../zenon-network/go-zenon, so CI checks out
   # this repository and go-zenon in that layout, with go-zenon at this commit.
   GO_ZENON_REPO: digitalSloth/go-zenon
-  GO_ZENON_REF: 938fca3b7787da86827a5eb63371509b36e14761
+  GO_ZENON_REF: 2835c436b197fece5c76adf4ba8dc1decca2e3ea
 
 jobs:
   test:

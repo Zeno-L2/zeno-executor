@@ -70,7 +70,33 @@ type memoryGrowSurcharge struct {
 
 // functionEntry is the artifact's function_entry object.
 type functionEntry struct {
-	LocalsPerGas uint64 `json:"locals_per_gas"`
+	GasPerLocal uint64 `json:"gas_per_local"`
+}
+
+// perInputCharges is the artifact's per_input_charges object.
+type perInputCharges struct {
+	MinCall     uint64 `json:"min_call"`
+	Instantiate struct {
+		PerGlobal       uint64 `json:"per_global"`
+		PerFunction     uint64 `json:"per_function"`
+		PerDataSegment  uint64 `json:"per_data_segment"`
+		PerElementEntry uint64 `json:"per_element_entry"`
+		PerTableEntry   uint64 `json:"per_table_entry"`
+	} `json:"instantiate"`
+	Code struct {
+		Per32Bytes uint64 `json:"per_32_bytes"`
+	} `json:"code"`
+	RuntimeWitnessKeys uint64 `json:"runtime_witness_keys"`
+}
+
+// resultBlob is the artifact's result_blob object.
+type resultBlob struct {
+	Per32Bytes uint64 `json:"per_32_bytes"`
+}
+
+// witnessKey is the artifact's witness_key object.
+type witnessKey struct {
+	Cost uint64 `json:"cost"`
 }
 
 // surcharges is the artifact's surcharges object.
@@ -113,9 +139,12 @@ type gasTable struct {
 	Opcodes                    []opcodeEntry              `json:"opcodes"`
 	MemoryModel                memoryModel                `json:"memory_model"`
 	FunctionEntry              functionEntry              `json:"function_entry"`
+	PerInputCharges            perInputCharges            `json:"per_input_charges"`
 	Surcharges                 surcharges                 `json:"surcharges"`
 	HostFunctions              hostFunctions              `json:"host_functions"`
 	PostExecutionEffectCharges postExecutionEffectCharges `json:"post_execution_effect_charges"`
+	ResultBlob                 resultBlob                 `json:"result_blob"`
+	WitnessKey                 witnessKey                 `json:"witness_key"`
 
 	opcodeCosts     map[Opcode]uint64
 	brTableBaseCost uint64
@@ -155,8 +184,26 @@ func mustParseGasTable(raw []byte) gasTable {
 	if !brTableFound {
 		panic("module: gas table has no br_table opcode entry")
 	}
-	if t.FunctionEntry.LocalsPerGas == 0 {
-		panic("module: gas table function_entry.locals_per_gas = 0, want >= 1")
+	pic := t.PerInputCharges
+	for _, f := range []struct {
+		name  string
+		value uint64
+	}{
+		{"function_entry.gas_per_local", t.FunctionEntry.GasPerLocal},
+		{"per_input_charges.min_call", pic.MinCall},
+		{"per_input_charges.instantiate.per_global", pic.Instantiate.PerGlobal},
+		{"per_input_charges.instantiate.per_function", pic.Instantiate.PerFunction},
+		{"per_input_charges.instantiate.per_data_segment", pic.Instantiate.PerDataSegment},
+		{"per_input_charges.instantiate.per_element_entry", pic.Instantiate.PerElementEntry},
+		{"per_input_charges.instantiate.per_table_entry", pic.Instantiate.PerTableEntry},
+		{"per_input_charges.code.per_32_bytes", pic.Code.Per32Bytes},
+		{"per_input_charges.runtime_witness_keys", pic.RuntimeWitnessKeys},
+		{"result_blob.per_32_bytes", t.ResultBlob.Per32Bytes},
+		{"witness_key.cost", t.WitnessKey.Cost},
+	} {
+		if f.value == 0 {
+			panic(fmt.Sprintf("module: gas table %s = 0, want >= 1", f.name))
+		}
 	}
 
 	return t
@@ -191,15 +238,10 @@ func BrTableCost(targets int) uint64 {
 }
 
 // LocalsEntryCost returns the charge a function's entry segment carries for declared locals
-// (parameters excluded): ceil(declared / locals_per_gas), 0 when declared is 0. It never
-// overflows: it divides before rounding up.
+// (parameters excluded): gas_per_local * declared, 0 when declared is 0. A validated module
+// declares at most MaxLocalsPerFunction locals, so the product cannot overflow.
 func LocalsEntryCost(declared uint64) uint64 {
-	k := table.FunctionEntry.LocalsPerGas
-	q := declared / k
-	if declared%k != 0 {
-		q++
-	}
-	return q
+	return table.FunctionEntry.GasPerLocal * declared
 }
 
 // MemoryGrowPageCost returns only the per-page surcharge for growing memory by pages pages
@@ -275,6 +317,33 @@ func EffectCost(e Effect) uint64 {
 		panic(fmt.Sprintf("module: unknown effect kind %d", e.Kind))
 	}
 	return c.Base + c.Per32Bytes*ceilDiv32(e.Bytes)
+}
+
+// LoadCost returns the per-input charge for a deployed target of shape s: min_call, the
+// instantiate terms for its declared structural counts, the code term for its instrumented
+// length, and the witness charge for the runtime_witness_keys state keys the runtime itself
+// proves on every call. It is paid before the module loads.
+func LoadCost(s Shape) uint64 {
+	c := table.PerInputCharges
+	return c.MinCall +
+		c.Instantiate.PerGlobal*uint64(s.Globals) +
+		c.Instantiate.PerFunction*uint64(s.Functions) +
+		c.Instantiate.PerDataSegment*uint64(s.DataSegments) +
+		c.Instantiate.PerElementEntry*uint64(s.ElementEntries) +
+		c.Instantiate.PerTableEntry*uint64(s.TableEntries) +
+		c.Code.Per32Bytes*((uint64(s.InstrumentedBytes)+31)/32) +
+		c.RuntimeWitnessKeys*table.WitnessKey.Cost
+}
+
+// ResultBlobCost returns the charge for a returned ContractEffects blob of n bytes:
+// result_blob.per_32_bytes * ceil(n / 32), 0 for an empty blob.
+func ResultBlobCost(n int) uint64 {
+	return table.ResultBlob.Per32Bytes * ceilDiv32(n)
+}
+
+// WitnessKeyCost returns the charge for one distinct derived state key a run proves.
+func WitnessKeyCost() uint64 {
+	return table.WitnessKey.Cost
 }
 
 // ceilDiv32 returns ceil(n / 32) as a uint64, returning 0 for n <= 0 as defence-in-depth so

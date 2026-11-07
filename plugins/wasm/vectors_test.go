@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"testing"
@@ -515,12 +516,19 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 
 	// The returned blob: an independent engine.Run over a throwaway accessor, so this run's
 	// own storage_len observation never enters the committed witness set (acc's).
+	// A budget below the load charge never reaches the engine, so the probe is skipped: out
+	// stays zero and no blob exists.
 	probeAcc := store.Accessor()
-	out, err := p.engine.Run(engine.HostContext{State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit)
-	if err != nil {
-		t.Fatalf("%s: engine.Run: %v", spec.ID, err)
+	loadCost := loadCostOf(t, spec.Module)
+	var out engine.Outcome
+	haveBlob := false
+	if args.PlasmaLimit >= loadCost {
+		out, err = p.engine.Run(engine.HostContext{State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost)
+		if err != nil {
+			t.Fatalf("%s: engine.Run: %v", spec.ID, err)
+		}
+		haveBlob = out.Kind == engine.Returned && out.Ret >= 0
 	}
-	haveBlob := out.Kind == engine.Returned && out.Ret >= 0
 
 	eff, err := p.Apply(acc, decoded)
 	if err != nil {
@@ -537,15 +545,59 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 	if eff.CodeHash != instrumentedCodeHash {
 		t.Fatalf("%s: eff.CodeHash = %x, want %x", spec.ID, eff.CodeHash, instrumentedCodeHash)
 	}
+	w := module.WitnessKeyCost()
+	quotaPath := derive(spec.ContractID, keyQuota)
+	// derivedPaths and growth describe the decoded blob's StateDiff against the pre-state; they
+	// are only meaningful once the blob decodes.
+	var derivedPaths []domain.Path
+	growth := false
+	if haveBlob && len(out.ResultBlob) <= MaxResultBlob {
+		if decodedBlob, err := codec.DecodeContractEffects(out.ResultBlob); err == nil {
+			var delta int64
+			for _, e := range decodedBlob.StateDiff {
+				path := derive(spec.ContractID, e.LocalKey)
+				derivedPaths = append(derivedPaths, path)
+				if e.Value != nil {
+					delta += leafSize(len(e.Value))
+				}
+				if old, present := spec.ExtraPreState[path]; present {
+					delta -= leafSize(len(old))
+				}
+			}
+			growth = delta != 0
+		}
+	}
+	blobGas := uint64(0)
+	if haveBlob {
+		blobGas = module.ResultBlobCost(len(out.ResultBlob))
+	}
 	switch eff.Status {
 	case codec.StatusSuccess:
 		decodedBlob, err := codec.DecodeContractEffects(out.ResultBlob)
 		if err != nil {
 			t.Fatalf("%s: DecodeContractEffects: %v", spec.ID, err)
 		}
-		wantGasUsed := out.GasUsed + effectCharge(decodedBlob)
+		unwitnessed := uint64(0)
+		for _, path := range derivedPaths {
+			if _, ok := out.Witnessed[path]; !ok {
+				unwitnessed++
+			}
+		}
+		wantGasUsed := loadCost + out.GasUsed + blobGas + effectCharge(decodedBlob) + w*unwitnessed
+		if growth {
+			wantGasUsed += w
+		}
 		if eff.GasUsed != wantGasUsed {
 			t.Fatalf("%s: eff.GasUsed = %d, want %d", spec.ID, eff.GasUsed, wantGasUsed)
+		}
+		hasQuotaEntry := false
+		for _, e := range eff.StateDiff {
+			if e.Path == quotaPath {
+				hasQuotaEntry = true
+			}
+		}
+		if hasQuotaEntry != growth {
+			t.Fatalf("%s: StateDiff carries the quota entry = %v, want growth = %v", spec.ID, hasQuotaEntry, growth)
 		}
 		if !bytes.Equal(decodedBlob.ReturnData, eff.ReturnData) {
 			t.Fatalf("%s: decoded blob ReturnData disagrees with eff.ReturnData", spec.ID)
@@ -554,8 +606,8 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 			t.Fatalf("%s: decoded blob ClaimedDeposit disagrees with eff.ClaimedDeposit", spec.ID)
 		}
 	case codec.StatusRuntimeFault:
-		if eff.GasUsed != out.GasUsed {
-			t.Fatalf("%s: eff.GasUsed = %d, want %d (metered)", spec.ID, eff.GasUsed, out.GasUsed)
+		if want := loadCost + out.GasUsed + blobGas; eff.GasUsed != want {
+			t.Fatalf("%s: eff.GasUsed = %d, want %d (metered)", spec.ID, eff.GasUsed, want)
 		}
 	}
 
@@ -565,6 +617,41 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 	}
 
 	ref := refDerive(t, eff, acc, spec.Ctx.GlobalInputIndex, spec.BatchID, preStateRoot, postStateRoot, inputHash)
+
+	// The witness set the driver proves must equal the set the gas charged: the two runtime
+	// reads, the keys the contract accessed, and, once the post-execution steps ran, the
+	// StateDiff keys and the quota key when it was read. An OUT_OF_GAS may prove more than
+	// it charged, because the runtime reads its keys before the budget can pay for them.
+	proven := make(map[domain.Path]bool, len(ref.WitnessKeys))
+	for _, path := range ref.WitnessKeys {
+		proven[path] = true
+	}
+	charged := map[domain.Path]bool{
+		derive(spec.ContractID, keyCodeHash):    true,
+		derive(spec.ContractID, keyPreCodeHash): true,
+	}
+	for path := range out.Witnessed {
+		charged[path] = true
+	}
+	past6 := eff.Status == codec.StatusSuccess || eff.Status == codec.StatusStorageQuotaExceeded ||
+		(eff.Status == codec.StatusResultTooLarge && haveBlob && len(out.ResultBlob) <= MaxResultBlob)
+	if past6 {
+		for _, path := range derivedPaths {
+			charged[path] = true
+		}
+		if growth {
+			charged[quotaPath] = true
+		}
+	}
+	if eff.Status == codec.StatusOutOfGas {
+		for path := range charged {
+			if !proven[path] {
+				t.Fatalf("%s: charged key %x is not in the proven witness set", spec.ID, path)
+			}
+		}
+	} else if !reflect.DeepEqual(charged, proven) {
+		t.Fatalf("%s: charged witness keys %v differ from the proven set %v", spec.ID, charged, proven)
+	}
 
 	witnessKeys := make([]string, len(ref.WitnessKeys))
 	for i, path := range ref.WitnessKeys {
@@ -1039,7 +1126,7 @@ func assertChainedRoots(t *testing.T, vectors []vectorJSON, pairs [][2]string) {
 // module bytes, is what stops a hand-edited gas_used or receipt_hex being laundered through a
 // regeneration. Stdlib SHA-256, not the protocol's SHA3-256: this is a repository integrity
 // check, not a consensus value.
-const vectorFileDigest = "8d111b58b1fb2c5eb0b52c21c891024035165feeb9f16bd0b463fbb20bee5213"
+const vectorFileDigest = "81d73132371fe1bcfec57bb5cdbbf80deb2d252df52c2ddbcb7370b3f9c0d860"
 
 // TestVectorFileDigest fails loudly if the artifact's bytes changed.
 func TestVectorFileDigest(t *testing.T) {

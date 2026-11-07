@@ -1,0 +1,36 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Zeno-L2/zeno-executor/internal/batch
+cpu: Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+BenchmarkPresentKeyWitness/leaves=1000-2         	  333435	      3221 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000-2         	  357626	      3176 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000-2         	  341188	      3234 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000-2         	  347146	      3210 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000-2         	  352587	      3250 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000-2         	  348560	      3870 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000-2         	  333700	      3367 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000-2         	  334831	      3387 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000-2         	  334362	      3366 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000-2         	  330964	      3329 ns/op	       466.4 proof-B/op	     528 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  247576	      5050 ns/op	       677.2 proof-B/op	     875 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  249270	      5010 ns/op	       677.2 proof-B/op	     874 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  253514	      4977 ns/op	       677.2 proof-B/op	     872 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  268417	      4909 ns/op	       677.2 proof-B/op	     865 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  250970	      4979 ns/op	       677.2 proof-B/op	     873 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  256190	      4961 ns/op	       677.2 proof-B/op	     871 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  246567	      5104 ns/op	       677.2 proof-B/op	     875 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  260966	      4919 ns/op	       677.2 proof-B/op	     868 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  255961	      5133 ns/op	       677.2 proof-B/op	     871 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=100000-2       	  256090	      4928 ns/op	       677.2 proof-B/op	     871 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  207829	      6042 ns/op	       783.4 proof-B/op	    1201 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  214150	      7959 ns/op	       783.4 proof-B/op	    1450 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  216760	      8039 ns/op	       783.4 proof-B/op	    1443 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  210598	      6027 ns/op	       783.4 proof-B/op	    1198 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  213244	      8197 ns/op	       783.4 proof-B/op	    1452 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  211455	      6323 ns/op	       783.4 proof-B/op	    1198 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  213650	      8031 ns/op	       783.4 proof-B/op	    1451 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  211107	      6145 ns/op	       783.4 proof-B/op	    1198 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  207160	      6044 ns/op	       783.4 proof-B/op	    1202 B/op	       2 allocs/op
+BenchmarkPresentKeyWitness/leaves=1000000-2      	  211339	      6232 ns/op	       783.4 proof-B/op	    1198 B/op	       2 allocs/op
+PASS
+ok  	github.com/Zeno-L2/zeno-executor/internal/batch	364.416s

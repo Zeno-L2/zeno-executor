@@ -1,6 +1,7 @@
 package wasm
 
 import (
+	"encoding/binary"
 	"fmt"
 
 	"github.com/zenon-network/go-zenon/common/types"
@@ -49,8 +50,8 @@ func toCallArgs(args codec.InputArgs) (callArgs, bool) {
 
 // applyCall runs the execution pipeline for a kind-0/1 input: two
 // unconditional reserved reads, deployed-target detection, module
-// loading, frame assembly and encoding, engine execution, and
-// settlement.
+// loading, frame assembly and encoding, the per-input load charge,
+// engine execution, and settlement.
 func (p *Plugin) applyCall(state domain.StateAccess, ctx domain.InputContext, args callArgs) (domain.Effects, error) {
 	// Both reserved reads are unconditional, in this order, and come
 	// before any code-store lookup, so the observed key set depends
@@ -99,21 +100,36 @@ func (p *Plugin) applyCall(state domain.StateAccess, ctx domain.InputContext, ar
 	var preCodeHash types.Hash
 	copy(preCodeHash[:], preCodeHashLeaf)
 
-	instrumented, err := p.loadInstrumented(codeHash, preCodeHash, preCodeHashPresent)
-	if err != nil {
-		return domain.Effects{}, fmt.Errorf("wasm: apply call: %w", err)
-	}
-
 	frame := buildFrame(p.chainID, ctx, args, s.CodeHash)
 	encodedFrame, err := frame.Encode()
 	if err != nil {
 		return domain.Effects{}, fmt.Errorf("wasm: apply call: encode frame: %w", err)
 	}
 
-	out, err := p.engine.Run(engine.HostContext{State: state, ContractID: args.TargetContract}, s.CodeHash, instrumented, encodedFrame, s.GasBudget)
+	// The per-input load charge is paid before the module is compiled or run. Its inputs
+	// are the module's shape, a pure function of the instrumented bytes, so the charge is
+	// the same whether the shape comes from its code-store entry or from the module.
+	shape, instrumented, err := p.moduleShape(codeHash, preCodeHash, preCodeHashPresent)
+	if err != nil {
+		return domain.Effects{}, fmt.Errorf("wasm: apply call: %w", err)
+	}
+	loadCost := module.LoadCost(shape)
+	if gasBudget < loadCost {
+		return s.fail(codec.StatusOutOfGas, gasBudget), nil
+	}
+
+	if instrumented == nil {
+		instrumented, err = p.loadInstrumented(codeHash, preCodeHash, preCodeHashPresent)
+		if err != nil {
+			return domain.Effects{}, fmt.Errorf("wasm: apply call: %w", err)
+		}
+	}
+
+	out, err := p.engine.Run(engine.HostContext{State: state, ContractID: args.TargetContract}, s.CodeHash, instrumented, encodedFrame, gasBudget-loadCost)
 	if err != nil {
 		return domain.Effects{}, fmt.Errorf("wasm: apply call: run: %w", err)
 	}
+	out.GasUsed += loadCost
 
 	return s.settle(out)
 }
@@ -175,4 +191,78 @@ func (p *Plugin) loadInstrumented(codeHash, preCodeHash types.Hash, prePresent b
 		return nil, fmt.Errorf("wasm: load instrumented: %w", err)
 	}
 	return instrumented, nil
+}
+
+// shapeRecordVersion is the first byte of a stored shape. A change to how Shape is counted
+// bumps it, so older entries are re-derived instead of giving different gas.
+const shapeRecordVersion = 1
+
+// shapeRecordLen is the version byte plus the six big-endian u32 Shape fields.
+const shapeRecordLen = 1 + 6*4
+
+// encodeShape is the shape record: shapeRecordVersion, then the six module.Shape fields as
+// big-endian u32 in declaration order.
+func encodeShape(s module.Shape) []byte {
+	b := make([]byte, shapeRecordLen)
+	b[0] = shapeRecordVersion
+	for i, v := range []uint32{s.InstrumentedBytes, s.Globals, s.Functions, s.DataSegments, s.ElementEntries, s.TableEntries} {
+		binary.BigEndian.PutUint32(b[1+4*i:], v)
+	}
+	return b
+}
+
+// decodeShape reads a shape record. It reports false for any length other than
+// shapeRecordLen or a version other than shapeRecordVersion.
+func decodeShape(b []byte) (module.Shape, bool) {
+	if len(b) != shapeRecordLen || b[0] != shapeRecordVersion {
+		return module.Shape{}, false
+	}
+	u := func(i int) uint32 { return binary.BigEndian.Uint32(b[1+4*i:]) }
+	return module.Shape{
+		InstrumentedBytes: u(0),
+		Globals:           u(1),
+		Functions:         u(2),
+		DataSegments:      u(3),
+		ElementEntries:    u(4),
+		TableEntries:      u(5),
+	}, true
+}
+
+// storeShape derives instrumented's Shape and writes its entry under codeHash. An error is a
+// halt.
+func (p *Plugin) storeShape(codeHash types.Hash, instrumented []byte) (module.Shape, error) {
+	shape, err := module.ShapeOf(instrumented)
+	if err != nil {
+		return module.Shape{}, fmt.Errorf("wasm: store shape: %w", err)
+	}
+	if err := p.store.put(entryModuleShape, codeHash[:], encodeShape(shape)); err != nil {
+		return module.Shape{}, fmt.Errorf("wasm: store shape: %w", err)
+	}
+	return shape, nil
+}
+
+// moduleShape returns codeHash's Shape from its code-store entry. When the entry is absent
+// or malformed it loads the instrumented module, stores its Shape and returns the loaded
+// bytes as instrumented, so the caller does not load them again; instrumented is nil when
+// the entry was present.
+func (p *Plugin) moduleShape(codeHash, preCodeHash types.Hash, prePresent bool) (shape module.Shape, instrumented []byte, err error) {
+	record, ok, err := p.store.get(entryModuleShape, codeHash[:])
+	if err != nil {
+		return module.Shape{}, nil, fmt.Errorf("wasm: module shape: %w", err)
+	}
+	if ok {
+		if stored, ok := decodeShape(record); ok {
+			return stored, nil, nil
+		}
+	}
+
+	instrumented, err = p.loadInstrumented(codeHash, preCodeHash, prePresent)
+	if err != nil {
+		return module.Shape{}, nil, err
+	}
+	shape, err = p.storeShape(codeHash, instrumented)
+	if err != nil {
+		return module.Shape{}, nil, err
+	}
+	return shape, instrumented, nil
 }

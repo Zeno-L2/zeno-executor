@@ -1,0 +1,30 @@
+
+== warm module cache and build
+
+== steal sampler
+
+== plugins/wasm BenchmarkCalibrateNsPerGas
+
+== plugins/wasm BenchmarkResultBlobAtBound
+
+== plugins/wasm BenchmarkResultBlobAtTrueBound
+
+== plugins/wasm BenchmarkCompileMissAtBound
+
+== plugins/wasm BenchmarkInstantiateAtCaps
+
+== plugins/wasm BenchmarkCodeStoreReloadAtBound
+
+== internal/batch BenchmarkAbsentKeyWitness
+
+== internal/batch BenchmarkPresentKeyWitness
+
+== internal/batch BenchmarkWithdrawals
+
+== plugins/wasm BenchmarkLocalsZeroing
+
+== plugins/wasm BenchmarkLocalsLoopAtBudget
+
+== plugins/wasm BenchmarkControlTransferLoopAtBudget
+
+== summary (median ns/gas per sub-benchmark, from the raw logs)

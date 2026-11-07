@@ -39,12 +39,10 @@ func leafSize(length int) int64 {
 	return StateLeafOverhead + int64(length)
 }
 
-// chargeQuota is step 6a. It sums the net change in counted leaf bytes
-// across the contract's derived entries and applies it to the quota
-// leaf. It returns the diff with the updated quota entry appended, or
-// ok == false when the change exceeds the purchased quota. A net change
-// of zero reads no quota leaf and adds no entry. An error means halt.
-func (s settlement) chargeQuota(diff []domain.StateDiffEntry) ([]domain.StateDiffEntry, bool, error) {
+// quotaDelta sums the net change in counted leaf bytes across the
+// contract's derived entries. It reads no quota leaf. An error means
+// halt.
+func (s settlement) quotaDelta(diff []domain.StateDiffEntry) (int64, error) {
 	var delta int64
 	for _, e := range diff {
 		if e.Value != nil {
@@ -52,16 +50,20 @@ func (s settlement) chargeQuota(diff []domain.StateDiffEntry) ([]domain.StateDif
 		}
 		length, present, err := s.State.Len(e.Path)
 		if err != nil {
-			return nil, false, fmt.Errorf("wasm: charge quota: read leaf length: %w", err)
+			return 0, fmt.Errorf("wasm: quota delta: read leaf length: %w", err)
 		}
 		if present {
 			delta -= leafSize(length)
 		}
 	}
-	if delta == 0 {
-		return diff, true, nil
-	}
+	return delta, nil
+}
 
+// chargeQuota is step 6a. It applies a non-zero delta to the quota leaf:
+// it reads the leaf and returns the diff with the updated quota entry
+// appended, or ok == false when the growth exceeds the purchased quota.
+// Callers call it only when delta != 0. An error means halt.
+func (s settlement) chargeQuota(diff []domain.StateDiffEntry, delta int64) ([]domain.StateDiffEntry, bool, error) {
 	quotaPath := derive(s.ContractID, keyQuota)
 	leaf, present, err := s.State.Read(quotaPath)
 	if err != nil {

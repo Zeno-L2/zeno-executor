@@ -1,0 +1,26 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Zeno-L2/zeno-executor/plugins/wasm
+cpu: Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      51	  23613039 ns/op	         0 gas/op	 1070292 B/op	     151 allocs/op
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      52	  22259276 ns/op	         0 gas/op	 1070252 B/op	     151 allocs/op
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      48	  22067250 ns/op	         0 gas/op	 1070248 B/op	     151 allocs/op
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      52	  22134022 ns/op	         0 gas/op	 1070253 B/op	     151 allocs/op
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      52	  22024323 ns/op	         0 gas/op	 1070252 B/op	     151 allocs/op
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      46	  22318384 ns/op	         0 gas/op	 1070250 B/op	     151 allocs/op
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      55	  21971892 ns/op	         0 gas/op	 1070249 B/op	     151 allocs/op
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      49	  21808905 ns/op	         0 gas/op	 1070246 B/op	     151 allocs/op
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      52	  21983451 ns/op	         0 gas/op	 1070560 B/op	     153 allocs/op
+BenchmarkCompileMissAtBound/unreachable-chain-2         	      54	  21789532 ns/op	         0 gas/op	 1070250 B/op	     151 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      50	  24156357 ns/op	         0 gas/op	 4031657 B/op	   20626 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      48	  23511072 ns/op	         0 gas/op	 4031659 B/op	   20626 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      50	  23688917 ns/op	         0 gas/op	 4031655 B/op	   20626 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      49	  24136926 ns/op	         0 gas/op	 4031656 B/op	   20626 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      45	  24089246 ns/op	         0 gas/op	 4031662 B/op	   20626 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      44	  23722828 ns/op	         0 gas/op	 4031663 B/op	   20626 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      49	  23977417 ns/op	         0 gas/op	 4031656 B/op	   20626 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      50	  24349704 ns/op	         0 gas/op	 4031975 B/op	   20628 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      48	  23625340 ns/op	         0 gas/op	 4031657 B/op	   20626 allocs/op
+BenchmarkCompileMissAtBound/many-functions-2            	      42	  23939553 ns/op	         0 gas/op	 4031666 B/op	   20626 allocs/op
+PASS
+ok  	github.com/Zeno-L2/zeno-executor/plugins/wasm	29.843s

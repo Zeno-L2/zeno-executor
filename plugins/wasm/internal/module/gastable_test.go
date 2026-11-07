@@ -71,18 +71,55 @@ func TestOpcodeCostFullTableRoundTrip(t *testing.T) {
 }
 
 func TestLocalsEntryCost(t *testing.T) {
-	k := table.FunctionEntry.LocalsPerGas
 	for _, c := range []struct {
 		declared, want uint64
 	}{
 		{0, 0},
-		{1, 1},
-		{k, 1},
-		{k + 1, 2},
+		{1, 2},
+		{8192, 16384},
 	} {
 		if got := LocalsEntryCost(c.declared); got != c.want {
 			t.Errorf("LocalsEntryCost(%d) = %d, want %d", c.declared, got, c.want)
 		}
+	}
+}
+
+func TestResultBlobCost(t *testing.T) {
+	for _, c := range []struct {
+		n    int
+		want uint64
+	}{
+		{0, 0}, {1, 370}, {32, 370}, {33, 740}, {65536, 757760},
+	} {
+		if got := ResultBlobCost(c.n); got != c.want {
+			t.Errorf("ResultBlobCost(%d) = %d, want %d", c.n, got, c.want)
+		}
+	}
+}
+
+func TestWitnessKeyCost(t *testing.T) {
+	if got := WitnessKeyCost(); got != 16000 {
+		t.Errorf("WitnessKeyCost() = %d, want 16000", got)
+	}
+}
+
+func TestLoadCost(t *testing.T) {
+	ceil := func(n uint64) uint64 { return (n + 31) / 32 }
+	for _, s := range []Shape{
+		{},
+		{InstrumentedBytes: 1, Globals: 1, Functions: 1, DataSegments: 1, ElementEntries: 1, TableEntries: 1},
+		{InstrumentedBytes: 33, Globals: 3, Functions: 7, DataSegments: 2, ElementEntries: 5, TableEntries: 6},
+		{InstrumentedBytes: 1 << 20, Globals: 1024, Functions: 8192, DataSegments: 1024, ElementEntries: 16384, TableEntries: 10000},
+	} {
+		want := 5200 + 9*uint64(s.Globals) + 3*uint64(s.Functions) + 4*uint64(s.DataSegments) +
+			uint64(s.ElementEntries) + uint64(s.TableEntries) + 150*ceil(uint64(s.InstrumentedBytes)) + 2*16000
+		if got := LoadCost(s); got != want {
+			t.Errorf("LoadCost(%+v) = %d, want %d", s, got, want)
+		}
+	}
+	all := Shape{Globals: 1024, Functions: 8192, DataSegments: 1024, ElementEntries: 16384, TableEntries: 10000}
+	if got := LoadCost(all); got != 101472 {
+		t.Errorf("LoadCost(all caps, 0 bytes) = %d, want 101472", got)
 	}
 }
 
@@ -111,6 +148,20 @@ func TestWorkedExamples(t *testing.T) {
 	}
 	if got := EffectCost(Effect{EffectEvent, 200}); got != 170 {
 		t.Errorf("EffectCost({EffectEvent, 200}) = %d, want 170", got)
+	}
+	for _, c := range []struct {
+		name string
+		got  uint64
+		want uint64
+	}{
+		{"call", mustOpcodeCost(t, "call"), 78},
+		{"call_indirect", mustOpcodeCost(t, "call_indirect"), 79},
+		{"return", mustOpcodeCost(t, "return"), 2},
+		{"entry segment of a function with 8192 i64 locals, body end", mustOpcodeCost(t, "end") + LocalsEntryCost(8192), 16385},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
+		}
 	}
 }
 
@@ -289,7 +340,7 @@ func TestMustParseGasTablePanics(t *testing.T) {
 			json: `{"metering_version":2,"opcode_count":0,"opcodes":[]}`,
 		},
 		{
-			name: "function_entry.locals_per_gas zero",
+			name: "function_entry.gas_per_local zero",
 			json: `{"metering_version":1,"opcode_count":1,"opcodes":[{"mnemonic":"br_table","opcode":"0x0E","cost":2}]}`,
 		},
 	}
@@ -336,4 +387,13 @@ func TestArtifactDrift(t *testing.T) {
 	if !bytes.Equal(published, gasTableJSON) {
 		t.Errorf("embedded gas table differs from %s", publishedPath)
 	}
+}
+
+func mustOpcodeCost(t *testing.T, mnemonic string) uint64 {
+	t.Helper()
+	cost, ok := OpcodeCost(opcodeFor(t, mnemonic))
+	if !ok {
+		t.Fatalf("OpcodeCost(%s) ok = false", mnemonic)
+	}
+	return cost
 }

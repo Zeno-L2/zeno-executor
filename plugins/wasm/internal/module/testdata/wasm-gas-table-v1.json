@@ -18,7 +18,7 @@
     "1 = trivial: consts, locals, simple integer add/sub/bitwise/shift/rotate, comparisons, integer conversions",
     "2 = light: loads/stores, mul, clz/ctz/popcnt, global access, select, memory.size",
     "5 = integer div/rem (variable-latency) and memory.grow base",
-    "branch/call overhead modeled explicitly (br/br_if/br_table=2, return=2, call=5, call_indirect=10)"
+    "branch/call overhead modeled explicitly (br/br_if/br_table=2, return=2, call=78, call_indirect=79)"
   ],
   "block_metering": {
     "model": "basic-block charge injection",
@@ -32,8 +32,23 @@
     "note": "memory.grow base is in the opcode table; per-page surcharge here. Initial memory declared at instantiation is charged as memory_grow_per_page * initial_pages against the input budget before execution begins."
   },
   "function_entry": {
-    "locals_per_gas": 2,
-    "rule": "A locally defined function's entry segment, the basic block led by the first instruction of its body, costs ceil(L / locals_per_gas) more than the sum of its instructions' table costs. L is the sum of the counts in the function's locals vector (its declared locals); parameters are not counted. ceil(L / k) = (L + k - 1) // k, so L = 0 adds nothing. The charge is part of that segment's single decrement, so it is paid once per call, whether by call, call_indirect or the runtime's call of run, before the function's first instruction runs."
+    "gas_per_local": 2,
+    "rule": "A locally defined function's entry segment, the basic block led by the first instruction of its body, costs gas_per_local * L more than the sum of its instructions' table costs. L is the sum of the counts in the function's locals vector (its declared locals); parameters are not counted, so L = 0 adds nothing. The charge is part of that segment's single decrement, so it is paid once per call, whether by call, call_indirect or the runtime's call of run, before the function's first instruction runs."
+  },
+  "per_input_charges": {
+    "min_call": 5200,
+    "instantiate": {
+      "per_global": 9,
+      "per_function": 3,
+      "per_data_segment": 4,
+      "per_element_entry": 1,
+      "per_table_entry": 1
+    },
+    "code": {
+      "per_32_bytes": 150
+    },
+    "runtime_witness_keys": 2,
+    "rule": "Charged once per CallL2 or Deposit input whose target is deployed, against its budget, before the module is loaded, compiled or instantiated and before the initial-memory charge: min_call + per_global * globals + per_function * functions + per_data_segment * data_segments + per_element_entry * element_entries + per_table_entry * table_entries + code.per_32_bytes * ceil(instrumented_bytes / 32) + runtime_witness_keys * witness_key.cost. runtime_witness_keys counts the state keys the runtime itself proves on every call (the target's code-hash and pre-code-hash keys). globals, functions and data_segments are the entry counts of the deployed module's global, function and data sections; element_entries is the sum of its element segments' function-index counts; table_entries is its table's declared minimum, 0 without a table; instrumented_bytes is the length of the instrumented module. If the budget cannot cover the charge, the input fails OUT_OF_GAS with gas_used equal to its budget, and nothing is loaded or run."
   },
   "opcode_count": 104,
   "opcodes": [
@@ -106,13 +121,13 @@
     {
       "mnemonic": "call",
       "opcode": "0x10",
-      "cost": 5,
+      "cost": 78,
       "group": "control"
     },
     {
       "mnemonic": "call_indirect",
       "opcode": "0x11",
-      "cost": 10,
+      "cost": 79,
       "group": "control"
     },
     {
@@ -672,7 +687,7 @@
       "note": "total = base(5) + 1000 * delta_pages. A grow that would exceed MaxMemory returns -1 and charges only the base(5); no per-page charge for the rejected pages. One page = 65536 bytes."
     },
     "call_indirect": {
-      "note": "base 10 covers table bounds check + type check + dispatch."
+      "note": "base 79 covers table bounds check + type check + dispatch."
     }
   },
   "host_functions": {
@@ -714,8 +729,16 @@
       "note": "charged once for ReturnData; total = 10 + 2 * ceil(return_bytes/32)."
     }
   },
+  "result_blob": {
+    "per_32_bytes": 370,
+    "rule": "Charged when run returns a ContractEffects blob, after the MaxResultBlob length check and before the blob is decoded: per_32_bytes * ceil(len(blob) / 32). A zero-length blob charges 0. If the remaining gas cannot cover it, the input fails OUT_OF_GAS."
+  },
+  "witness_key": {
+    "cost": 16000,
+    "rule": "Charged once per distinct derived state key the contract accesses in one input. The first storage_len or storage_read of a key pays it after the host base cost and before the state lookup; later accesses to that key in the input pay only their host cost. Each StateDiff entry whose derived key no storage_len or storage_read of the input accessed pays it as part of the post-execution effect charge. The runtime's own reads neither count as contract accesses nor pay it here: the two code-hash keys are paid by per_input_charges.runtime_witness_keys, and the quota key pays one cost at the post-execution quota step whenever the runtime reads it (net state growth non-zero)."
+  },
   "out_of_gas": {
-    "rule": "Gas is checked before each basic block and before each host call and before the post-execution effect charge. On exhaustion at any point the input fails OUT_OF_GAS with full rollback (SPEC.md §10.5)."
+    "rule": "Gas is checked at the per-input charge before the module loads, at the initial-memory charge, before each basic block, before each host call, at the result-blob charge, at the post-execution effect charge and at the storage-quota witness charge. On exhaustion at any point the input fails OUT_OF_GAS with full rollback (SPEC.md §10.5)."
   },
   "ceil_helper": {
     "definition": "ceil(n/32) = (n + 31) // 32",
@@ -724,7 +747,9 @@
       "state_diff_entry",
       "event",
       "outbox_message",
-      "return_data"
+      "return_data",
+      "code",
+      "result_blob"
     ]
   }
 }

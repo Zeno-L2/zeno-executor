@@ -1,0 +1,66 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Zeno-L2/zeno-executor/plugins/wasm
+cpu: Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 853928345 ns/op	  10000000 gas/op	        85.39 ns/gas	159242168 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 869666154 ns/op	  10000000 gas/op	        86.97 ns/gas	159242120 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 861249560 ns/op	  10000000 gas/op	        86.12 ns/gas	159242152 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 870760909 ns/op	  10000000 gas/op	        87.08 ns/gas	159242120 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 866593484 ns/op	  10000000 gas/op	        86.66 ns/gas	159242120 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 869415784 ns/op	  10000000 gas/op	        86.94 ns/gas	159242120 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 888504258 ns/op	  10000000 gas/op	        88.85 ns/gas	159242168 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 876284173 ns/op	  10000000 gas/op	        87.63 ns/gas	159242120 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 881177773 ns/op	  10000000 gas/op	        88.12 ns/gas	159242168 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/plasmaLimit-2         	       2	 862108036 ns/op	  10000000 gas/op	        86.21 ns/gas	159242120 B/op	 6632022 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	86256909761 ns/op	1000000000 gas/op	        86.26 ns/gas	15918426376 B/op	663264690 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	85826967190 ns/op	1000000000 gas/op	        85.83 ns/gas	15918426088 B/op	663264687 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	86496915814 ns/op	1000000000 gas/op	        86.50 ns/gas	15918426184 B/op	663264688 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	85831569596 ns/op	1000000000 gas/op	        85.83 ns/gas	15918426088 B/op	663264687 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	86162571970 ns/op	1000000000 gas/op	        86.16 ns/gas	15918426088 B/op	663264687 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	84901876715 ns/op	1000000000 gas/op	        84.90 ns/gas	15918426184 B/op	663264688 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	84333826047 ns/op	1000000000 gas/op	        84.33 ns/gas	15918426088 B/op	663264687 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	84608848307 ns/op	1000000000 gas/op	        84.61 ns/gas	15918426472 B/op	663264691 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	88823810963 ns/op	1000000000 gas/op	        88.82 ns/gas	15918426280 B/op	663264689 allocs/op
+BenchmarkControlTransferLoopAtBudget/call/MaxInputGas-2         	       1	84843298727 ns/op	1000000000 gas/op	        84.84 ns/gas	15918426088 B/op	663264687 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       3	 431270140 ns/op	  10000000 gas/op	        43.13 ns/gas	80479416 B/op	 3350241 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       2	 599681709 ns/op	  10000000 gas/op	        59.97 ns/gas	80479416 B/op	 3350241 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       3	 447126025 ns/op	  10000000 gas/op	        44.71 ns/gas	80479416 B/op	 3350241 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       3	 467586787 ns/op	  10000000 gas/op	        46.76 ns/gas	80479416 B/op	 3350241 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       3	 443929836 ns/op	  10000000 gas/op	        44.39 ns/gas	80479416 B/op	 3350241 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       3	 451358343 ns/op	  10000000 gas/op	        45.14 ns/gas	80479416 B/op	 3350241 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       3	 461953385 ns/op	  10000000 gas/op	        46.20 ns/gas	80479416 B/op	 3350241 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       3	 445767384 ns/op	  10000000 gas/op	        44.58 ns/gas	80479416 B/op	 3350241 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       3	 454180802 ns/op	  10000000 gas/op	        45.42 ns/gas	80479416 B/op	 3350241 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/plasmaLimit-2         	       3	 444243089 ns/op	  10000000 gas/op	        44.42 ns/gas	80479520 B/op	 3350242 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	43905724136 ns/op	1000000000 gas/op	        43.91 ns/gas	8041304496 B/op	335051286 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	44081279112 ns/op	1000000000 gas/op	        44.08 ns/gas	8041304784 B/op	335051289 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	44815969097 ns/op	1000000000 gas/op	        44.82 ns/gas	8041304784 B/op	335051289 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	46759167021 ns/op	1000000000 gas/op	        46.76 ns/gas	8041304592 B/op	335051287 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	44928067909 ns/op	1000000000 gas/op	        44.93 ns/gas	8041304592 B/op	335051287 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	45260969298 ns/op	1000000000 gas/op	        45.26 ns/gas	8041305072 B/op	335051292 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	44509811645 ns/op	1000000000 gas/op	        44.51 ns/gas	8041304496 B/op	335051286 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	44690546697 ns/op	1000000000 gas/op	        44.69 ns/gas	8041304496 B/op	335051286 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	44656118090 ns/op	1000000000 gas/op	        44.66 ns/gas	8041304496 B/op	335051286 allocs/op
+BenchmarkControlTransferLoopAtBudget/call_indirect/MaxInputGas-2         	       1	44398449358 ns/op	1000000000 gas/op	        44.40 ns/gas	8041304496 B/op	335051286 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 776777300 ns/op	  10000000 gas/op	        77.68 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 774323990 ns/op	  10000000 gas/op	        77.43 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 757366558 ns/op	  10000000 gas/op	        75.74 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 749988806 ns/op	  10000000 gas/op	        75.00 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 742211470 ns/op	  10000000 gas/op	        74.22 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 752220190 ns/op	  10000000 gas/op	        75.22 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 749744236 ns/op	  10000000 gas/op	        74.97 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 925470966 ns/op	  10000000 gas/op	        92.55 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 756899694 ns/op	  10000000 gas/op	        75.69 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/plasmaLimit-2                	       2	 741650870 ns/op	  10000000 gas/op	        74.17 ns/gas	136902920 B/op	 5701222 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	73635261772 ns/op	1000000000 gas/op	        73.64 ns/gas	13684272088 B/op	570174937 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	73811282947 ns/op	1000000000 gas/op	        73.81 ns/gas	13684272352 B/op	570174939 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	73928765421 ns/op	1000000000 gas/op	        73.93 ns/gas	13684272088 B/op	570174937 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	74182561162 ns/op	1000000000 gas/op	        74.18 ns/gas	13684272088 B/op	570174937 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	74613423598 ns/op	1000000000 gas/op	        74.61 ns/gas	13684272088 B/op	570174937 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	73920928023 ns/op	1000000000 gas/op	        73.92 ns/gas	13684272088 B/op	570174937 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	73856823650 ns/op	1000000000 gas/op	        73.86 ns/gas	13684272088 B/op	570174937 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	74360823409 ns/op	1000000000 gas/op	        74.36 ns/gas	13684272088 B/op	570174937 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	74925002623 ns/op	1000000000 gas/op	        74.93 ns/gas	13684272664 B/op	570174943 allocs/op
+BenchmarkControlTransferLoopAtBudget/return/MaxInputGas-2                	       1	73789724688 ns/op	1000000000 gas/op	        73.79 ns/gas	13684272952 B/op	570174946 allocs/op
+PASS
+ok  	github.com/Zeno-L2/zeno-executor/plugins/wasm	2124.128s

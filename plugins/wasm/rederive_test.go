@@ -1760,12 +1760,43 @@ func inlineEffectCharge(eff codec.ContractEffects) uint64 {
 	return total
 }
 
+// vecLoadCost is the per-input load charge of vec's module.
+func vecLoadCost(t *testing.T, vec vectorJSON) uint64 {
+	t.Helper()
+	return loadCostOf(t, mustHex(t, vec.ModuleWasmHex))
+}
+
+// vecWitnessExtra is the witness charge beyond the two runtime keys the load charge already
+// prices: one module.WitnessKeyCost for every other key in witness_keys. On every status
+// other than OUT_OF_GAS the charged set equals witness_keys, so this holds without knowing
+// which steps ran.
+func vecWitnessExtra(t *testing.T, vec vectorJSON) uint64 {
+	t.Helper()
+	if len(vec.WitnessKeys) < 2 {
+		t.Fatalf("%s: witness_keys has %d entries, want at least the two runtime keys", vec.ID, len(vec.WitnessKeys))
+	}
+	return uint64(len(vec.WitnessKeys)-2) * module.WitnessKeyCost()
+}
+
+// vecBlobCost is the result-blob charge for vec's returned blob: 0 when no blob was returned
+// or when it is over MaxResultBlob, which is rejected before the charge.
+func vecBlobCost(t *testing.T, vec vectorJSON) uint64 {
+	t.Helper()
+	blob := mustHex(t, vec.ContractEffectsBlobHex)
+	if len(blob) > MaxResultBlob {
+		return 0
+	}
+	return module.ResultBlobCost(len(blob))
+}
+
 // checkPathGas recomputes gas_used from the gas table alone:
-// module.InitialMemoryCost(pages), plus module.OpcodeCost for each
-// original opcode on the executed path, plus hostGas, plus the effect
-// charge over the returned blob, computed inline from
-// module.EffectCost. It must not call plugins/wasm's effectCharge,
-// which is the generator's own path.
+// the load charge, module.InitialMemoryCost(pages), plus
+// module.OpcodeCost for each original opcode on the executed path,
+// plus hostGas, the result-blob charge, the effect charge over the
+// returned blob, computed inline from module.EffectCost, and one
+// witness charge for each witness key beyond the two runtime keys. It
+// must not call plugins/wasm's effectCharge, which is the generator's
+// own path.
 func checkPathGas(t *testing.T, vec vectorJSON, pages uint32, hostGas uint64, path []byte) {
 	t.Helper()
 	if vec.Status != "SUCCESS" && vec.Status != "STORAGE_QUOTA_EXCEEDED" {
@@ -1779,7 +1810,7 @@ func checkPathGas(t *testing.T, vec vectorJSON, pages uint32, hostGas uint64, pa
 		t.Fatalf("checkPathGas: DecodeContractEffects: %v", err)
 	}
 
-	total := module.InitialMemoryCost(pages)
+	total := vecLoadCost(t, vec) + module.InitialMemoryCost(pages)
 	for _, op := range path {
 		cost, ok := module.OpcodeCost(module.Opcode(op))
 		if !ok {
@@ -1789,10 +1820,10 @@ func checkPathGas(t *testing.T, vec vectorJSON, pages uint32, hostGas uint64, pa
 	}
 	total += hostGas
 
-	total += inlineEffectCharge(eff)
+	total += vecBlobCost(t, vec) + inlineEffectCharge(eff) + vecWitnessExtra(t, vec)
 
 	if vec.GasUsed != total {
-		t.Fatalf("checkPathGas: gas_used = %d, want %d (InitialMemoryCost(%d) + path opcodes + hostGas %d + effect charge)", vec.GasUsed, total, pages, hostGas)
+		t.Fatalf("checkPathGas: gas_used = %d, want %d (load charge + InitialMemoryCost(%d) + path opcodes + hostGas %d + blob, effect and witness charges)", vec.GasUsed, total, pages, hostGas)
 	}
 }
 
@@ -2780,10 +2811,11 @@ func checkCVCAP12(t *testing.T, vec vectorJSON) {
 }
 
 // checkZeroChargeBudget asserts gas_used == plasma_limit == the one-page blob module's metered
-// gas, computed inline, and a non-zero effect charge for eff.
+// gas (load charge, initial memory, opcodes and result-blob charge), computed inline, and a
+// non-zero effect charge for eff.
 func checkZeroChargeBudget(t *testing.T, vec vectorJSON, eff codec.ContractEffects) {
 	t.Helper()
-	metered := module.InitialMemoryCost(1)
+	metered := vecLoadCost(t, vec) + module.InitialMemoryCost(1) + vecBlobCost(t, vec)
 	for _, op := range []byte{0x42, 0x0B} {
 		cost, ok := module.OpcodeCost(module.Opcode(op))
 		if !ok {
@@ -2802,16 +2834,17 @@ func checkZeroChargeBudget(t *testing.T, vec vectorJSON, eff codec.ContractEffec
 	}
 }
 
-// blobModuleMetered is the gas of a one-page module whose run executes i64.const then end,
-// from the gas table alone: module.InitialMemoryCost(1) plus module.OpcodeCost of 0x42 and
-// 0x0B. It fails the test, naming id, on a missing opcode cost.
-func blobModuleMetered(t *testing.T, id string) uint64 {
+// blobModuleMetered is the gas of a one-page module whose run executes i64.const then end and
+// returns a blob that fails before step 6, from the gas table alone: the load charge,
+// module.InitialMemoryCost(1), module.OpcodeCost of 0x42 and 0x0B, and the result-blob charge.
+// It fails the test, naming vec, on a missing opcode cost.
+func blobModuleMetered(t *testing.T, vec vectorJSON) uint64 {
 	t.Helper()
-	metered := module.InitialMemoryCost(1)
+	metered := vecLoadCost(t, vec) + module.InitialMemoryCost(1) + vecBlobCost(t, vec) + vecWitnessExtra(t, vec)
 	for _, op := range []byte{0x42, 0x0B} {
 		cost, ok := module.OpcodeCost(module.Opcode(op))
 		if !ok {
-			t.Fatalf("%s: no gas-table cost for opcode 0x%02X", id, op)
+			t.Fatalf("%s: no gas-table cost for opcode 0x%02X", vec.ID, op)
 		}
 		metered += cost
 	}
@@ -2827,7 +2860,7 @@ func checkOneDefect(t *testing.T, vec vectorJSON, wantErr error, repair func(blo
 	if vec.Status != "RUNTIME_FAULT" {
 		t.Fatalf("%s: status %s, want RUNTIME_FAULT", vec.ID, vec.Status)
 	}
-	if want := blobModuleMetered(t, vec.ID); vec.GasUsed != want {
+	if want := blobModuleMetered(t, vec); vec.GasUsed != want {
 		t.Fatalf("%s: gas_used %d, want the metered gas %d", vec.ID, vec.GasUsed, want)
 	}
 	blob := mustHex(t, vec.ContractEffectsBlobHex)
@@ -3173,7 +3206,7 @@ func checkCVDECODE9(t *testing.T, vec vectorJSON) {
 	if vec.ContractEffectsBlobHex != "" {
 		t.Fatalf("%s: contract_effects_blob_hex is %q, want empty", vec.ID, vec.ContractEffectsBlobHex)
 	}
-	if want := blobModuleMetered(t, vec.ID); vec.GasUsed != want {
+	if want := blobModuleMetered(t, vec); vec.GasUsed != want {
 		t.Fatalf("%s: gas_used %d, want the metered gas %d", vec.ID, vec.GasUsed, want)
 	}
 	if !strings.HasSuffix(vec.ModuleWasmHex, "0a0c010a0042808080808080010b") {
@@ -3676,9 +3709,9 @@ func checkCVFRAME1(t *testing.T, vec vectorJSON) {
 }
 
 // localsEntryCharge is the entry charge of a function declaring MaxLocalsPerFunction locals,
-// derived from testLocalsPerGas rather than module.LocalsEntryCost, which is the generator's own
+// derived from testGasPerLocal rather than module.LocalsEntryCost, which is the generator's own
 // path.
-const localsEntryCharge = (MaxLocalsPerFunction + testLocalsPerGas - 1) / testLocalsPerGas
+const localsEntryCharge = MaxLocalsPerFunction * testGasPerLocal
 
 // localsCallPath is the original opcodes the CV-LOCALS-* modules execute outside the callee's
 // locals: call, i64.const, the callee's end and run's end.
@@ -3696,7 +3729,7 @@ func checkCVLOCALS1(t *testing.T, vec vectorJSON) {
 func checkCVLOCALS2(t *testing.T, vec vectorJSON) {
 	t.Helper()
 	checkOutOfGasBase(t, vec)
-	want := module.InitialMemoryCost(1) + localsEntryCharge - 1
+	want := vecLoadCost(t, vec) + module.InitialMemoryCost(1) + localsEntryCharge - 1
 	for _, op := range localsCallPath {
 		cost, ok := module.OpcodeCost(module.Opcode(op))
 		if !ok {
@@ -3709,16 +3742,74 @@ func checkCVLOCALS2(t *testing.T, vec vectorJSON) {
 	}
 }
 
+// checkCVPRELOADOOG1 checks the budget sits one gas below the load charge, so nothing ran: no
+// blob, and only the two runtime keys in the witness set.
+func checkCVPRELOADOOG1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	checkOutOfGasBase(t, vec)
+	if want := vecLoadCost(t, vec) - 1; *vec.Input.PlasmaLimit != want {
+		t.Fatalf("plasma_limit = %d, want %d", *vec.Input.PlasmaLimit, want)
+	}
+	if vec.ContractEffectsBlobHex != "" {
+		t.Fatalf("contract_effects_blob_hex is present, want absent")
+	}
+	if len(vec.WitnessKeys) != 2 {
+		t.Fatalf("witness_keys has %d entries, want the 2 runtime keys", len(vec.WitnessKeys))
+	}
+}
+
+// checkCVBLOBOOG1 checks the budget sits one gas below the load, initial-memory, run and
+// result-blob charges of the returned blob.
+func checkCVBLOBOOG1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	checkOutOfGasBase(t, vec)
+	want := vecLoadCost(t, vec) + module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B) + vecBlobCost(t, vec) - 1
+	if *vec.Input.PlasmaLimit != want {
+		t.Fatalf("plasma_limit = %d, want %d", *vec.Input.PlasmaLimit, want)
+	}
+	if vecBlobCost(t, vec) == 0 {
+		t.Fatalf("the returned blob has no result-blob charge")
+	}
+}
+
+// checkCVWITNESS1 checks six witness charges (the two runtime keys inside the load charge, A,
+// B and C, and the quota key) and six keys in witness_keys.
+func checkCVWITNESS1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	if len(vec.WitnessKeys) != 6 {
+		t.Fatalf("witness_keys has %d entries, want 6", len(vec.WitnessKeys))
+	}
+	hosts := module.HostCost(module.HostStorageLen, 0) + module.HostCost(module.HostStorageRead, 8) + module.HostCost(module.HostStorageRead, 0)
+	path := []byte{0x41, 0x41, 0x10, 0x1A, 0x41, 0x41, 0x41, 0x41, 0x10, 0x1A, 0x41, 0x41, 0x41, 0x41, 0x10, 0x1A, 0x42, 0x0B}
+	checkPathGas(t, vec, 1, hosts, path)
+}
+
+// checkCVWITNESSOOG1 checks the budget covers storage_len's base charge but not its witness
+// charge, and that the state was never read.
+func checkCVWITNESSOOG1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	checkOutOfGasBase(t, vec)
+	want := vecLoadCost(t, vec) + module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x10, 0x1A, 0x42, 0x0B) +
+		module.HostCost(module.HostStorageLen, 0) + module.WitnessKeyCost() - 1
+	if *vec.Input.PlasmaLimit != want {
+		t.Fatalf("plasma_limit = %d, want %d", *vec.Input.PlasmaLimit, want)
+	}
+	if len(vec.WitnessKeys) != 2 {
+		t.Fatalf("witness_keys has %d entries, want the 2 runtime keys", len(vec.WitnessKeys))
+	}
+}
+
 // abortCharge is abort's charge for dataLen bytes: 1 + 10 *
 // ceil(dataLen / 32).
 func abortCharge(n uint64) uint64 { return 1 + 10*((n+31)/32) }
 
 // abortGas is the gas_used of a vector whose body is abortCallBody and whose abort carries
-// dataLen bytes: the initial memory charge, the metered opcodes through i64.const and end, and
+// dataLen bytes: the load charge, the initial memory charge, the metered opcodes through i64.const and end, and
 // abort's charge.
-func abortGas(t *testing.T, dataLen uint64) uint64 {
+func abortGas(t *testing.T, vec vectorJSON, dataLen uint64) uint64 {
 	t.Helper()
-	return module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x41, 0x10, 0x42, 0x0B) + abortCharge(dataLen)
+	return vecLoadCost(t, vec) + module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x41, 0x10, 0x42, 0x0B) + abortCharge(dataLen)
 }
 
 // checkRevertData decodes the vector's ExecutionResult, asserts it carries n bytes of
@@ -3765,7 +3856,7 @@ func checkEXECDEP7(t *testing.T, vec vectorJSON) {
 	if vec.ContractEffectsBlobHex != "" {
 		t.Fatalf("EXEC-DEP-7: contract_effects_blob_hex is present, want absent")
 	}
-	if want := abortGas(t, 0); vec.GasUsed != want {
+	if want := abortGas(t, vec, 0); vec.GasUsed != want {
 		t.Fatalf("EXEC-DEP-7: gas_used %d, want %d", vec.GasUsed, want)
 	}
 	checkRevertData(t, vec, 0)
@@ -3776,8 +3867,8 @@ func checkEXECDEP8(t *testing.T, vec vectorJSON) {
 	t.Helper()
 	checkFailureRefund(t, vec, "OUT_OF_GAS")
 	checkOutOfGasBase(t, vec)
-	if *vec.Input.PlasmaLimit >= module.InitialMemoryCost(1) {
-		t.Fatalf("EXEC-DEP-8: plasma_limit %d, want below InitialMemoryCost(1) %d", *vec.Input.PlasmaLimit, module.InitialMemoryCost(1))
+	if want := vecLoadCost(t, vec) + module.InitialMemoryCost(1) - 1; *vec.Input.PlasmaLimit != want {
+		t.Fatalf("EXEC-DEP-8: plasma_limit %d, want one below the load charge plus InitialMemoryCost(1): %d", *vec.Input.PlasmaLimit, want)
 	}
 	if vec.ContractEffectsBlobHex != "" {
 		t.Fatalf("EXEC-DEP-8: contract_effects_blob_hex is present, want absent")
@@ -3790,7 +3881,7 @@ func checkEXECDEP9(t *testing.T, vec vectorJSON) {
 	t.Helper()
 	checkFailureRefund(t, vec, "UNAUTHORIZED")
 	checkConditions(t, vec, "UNAUTHORIZED", conditionsWith(func(c *blobConditions) { c.FirstReserved = 0 }))
-	if want := blobModuleMetered(t, vec.ID); vec.GasUsed != want {
+	if want := blobModuleMetered(t, vec); vec.GasUsed != want {
 		t.Fatalf("EXEC-DEP-9: gas_used %d, want the metered gas %d", vec.GasUsed, want)
 	}
 }
@@ -3803,7 +3894,7 @@ func checkEXECDEP10(t *testing.T, vec vectorJSON) {
 	if !strings.Contains(vec.ModuleWasmHex, hex.EncodeToString(returnBlobBody(blobOffset, MaxResultBlob+1))) {
 		t.Fatalf("EXEC-DEP-10: module_wasm_hex does not return a blob of %d bytes", MaxResultBlob+1)
 	}
-	if want := module.InitialMemoryCost(2) + costOf(t, 0x42, 0x0B); vec.GasUsed != want {
+	if want := vecLoadCost(t, vec) + module.InitialMemoryCost(2) + costOf(t, 0x42, 0x0B); vec.GasUsed != want {
 		t.Fatalf("EXEC-DEP-10: gas_used %d, want %d", vec.GasUsed, want)
 	}
 }
@@ -4110,6 +4201,10 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-FRAME-1":         checkCVFRAME1,
 	"CV-LOCALS-1":        checkCVLOCALS1,
 	"CV-LOCALS-2":        checkCVLOCALS2,
+	"CV-PRELOAD-OOG-1":   checkCVPRELOADOOG1,
+	"CV-BLOB-OOG-1":      checkCVBLOBOOG1,
+	"CV-WITNESS-1":       checkCVWITNESS1,
+	"CV-WITNESS-OOG-1":   checkCVWITNESSOOG1,
 	"EXEC-FAIL-OUTBOX-1": checkN2DiscardNotVacuous,
 	"EXEC-006":           checkEXEC006DescendingLocalKeys,
 	"EXEC-012":           checkEXEC012AbsentRead,
@@ -4223,30 +4318,30 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"EXEC-DEP-9":            checkEXECDEP9,
 	"EXEC-DEP-10":           checkEXECDEP10,
 	"CV-ABORT-1": func(t *testing.T, vec vectorJSON) {
-		checkAbortRow(t, vec, "REVERT", 7, abortGas(t, 40))
+		checkAbortRow(t, vec, "REVERT", 7, abortGas(t, vec, 40))
 		checkRevertData(t, vec, 40)
 	},
 	"CV-ABORT-2": func(t *testing.T, vec vectorJSON) {
-		checkAbortRow(t, vec, "REVERT", 7, abortGas(t, 0))
+		checkAbortRow(t, vec, "REVERT", 7, abortGas(t, vec, 0))
 		checkRevertData(t, vec, 0)
 	},
 	"CV-ABORT-3": func(t *testing.T, vec vectorJSON) {
-		checkAbortRow(t, vec, "REVERT", 7, abortGas(t, 4096))
+		checkAbortRow(t, vec, "REVERT", 7, abortGas(t, vec, 4096))
 		checkRevertData(t, vec, 4096)
 	},
 	"CV-ABORT-4": func(t *testing.T, vec vectorJSON) {
-		checkAbortRow(t, vec, "RESULT_TOO_LARGE", 0, abortGas(t, 4097))
+		checkAbortRow(t, vec, "RESULT_TOO_LARGE", 0, abortGas(t, vec, 4097))
 	},
 	"CV-ABORT-5": func(t *testing.T, vec vectorJSON) {
-		checkAbortRow(t, vec, "RUNTIME_FAULT", 0, abortGas(t, 32))
+		checkAbortRow(t, vec, "RUNTIME_FAULT", 0, abortGas(t, vec, 32))
 	},
 	"CV-ABORT-6": func(t *testing.T, vec vectorJSON) {
-		checkAbortRow(t, vec, "OUT_OF_GAS", 0, abortGas(t, 64)-1)
+		checkAbortRow(t, vec, "OUT_OF_GAS", 0, abortGas(t, vec, 64)-1)
 		if got := *vec.Input.PlasmaLimit; got != vec.GasUsed {
 			t.Fatalf("CV-ABORT-6: plasma_limit %d, want gas_used %d", got, vec.GasUsed)
 		}
-		if got := *vec.Input.PlasmaLimit; got < abortGas(t, 0) {
-			t.Fatalf("CV-ABORT-6: plasma_limit %d, want >= abortGas(0) %d", got, abortGas(t, 0))
+		if got := *vec.Input.PlasmaLimit; got < abortGas(t, vec, 0) {
+			t.Fatalf("CV-ABORT-6: plasma_limit %d, want >= abortGas(0) %d", got, abortGas(t, vec, 0))
 		}
 	},
 	"EXEC-DEP-11": func(t *testing.T, vec vectorJSON) {
@@ -4254,7 +4349,7 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 		if vec.InputKind != 0 {
 			t.Fatalf("EXEC-DEP-11: input_kind %d, want 0", vec.InputKind)
 		}
-		checkAbortRow(t, vec, "REVERT", 7, abortGas(t, 40))
+		checkAbortRow(t, vec, "REVERT", 7, abortGas(t, vec, 40))
 		checkRevertData(t, vec, 40)
 	},
 
@@ -4785,7 +4880,8 @@ func checkModuleHas(t *testing.T, vec vectorJSON, want []byte) {
 
 // checkTrapRow asserts a run-time trap: status RUNTIME_FAULT, abort_code 0, no returned blob,
 // a module containing prefix (the trapping code), and gas_used equal to InitialMemoryCost(1)
-// plus the table cost of each opcode in ops plus hostGas. ops lists every opcode of the
+// plus the table cost of each opcode in ops plus hostGas, plus the load charge and one witness
+// charge for each contract-accessed key. ops lists every opcode of the
 // segment the trap interrupts and of the segments before it: each segment is charged in full
 // at its entry.
 func checkTrapRow(t *testing.T, vec vectorJSON, prefix, ops []byte, hostGas uint64) {
@@ -4798,7 +4894,7 @@ func checkTrapRow(t *testing.T, vec vectorJSON, prefix, ops []byte, hostGas uint
 		t.Fatalf("%s: contract_effects_blob_hex is present, want absent", vec.ID)
 	}
 	checkModuleHas(t, vec, prefix)
-	want := module.InitialMemoryCost(1) + hostGas
+	want := vecLoadCost(t, vec) + module.InitialMemoryCost(1) + hostGas + vecWitnessExtra(t, vec)
 	for _, op := range ops {
 		cost, ok := module.OpcodeCost(module.Opcode(op))
 		if !ok {
@@ -4882,7 +4978,7 @@ func checkCVTRAPSIG1(t *testing.T, vec vectorJSON) {
 
 func checkNegRow(t *testing.T, vec vectorJSON, abortCode int32, r int64) {
 	t.Helper()
-	checkAbortRow(t, vec, "REVERT", abortCode, module.InitialMemoryCost(1)+costOf(t, 0x42, 0x0B))
+	checkAbortRow(t, vec, "REVERT", abortCode, vecLoadCost(t, vec)+module.InitialMemoryCost(1)+costOf(t, 0x42, 0x0B))
 	checkRevertData(t, vec, 0)
 	if vec.ContractEffectsBlobHex != "" {
 		t.Fatalf("%s: contract_effects_blob_hex is present, want absent", vec.ID)
@@ -4917,7 +5013,8 @@ func checkCVFRAME2(t *testing.T, vec vectorJSON) {
 
 func checkCVFRAME3(t *testing.T, vec vectorJSON) {
 	requireStatus(t, vec, "RUNTIME_FAULT")
-	if want := module.InitialMemoryCost(0); vec.GasUsed != want {
+	// The module declares no memory, so the initial-memory charge is 0 and the frame does not fit.
+	if want := vecLoadCost(t, vec) + module.InitialMemoryCost(0); vec.GasUsed != want {
 		t.Fatalf("CV-FRAME-3: gas_used = %d, want %d", vec.GasUsed, want)
 	}
 	if vec.ContractEffectsBlobHex != "" {

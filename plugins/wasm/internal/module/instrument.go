@@ -21,6 +21,13 @@ const maxStackDepth = 512
 // cannot import.
 const maxInstrumentedCodeSize = 1 << 20
 
+// appendedGlobalCount and appendedFuncCount are the globals and functions Instrument always
+// appends to a module: __zenon_gas and __zenon_depth, and the six helper functions.
+const (
+	appendedGlobalCount = 2
+	appendedFuncCount   = 6
+)
+
 // ErrInstrumentedTooLarge is returned when the instrumented module exceeds
 // maxInstrumentedCodeSize. Nothing is hashed in that case.
 var ErrInstrumentedTooLarge = errors.New("module: instrumented module too large")
@@ -213,7 +220,7 @@ func Instrument(original []byte, lim Limits) ([]byte, error) {
 			}
 			restFuncs = rest
 		}
-		payload := appendVarU32(nil, F+6)
+		payload := appendVarU32(nil, F+appendedFuncCount)
 		payload = append(payload, restFuncs...)
 		payload = append(payload, appendedFuncsBytes(T)...)
 		out = writeSection(out, 3, payload)
@@ -243,7 +250,7 @@ func Instrument(original []byte, lim Limits) ([]byte, error) {
 			}
 			restGlobals = rest
 		}
-		payload := appendVarU32(nil, G+2)
+		payload := appendVarU32(nil, G+appendedGlobalCount)
 		payload = append(payload, restGlobals...)
 		payload = append(payload, appendedGlobalsBytes()...)
 		out = writeSection(out, 6, payload)
@@ -311,7 +318,7 @@ func Instrument(original []byte, lim Limits) ([]byte, error) {
 			codeBodies = appendVarU32(codeBodies, uint32(len(h)))
 			codeBodies = append(codeBodies, h...)
 		}
-		payload := appendVarU32(nil, F+6)
+		payload := appendVarU32(nil, F+appendedFuncCount)
 		payload = append(payload, codeBodies...)
 		out = writeSection(out, 10, payload)
 	}
@@ -479,6 +486,135 @@ func InitialPages(validated []byte) (uint32, error) {
 		}
 	}
 	return 0, fmt.Errorf("no memory section: %w", ErrNotValidated)
+}
+
+// Shape is what the per-input load charge prices: the instrumented module's length and the
+// deployed module's declared structural counts.
+type Shape struct {
+	InstrumentedBytes uint32
+	Globals           uint32 // global section entries
+	Functions         uint32 // function section entries (locally defined)
+	DataSegments      uint32 // data section entries
+	ElementEntries    uint32 // function indices summed across element segments
+	TableEntries      uint32 // the table's declared minimum, 0 without a table
+}
+
+// ShapeOf reads s from an instrumented module: its length, and each section count with
+// Instrument's appended globals and functions subtracted. A module Instrument did not
+// produce (fewer than 2 globals or 6 functions, a malformed section) is ErrNotValidated.
+func ShapeOf(instrumented []byte) (Shape, error) {
+	rest, err := parsePreamble(instrumented)
+	if err != nil {
+		return Shape{}, err
+	}
+	secs, err := splitSections(rest)
+	if err != nil {
+		return Shape{}, err
+	}
+	s := Shape{InstrumentedBytes: uint32(len(instrumented))}
+	if uint64(len(instrumented)) > uint64(^uint32(0)) {
+		return Shape{}, fmt.Errorf("instrumented module %d bytes: %w", len(instrumented), ErrNotValidated)
+	}
+	var haveGlobals, haveFuncs bool
+	for _, sec := range secs {
+		switch sec.id {
+		case 3:
+			n, _, err := splitVecCount(sec.payload)
+			if err != nil {
+				return Shape{}, fmt.Errorf("function section: count: %w", err)
+			}
+			if n < appendedFuncCount {
+				return Shape{}, fmt.Errorf("function section: %d functions: %w", n, ErrNotValidated)
+			}
+			s.Functions = n - appendedFuncCount
+			haveFuncs = true
+		case 4:
+			n, rest, err := splitVecCount(sec.payload)
+			if err != nil {
+				return Shape{}, fmt.Errorf("table section: count: %w", err)
+			}
+			if n == 0 {
+				continue
+			}
+			r := newReader(rest)
+			if _, err := r.readByte(); err != nil {
+				return Shape{}, fmt.Errorf("table section: element type: %w", err)
+			}
+			lr, err := readLimitsRaw(r)
+			if err != nil {
+				return Shape{}, fmt.Errorf("table section: limits: %w", err)
+			}
+			s.TableEntries = lr.min
+		case 6:
+			n, _, err := splitVecCount(sec.payload)
+			if err != nil {
+				return Shape{}, fmt.Errorf("global section: count: %w", err)
+			}
+			if n < appendedGlobalCount {
+				return Shape{}, fmt.Errorf("global section: %d globals: %w", n, ErrNotValidated)
+			}
+			s.Globals = n - appendedGlobalCount
+			haveGlobals = true
+		case 9:
+			n, err := elementEntries(sec.payload)
+			if err != nil {
+				return Shape{}, fmt.Errorf("element section: %w", err)
+			}
+			s.ElementEntries = n
+		case 11:
+			n, _, err := splitVecCount(sec.payload)
+			if err != nil {
+				return Shape{}, fmt.Errorf("data section: count: %w", err)
+			}
+			s.DataSegments = n
+		}
+	}
+	if !haveGlobals || !haveFuncs {
+		return Shape{}, fmt.Errorf("no global or function section: %w", ErrNotValidated)
+	}
+	return s, nil
+}
+
+// elementEntries sums the function-index counts of an element section's segments, reading
+// each segment's flags byte, its i32.const offset and its function-index vector.
+func elementEntries(payload []byte) (uint32, error) {
+	r := newReader(payload)
+	count, err := r.readVecCount()
+	if err != nil {
+		return 0, err
+	}
+	var total uint64
+	for i := uint32(0); i < count; i++ {
+		flags, err := r.readByte()
+		if err != nil {
+			return 0, fmt.Errorf("element %d: flags: %w", i, err)
+		}
+		if flags != 0x00 {
+			return 0, fmt.Errorf("element %d: flags 0x%02X: %w", i, flags, ErrNotValidated)
+		}
+		if _, ok, err := readConstI32(r); err != nil {
+			return 0, fmt.Errorf("element %d: offset: %w", i, err)
+		} else if !ok {
+			return 0, fmt.Errorf("element %d: offset: %w", i, ErrNotValidated)
+		}
+		n, err := r.readVecCount()
+		if err != nil {
+			return 0, fmt.Errorf("element %d: function index count: %w", i, err)
+		}
+		for j := uint32(0); j < n; j++ {
+			if _, err := r.readVarU32(); err != nil {
+				return 0, fmt.Errorf("element %d func %d: %w", i, j, err)
+			}
+		}
+		total += uint64(n)
+	}
+	if r.remaining() != 0 {
+		return 0, ErrSectionSizeMismatch
+	}
+	if total > uint64(^uint32(0)) {
+		return 0, ErrNotValidated
+	}
+	return uint32(total), nil
 }
 
 // appendExportName appends a length-prefixed name, the same encoding readName decodes. Named

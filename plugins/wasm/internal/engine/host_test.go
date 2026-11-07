@@ -7,6 +7,7 @@ import (
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
+	"github.com/Zeno-L2/zeno-executor/internal/state"
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/keys"
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/module"
 )
@@ -252,7 +253,7 @@ func TestStorageReadAbsentChargesBaseOnly(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	segTotal := opsCost(t, 0x41, 0x41, 0x41, 0x41, 0x10, 0x0B)
-	want := module.InitialMemoryCost(1) + segTotal + module.HostCost(module.HostStorageRead, 0)
+	want := module.InitialMemoryCost(1) + segTotal + module.HostCost(module.HostStorageRead, 0) + module.WitnessKeyCost()
 	if out.GasUsed != want {
 		t.Fatalf("GasUsed = %d, want %d", out.GasUsed, want)
 	}
@@ -274,7 +275,7 @@ func TestStorageReadChargesPer32(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	segTotal := opsCost(t, 0x41, 0x41, 0x41, 0x41, 0x10, 0x0B)
-	want := module.InitialMemoryCost(1) + segTotal + module.HostCost(module.HostStorageRead, len(value))
+	want := module.InitialMemoryCost(1) + segTotal + module.HostCost(module.HostStorageRead, len(value)) + module.WitnessKeyCost()
 	if out.GasUsed != want {
 		t.Fatalf("GasUsed = %d, want %d", out.GasUsed, want)
 	}
@@ -338,7 +339,7 @@ func TestStorageReadPer32ChargeRefusesBeforeWriting(t *testing.T) {
 	body := storageReadBody(int32(len(key)), 2000, int32(len(value)))
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, body, 1))
 	segTotal := opsCost(t, 0x41, 0x41, 0x41, 0x41, 0x10, 0x0B)
-	full := module.InitialMemoryCost(1) + segTotal + module.HostCost(module.HostStorageRead, len(value))
+	full := module.InitialMemoryCost(1) + segTotal + module.HostCost(module.HostStorageRead, len(value)) + module.WitnessKeyCost()
 
 	t.Run("one short of per-32 charge", func(t *testing.T) {
 		e := newTestEngine(t)
@@ -502,7 +503,7 @@ func TestSingleLedgerAcrossChargeSites(t *testing.T) {
 	if out.Kind != Returned || out.Ret != 42 {
 		t.Fatalf("Kind/Ret = %v/%d, want Returned/42", out.Kind, out.Ret)
 	}
-	want := module.InitialMemoryCost(1) + opsCost(t, ops...) + k*module.HostCost(module.HostStorageLen, 0)
+	want := module.InitialMemoryCost(1) + opsCost(t, ops...) + k*module.HostCost(module.HostStorageLen, 0) + module.WitnessKeyCost()
 	if out.GasUsed != want {
 		t.Fatalf("GasUsed = %d, want %d", out.GasUsed, want)
 	}
@@ -533,7 +534,7 @@ func TestBudgetExhaustedInHostCallsTrapsAtNextInjectedCharge(t *testing.T) {
 	memCost := module.InitialMemoryCost(1)
 	costA := opsCost(t, opsA...)
 	costB := opsCost(t, opsB...)
-	hostTotal := uint64(k) * module.HostCost(module.HostStorageLen, 0)
+	hostTotal := uint64(k)*module.HostCost(module.HostStorageLen, 0) + module.WitnessKeyCost()
 
 	t.Run("one short: OutOfGas at segment B", func(t *testing.T) {
 		e := newTestEngine(t)
@@ -757,4 +758,129 @@ func TestStateErrorHalts(t *testing.T) {
 	if out.Kind != Returned || out.Ret != 0 || out.AbortCode != 0 || out.GasUsed != 0 || out.ResultBlob != nil {
 		t.Errorf("Outcome = %+v, want zero", out)
 	}
+}
+
+// hostCall is one storage_len (read false) or storage_read (read true) of the single-byte key
+// at frame offset keyPtr.
+type hostCall struct {
+	read   bool
+	keyPtr int32
+}
+
+// witnessCallsBody builds a body that makes each call in order, drops its result and returns
+// 0, together with the original opcodes the straight-line body executes.
+func witnessCallsBody(calls []hostCall) (body, ops []byte) {
+	for _, c := range calls {
+		body = append(body, 0x41)
+		body = appendVarS32(body, c.keyPtr)
+		body = append(body, 0x41, 0x01) // key_len 1
+		ops = append(ops, 0x41, 0x41)
+		if c.read {
+			body = append(body, 0x41)
+			body = appendVarS32(body, 2000)
+			body = append(body, 0x41, 0x20) // out_len 32
+			body = append(body, 0x10, 0x01) // call storage_read
+			ops = append(ops, 0x41, 0x41)
+		} else {
+			body = append(body, 0x10, 0x00) // call storage_len
+		}
+		body = append(body, 0x1A)
+		ops = append(ops, 0x10, 0x1A)
+	}
+	body = append(body, 0x42, 0x00, 0x0B)
+	ops = append(ops, 0x42, 0x0B)
+	return body, ops
+}
+
+func TestWitnessKeyCharge(t *testing.T) {
+	contractID := testContractID()
+	frame := []byte{0x01, 0x02}
+	pathA := keys.Derive(contractID, frame[:1])
+	pathB := keys.Derive(contractID, frame[1:])
+	newState := func() *state.Accessor {
+		return newTestState(t, map[domain.Path][]byte{pathA: {1, 2, 3}, pathB: {4}})
+	}
+	memCost := module.InitialMemoryCost(1)
+	lenCost := module.HostCost(module.HostStorageLen, 0)
+
+	run := func(t *testing.T, calls []hostCall, budget uint64) (Outcome, *state.Accessor) {
+		t.Helper()
+		body, _ := witnessCallsBody(calls)
+		instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_len", "storage_read"}, nil, []byte{0x00}, body, 1))
+		accessor := newState()
+		out, err := newTestEngine(t).Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, frame, budget)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		return out, accessor
+	}
+	want := func(t *testing.T, calls []hostCall, hostTotal uint64, distinct int) uint64 {
+		_, ops := witnessCallsBody(calls)
+		return memCost + opsCost(t, ops...) + hostTotal + uint64(distinct)*module.WitnessKeyCost()
+	}
+
+	t.Run("first access pays the witness cost and a repeat does not", func(t *testing.T) {
+		one := []hostCall{{false, 0}}
+		out, _ := run(t, one, 1_000_000)
+		if out.Kind != Returned || out.GasUsed != want(t, one, lenCost, 1) {
+			t.Fatalf("one access: Kind %v GasUsed %d, want Returned %d", out.Kind, out.GasUsed, want(t, one, lenCost, 1))
+		}
+		two := []hostCall{{false, 0}, {false, 0}}
+		out, _ = run(t, two, 1_000_000)
+		if out.Kind != Returned || out.GasUsed != want(t, two, 2*lenCost, 1) {
+			t.Fatalf("repeat: Kind %v GasUsed %d, want Returned %d", out.Kind, out.GasUsed, want(t, two, 2*lenCost, 1))
+		}
+	})
+
+	t.Run("storage_len then storage_read of one key pays one witness cost", func(t *testing.T) {
+		calls := []hostCall{{false, 0}, {true, 0}}
+		out, _ := run(t, calls, 1_000_000)
+		hosts := lenCost + module.HostCost(module.HostStorageRead, 3)
+		if out.Kind != Returned || out.GasUsed != want(t, calls, hosts, 1) {
+			t.Fatalf("Kind %v GasUsed %d, want Returned %d", out.Kind, out.GasUsed, want(t, calls, hosts, 1))
+		}
+	})
+
+	t.Run("two distinct keys pay two witness costs", func(t *testing.T) {
+		calls := []hostCall{{false, 0}, {false, 1}}
+		out, _ := run(t, calls, 1_000_000)
+		if out.Kind != Returned || out.GasUsed != want(t, calls, 2*lenCost, 2) {
+			t.Fatalf("Kind %v GasUsed %d, want Returned %d", out.Kind, out.GasUsed, want(t, calls, 2*lenCost, 2))
+		}
+		if len(out.Witnessed) != 2 {
+			t.Fatalf("len(Witnessed) = %d, want 2", len(out.Witnessed))
+		}
+	})
+
+	t.Run("one short of the witness cost is OutOfGas with nothing witnessed", func(t *testing.T) {
+		calls := []hostCall{{false, 0}}
+		budget := want(t, calls, lenCost, 1) - 1
+		out, accessor := run(t, calls, budget)
+		if out.Kind != OutOfGas || out.GasUsed != budget {
+			t.Fatalf("Kind %v GasUsed %d, want OutOfGas %d", out.Kind, out.GasUsed, budget)
+		}
+		if len(accessor.Witnesses()) != 0 {
+			t.Fatalf("Witnesses() = %v, want empty", accessor.Witnesses())
+		}
+		if len(out.Witnessed) != 0 {
+			t.Fatalf("Witnessed = %v, want empty", out.Witnessed)
+		}
+	})
+
+	t.Run("Witnessed holds exactly the accessed paths", func(t *testing.T) {
+		out, _ := run(t, []hostCall{{false, 0}, {true, 0}}, 1_000_000)
+		if _, ok := out.Witnessed[pathA]; !ok || len(out.Witnessed) != 1 {
+			t.Fatalf("Returned: Witnessed = %v, want only %x", out.Witnessed, pathA)
+		}
+
+		// The second call's key_ptr is out of bounds: it traps after the host base charge and
+		// before any witness charge, so only the first key is witnessed.
+		out, _ = run(t, []hostCall{{false, 0}, {false, 100_000}}, 1_000_000)
+		if out.Kind != Trapped {
+			t.Fatalf("Kind = %v, want Trapped", out.Kind)
+		}
+		if _, ok := out.Witnessed[pathA]; !ok || len(out.Witnessed) != 1 {
+			t.Fatalf("Trapped: Witnessed = %v, want only %x", out.Witnessed, pathA)
+		}
+	})
 }

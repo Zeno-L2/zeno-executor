@@ -1,0 +1,24 @@
+date: 2026-11-07T13:08:58Z
+hostname: ubuntu-g-2vcpu-8gb-lon1
+kernel: Linux 6.8.0-147-generic x86_64 GNU/Linux
+os: Ubuntu 24.04.5 LTS
+vcpus: 2
+lscpu: Vendor ID:                               GenuineIntel
+lscpu: BIOS Vendor ID:                          QEMU
+lscpu: Model name:                              Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
+lscpu: BIOS Model name:                         pc-i440fx-6.1  CPU @ 2.0GHz
+lscpu: Thread(s) per core:                      1
+lscpu: Core(s) per socket:                      2
+lscpu: Socket(s):                               1
+lscpu: Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_p
+lscpu: Virtualization:                          VT-x
+lscpu: Hypervisor vendor:                       KVM
+lscpu: Virtualization type:                     full
+lscpu: L2 cache:                                8 MiB (2 instances)
+memory_total_kb: 8132488
+disk_root: 24G total, 21G free, /dev/vda1
+sys_vendor: DigitalOcean
+product_name: Droplet
+cpu_steal_now: 3 jiffies (cumulative)
+go: go version go1.23.12 linux/amd64
+provider_note: DigitalOcean, General Purpose droplet g-2vcpu-8gb (lon1), dedicated vCPU

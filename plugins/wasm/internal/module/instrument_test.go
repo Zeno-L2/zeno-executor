@@ -733,3 +733,67 @@ func TestInstrumentPreconditions(t *testing.T) {
 		}
 	})
 }
+
+// shapeFixture declares 2 globals, 3 local functions, 2 data segments, a table with minimum
+// 6 and two element segments of 2 and 3 function indices.
+func shapeFixture(withTable bool) []byte {
+	b := newBuilder()
+	b.funcs = []uint32{0, 0, 0}
+	b.bodies = []body{
+		{code: []byte{0x42, 0x00, 0x0B}},
+		{code: []byte{0x42, 0x00, 0x0B}},
+		{code: []byte{0x42, 0x00, 0x0B}},
+	}
+	b.globals = []globalEntry{
+		{valType: 0x7F, mut: 0x00, init: constI32(1)},
+		{valType: 0x7F, mut: 0x00, init: constI32(2)},
+	}
+	b.data = []dataSeg{
+		{flags: 0x00, offset: constI32(0), bytes: []byte{1}},
+		{flags: 0x00, offset: constI32(8), bytes: []byte{2, 3}},
+	}
+	if withTable {
+		b.tables = []tableEntry{{elemType: 0x70, lim: limits{flags: 0x00, min: 6}}}
+		b.elements = []elemSeg{
+			{flags: 0x00, offset: constI32(0), funcs: []uint32{0, 1}},
+			{flags: 0x00, offset: constI32(2), funcs: []uint32{0, 1, 2}},
+		}
+	}
+	return b.bytes()
+}
+
+func TestShapeOf(t *testing.T) {
+	for _, withTable := range []bool{true, false} {
+		raw := shapeFixture(withTable)
+		requireValidFixture(t, "shape", raw)
+		inst, err := Instrument(raw, instrumentLimits)
+		if err != nil {
+			t.Fatalf("Instrument: %v", err)
+		}
+		got, err := ShapeOf(inst)
+		if err != nil {
+			t.Fatalf("ShapeOf: %v", err)
+		}
+		want := Shape{InstrumentedBytes: uint32(len(inst)), Globals: 2, Functions: 3, DataSegments: 2}
+		if withTable {
+			want.ElementEntries = 5
+			want.TableEntries = 6
+		}
+		if got != want {
+			t.Errorf("withTable=%v: ShapeOf = %+v, want %+v", withTable, got, want)
+		}
+	}
+
+	inst, err := Instrument(shapeFixture(true), instrumentLimits)
+	if err != nil {
+		t.Fatalf("Instrument: %v", err)
+	}
+	for _, n := range []int{0, 4, 8, 20, len(inst) / 2, len(inst) - 1} {
+		if _, err := ShapeOf(inst[:n]); err == nil {
+			t.Errorf("ShapeOf(truncated to %d bytes) = nil error, want error", n)
+		}
+	}
+	if _, err := ShapeOf(shapeFixture(true)); !errors.Is(err, ErrNotValidated) {
+		t.Errorf("ShapeOf(uninstrumented module) error = %v, want ErrNotValidated", err)
+	}
+}

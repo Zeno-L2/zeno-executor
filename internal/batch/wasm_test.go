@@ -432,3 +432,154 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 		}
 	}
 }
+
+// --- the witness charge matches the keys the driver proves.
+
+// TestWitnessKeyGasMatchesDriverWitnesses runs conformance vector CV-WITNESS-1 through the
+// driver: the call's gas_used is the vector's, and its bundle record proves exactly the six keys
+// the vector's gas charged a witness cost for (the target's code-hash, pre-code-hash and quota
+// keys, and the keys A, B and C).
+func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "plugins", "wasm", "testdata", "execution-conformance-v1.json"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	var file struct {
+		Vectors []struct {
+			ID               string            `json:"id"`
+			ModuleWasmHex    string            `json:"module_wasm_hex"`
+			PreState         map[string]string `json:"pre_state"`
+			GlobalInputIndex uint64            `json:"global_input_index"`
+			Status           string            `json:"status"`
+			GasUsed          uint64            `json:"gas_used"`
+			Receipt          struct {
+				ContractID string `json:"contract_id"`
+			} `json:"receipt"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	vec := -1
+	for i, v := range file.Vectors {
+		if v.ID == "CV-WITNESS-1" {
+			vec = i
+		}
+	}
+	if vec < 0 {
+		t.Fatal("CV-WITNESS-1 not found in plugins/wasm/testdata/execution-conformance-v1.json")
+	}
+	v := file.Vectors[vec]
+	moduleBytes, err := hex.DecodeString(v.ModuleWasmHex)
+	if err != nil {
+		t.Fatalf("decode module_wasm_hex: %v", err)
+	}
+	target := mustHexHash(t, v.Receipt.ContractID)
+
+	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+	if err != nil {
+		t.Fatalf("wasm.New: %v", err)
+	}
+	t.Cleanup(func() { plugin.Close() })
+
+	store := openTestStore(t)
+	var seed []domain.StateDiffEntry
+	for pathHex, valHex := range v.PreState {
+		pb, err := hex.DecodeString(pathHex)
+		if err != nil {
+			t.Fatalf("decode pre_state path: %v", err)
+		}
+		val, err := hex.DecodeString(valHex)
+		if err != nil {
+			t.Fatalf("decode pre_state value: %v", err)
+		}
+		var p trie.Path
+		copy(p[:], pb)
+		seed = append(seed, domain.StateDiffEntry{Path: p, Value: val})
+	}
+	if _, err := store.Apply(seed); err != nil {
+		t.Fatalf("seed pre_state: %v", err)
+	}
+
+	preCodeHash := wasm.CodeHash(moduleBytes)
+	deployer := types.Address{7}
+	src := hashN(1)
+	encode := func(args codec.InputArgs) []byte {
+		t.Helper()
+		b, err := (codec.Input{SourceAccountBlockHash: src, Args: args}).Encode()
+		if err != nil {
+			t.Fatalf("encode input: %v", err)
+		}
+		return b
+	}
+	metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
+	inputs := []ledger.Input{
+		{Ctx: domain.InputContext{GlobalInputIndex: 0, L1Sender: deployer}, Payload: encode(codec.DeployStartArgs{
+			CodeHash: preCodeHash, MetadataHash: hashOf(crypto.Hash(metadata)), TotalSize: uint64(len(moduleBytes)), ChunkCount: 1, Metadata: metadata,
+		})},
+		{Ctx: domain.InputContext{GlobalInputIndex: 1, L1Sender: deployer, SourceData: moduleBytes}, Payload: encode(codec.DeployChunkArgs{
+			CodeHash: preCodeHash, ChunkIndex: 0, ChunkHash: preCodeHash,
+		})},
+		{Ctx: domain.InputContext{GlobalInputIndex: 2, L1Sender: deployer}, Payload: encode(codec.DeployFinalizeArgs{CodeHash: preCodeHash})},
+		// The module's blob names the vector's own global_input_index.
+		{Ctx: domain.InputContext{GlobalInputIndex: v.GlobalInputIndex, L1Sender: deployer, Caps: allCaps(codec.U256{0x80})}, Payload: encode(
+			codec.CallL2Args{TargetContract: target, PlasmaLimit: 10_000_000, DepositAsset: codec.AssetID{}, DepositAmount: codec.U256{}})},
+	}
+
+	d, err := New(Config{
+		DomainID:     1,
+		ExecutorID:   types.Address{9},
+		Domain:       plugin,
+		Store:        store,
+		Inputs:       &fakeInputSource{inputs: inputs},
+		Bundles:      newFakeBundleStore(),
+		Receipts:     newFakeReceiptStore(),
+		FirstBatchID: 1,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, ok, err := d.NextBatch()
+	if err != nil || !ok {
+		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+	}
+	callReceipt := got.Receipts[3]
+	if callReceipt.Status != codec.StatusSuccess {
+		t.Fatalf("call receipt Status = %v, want SUCCESS", callReceipt.Status)
+	}
+	if callReceipt.GasUsed != v.GasUsed {
+		t.Fatalf("call receipt GasUsed = %d, want the vector's %d", callReceipt.GasUsed, v.GasUsed)
+	}
+
+	decoded, err := codec.DecodeBundle(got.Bundle)
+	if err != nil {
+		t.Fatalf("DecodeBundle: %v", err)
+	}
+	var callRecord *codec.BundleInputRecord
+	for i := range decoded {
+		if len(decoded[i].InputData) > 0 && decoded[i].InputData[0] == 0 {
+			callRecord = &decoded[i]
+		}
+	}
+	if callRecord == nil {
+		t.Fatal("no kind-0 bundle record found")
+	}
+
+	derive := func(key []byte) trie.Path {
+		var p trie.Path
+		copy(p[:], crypto.Hash(target[:], key))
+		return p
+	}
+	want := map[trie.Path]bool{}
+	for _, key := range [][]byte{{0x00, 0x01}, {0x00, 0x02}, {0x00, 0x05}, []byte("keyA"), []byte("keyB"), []byte("keyC")} {
+		want[derive(key)] = true
+	}
+	if len(callRecord.Witnesses) != len(want) {
+		t.Fatalf("record proves %d keys, want %d", len(callRecord.Witnesses), len(want))
+	}
+	for _, w := range callRecord.Witnesses {
+		if !want[w.DerivedKey] {
+			t.Fatalf("record proves unexpected key %x", w.DerivedKey)
+		}
+	}
+}
