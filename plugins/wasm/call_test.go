@@ -499,7 +499,7 @@ func TestApplySuccessEndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatalf("frame.Encode: %v", err)
 			}
-			wantOut, err := p.engine.Run(engine.HostContext{State: f.state(), ContractID: f.contractID}, f.codeHash, f.instrumented, encodedFrame, 10_000_000)
+			wantOut, err := p.engine.Run(engine.HostContext{State: f.state(), ContractID: f.contractID}, f.codeHash, f.instrumented, encodedFrame, 10_000_000, MaxResultBlob)
 			if err != nil {
 				t.Fatalf("engine.Run: %v", err)
 			}

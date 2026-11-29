@@ -246,7 +246,7 @@ func TestRunReturnsAndMeters(t *testing.T) {
 	e := newTestEngine(t)
 	hc := testHostContext(t, newTestState(t, nil))
 
-	out, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000)
+	out, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -272,7 +272,7 @@ func TestRunChargesInitialMemory(t *testing.T) {
 			e := newTestEngine(t)
 			hc := testHostContext(t, newTestState(t, nil))
 
-			out, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000)
+			out, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 			if err != nil {
 				t.Fatalf("Run: %v", err)
 			}
@@ -297,7 +297,7 @@ func TestRunInitialMemoryUnaffordable(t *testing.T) {
 	t.Run("unaffordable is OutOfGas before anything runs", func(t *testing.T) {
 		e := newTestEngine(t)
 		accessor := newTestState(t, nil)
-		out, err := e.Run(testHostContext(t, accessor), codeHash, instrumented, nil, memCost-1)
+		out, err := e.Run(testHostContext(t, accessor), codeHash, instrumented, nil, memCost-1, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -316,7 +316,7 @@ func TestRunInitialMemoryUnaffordable(t *testing.T) {
 		e := newTestEngine(t)
 		accessor := newTestState(t, nil)
 		budget := memCost + segTotal + hostCost + module.WitnessKeyCost()
-		out, err := e.Run(testHostContext(t, accessor), codeHash, instrumented, nil, budget)
+		out, err := e.Run(testHostContext(t, accessor), codeHash, instrumented, nil, budget, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -340,7 +340,7 @@ func TestRunZeroedMemoryAndDataSegments(t *testing.T) {
 		for i := range frame {
 			frame[i] = byte(i + 1)
 		}
-		out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000)
+		out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -373,7 +373,7 @@ func TestRunZeroedMemoryAndDataSegments(t *testing.T) {
 		hc := testHostContext(t, newTestState(t, nil))
 
 		frame := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-		out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000)
+		out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -395,7 +395,7 @@ func TestRunFreshMemoryPerInput(t *testing.T) {
 	hc := testHostContext(t, newTestState(t, nil))
 
 	frame1 := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
-	out1, err := e.Run(hc, codeHash, instrumented, frame1, 1_000_000)
+	out1, err := e.Run(hc, codeHash, instrumented, frame1, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run 1: %v", err)
 	}
@@ -404,7 +404,7 @@ func TestRunFreshMemoryPerInput(t *testing.T) {
 	}
 
 	frame2 := []byte{9, 9, 9}
-	out2, err := e.Run(hc, codeHash, instrumented, frame2, 1_000_000)
+	out2, err := e.Run(hc, codeHash, instrumented, frame2, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run 2: %v", err)
 	}
@@ -429,7 +429,7 @@ func TestRunFrameLongerThanMemory(t *testing.T) {
 	hc := testHostContext(t, newTestState(t, nil))
 
 	frame := make([]byte, 70000) // over the one declared page (65536 bytes)
-	out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000)
+	out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -449,7 +449,7 @@ func TestRunBudgetClampedToInt64(t *testing.T) {
 	e := newTestEngine(t)
 	hc := testHostContext(t, newTestState(t, nil))
 
-	out, err := e.Run(hc, codeHash, instrumented, nil, math.MaxUint64)
+	out, err := e.Run(hc, codeHash, instrumented, nil, math.MaxUint64, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -465,13 +465,13 @@ func TestRunWarmAndColdCacheAgree(t *testing.T) {
 	e := newTestEngine(t)
 	hc := testHostContext(t, newTestState(t, nil))
 
-	cold, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000)
+	cold, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("cold Run: %v", err)
 	}
 	cacheLen := len(e.cache)
 
-	warm, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000)
+	warm, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("warm Run: %v", err)
 	}
@@ -515,7 +515,7 @@ func TestCompiledCacheEvictsByCount(t *testing.T) {
 	}
 	var entries []entry
 	for _, m := range distinctModules(t, e.maxCacheEntries+2) {
-		out, err := e.Run(hc, m.codeHash, m.instrumented, nil, 1_000_000)
+		out, err := e.Run(hc, m.codeHash, m.instrumented, nil, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -533,7 +533,7 @@ func TestCompiledCacheEvictsByCount(t *testing.T) {
 	if _, ok := e.cache[first.codeHash]; ok {
 		t.Fatalf("first module should have been evicted")
 	}
-	got, err := e.Run(hc, first.codeHash, first.instrumented, nil, 1_000_000)
+	got, err := e.Run(hc, first.codeHash, first.instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("re-Run evicted module: %v", err)
 	}
@@ -547,7 +547,7 @@ func TestCompiledCacheEvictsByBytes(t *testing.T) {
 	hc := testHostContext(t, newTestState(t, nil))
 
 	modules := distinctModules(t, 4)
-	out0, err := e.Run(hc, modules[0].codeHash, modules[0].instrumented, nil, 1_000_000)
+	out0, err := e.Run(hc, modules[0].codeHash, modules[0].instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run 0: %v", err)
 	}
@@ -557,7 +557,7 @@ func TestCompiledCacheEvictsByBytes(t *testing.T) {
 	e.maxCacheBytes = 3*oneSize - 1
 
 	for i := 1; i < len(modules); i++ {
-		if _, err := e.Run(hc, modules[i].codeHash, modules[i].instrumented, nil, 1_000_000); err != nil {
+		if _, err := e.Run(hc, modules[i].codeHash, modules[i].instrumented, nil, 1_000_000, testResultLimit); err != nil {
 			t.Fatalf("Run %d: %v", i, err)
 		}
 	}
@@ -576,7 +576,7 @@ func TestCompiledCacheEvictsByBytes(t *testing.T) {
 		t.Fatalf("sum of surviving entry sizes = %d, want e.bytes = %d", sum, e.bytes)
 	}
 
-	got, err := e.Run(hc, modules[0].codeHash, modules[0].instrumented, nil, 1_000_000)
+	got, err := e.Run(hc, modules[0].codeHash, modules[0].instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("re-Run evicted module: %v", err)
 	}
@@ -592,7 +592,7 @@ func TestCompiledCacheNeverEvictsJustInsertedEntry(t *testing.T) {
 	modules := distinctModules(t, 2)
 	a, b := modules[0], modules[1]
 
-	outA, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000)
+	outA, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run A: %v", err)
 	}
@@ -607,7 +607,7 @@ func TestCompiledCacheNeverEvictsJustInsertedEntry(t *testing.T) {
 		t.Fatalf("A should still be cached immediately after insertion, even over budget")
 	}
 
-	gotA, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000)
+	gotA, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("re-Run A (warm, over budget): %v", err)
 	}
@@ -617,7 +617,7 @@ func TestCompiledCacheNeverEvictsJustInsertedEntry(t *testing.T) {
 
 	// A second, distinct module still evicts A rather than accumulating: the guard only protects
 	// the entry just inserted, not every entry once the budget is impossible to satisfy.
-	if _, err := e.Run(hc, b.codeHash, b.instrumented, nil, 1_000_000); err != nil {
+	if _, err := e.Run(hc, b.codeHash, b.instrumented, nil, 1_000_000, testResultLimit); err != nil {
 		t.Fatalf("Run B: %v", err)
 	}
 	if len(e.cache) != 1 {
@@ -639,16 +639,16 @@ func TestCompiledCacheEvictsLRU(t *testing.T) {
 	modules := distinctModules(t, 3)
 	a, b, c := modules[0], modules[1], modules[2]
 
-	if _, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000); err != nil {
+	if _, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000, testResultLimit); err != nil {
 		t.Fatalf("Run A: %v", err)
 	}
-	if _, err := e.Run(hc, b.codeHash, b.instrumented, nil, 1_000_000); err != nil {
+	if _, err := e.Run(hc, b.codeHash, b.instrumented, nil, 1_000_000, testResultLimit); err != nil {
 		t.Fatalf("Run B: %v", err)
 	}
-	if _, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000); err != nil {
+	if _, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000, testResultLimit); err != nil {
 		t.Fatalf("Run A again: %v", err)
 	}
-	if _, err := e.Run(hc, c.codeHash, c.instrumented, nil, 1_000_000); err != nil {
+	if _, err := e.Run(hc, c.codeHash, c.instrumented, nil, 1_000_000, testResultLimit); err != nil {
 		t.Fatalf("Run C: %v", err)
 	}
 
@@ -672,15 +672,15 @@ func TestRunRebuildsRuntime(t *testing.T) {
 	modules := distinctModules(t, 3)
 	a, b, c := modules[0], modules[1], modules[2]
 
-	wantA, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000)
+	wantA, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run A: %v", err)
 	}
 
-	if _, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000); err != nil {
+	if _, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000, testResultLimit); err != nil {
 		t.Fatalf("Run A (hit): %v", err)
 	}
-	if _, err := e.Run(hc, b.codeHash, b.instrumented, nil, 1_000_000); err != nil {
+	if _, err := e.Run(hc, b.codeHash, b.instrumented, nil, 1_000_000, testResultLimit); err != nil {
 		t.Fatalf("Run B: %v", err)
 	}
 	if _, ok := e.cache[a.codeHash]; !ok {
@@ -690,7 +690,7 @@ func TestRunRebuildsRuntime(t *testing.T) {
 		t.Errorf("cache should still hold B after A, A, B")
 	}
 
-	if _, err := e.Run(hc, c.codeHash, c.instrumented, nil, 1_000_000); err != nil {
+	if _, err := e.Run(hc, c.codeHash, c.instrumented, nil, 1_000_000, testResultLimit); err != nil {
 		t.Fatalf("Run C: %v", err)
 	}
 	if e.compiles != 1 {
@@ -708,7 +708,7 @@ func TestRunRebuildsRuntime(t *testing.T) {
 		t.Errorf("e.rt was not replaced by the rebuild")
 	}
 
-	gotA, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000)
+	gotA, err := e.Run(hc, a.codeHash, a.instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run A (cold, post-rebuild): %v", err)
 	}
@@ -718,7 +718,7 @@ func TestRunRebuildsRuntime(t *testing.T) {
 
 	// The env module was re-instantiated on the new runtime.
 	slInstrumented, slCodeHash := buildAndInstrument(t, buildModule([]string{"storage_len"}, nil, []byte{0x00}, storageLenBody(0), 1))
-	out, err := e.Run(hc, slCodeHash, slInstrumented, nil, 1_000_000)
+	out, err := e.Run(hc, slCodeHash, slInstrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run storage_len post-rebuild: %v", err)
 	}
@@ -738,7 +738,7 @@ func TestRunDepthCeiling(t *testing.T) {
 	hc := testHostContext(t, newTestState(t, nil))
 
 	frame511 := make([]byte, 511)
-	out, err := e.Run(hc, codeHash, instrumented, frame511, 1_000_000_000)
+	out, err := e.Run(hc, codeHash, instrumented, frame511, 1_000_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run(511): %v", err)
 	}
@@ -747,7 +747,7 @@ func TestRunDepthCeiling(t *testing.T) {
 	}
 
 	frame512 := make([]byte, 512)
-	out2a, err := e.Run(hc, codeHash, instrumented, frame512, 1_000_000_000)
+	out2a, err := e.Run(hc, codeHash, instrumented, frame512, 1_000_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run(512) a: %v", err)
 	}
@@ -755,7 +755,7 @@ func TestRunDepthCeiling(t *testing.T) {
 		t.Fatalf("Kind(512) = %v, want Trapped (not OutOfGas)", out2a.Kind)
 	}
 
-	out2b, err := e.Run(hc, codeHash, instrumented, frame512, 1_000_000_000)
+	out2b, err := e.Run(hc, codeHash, instrumented, frame512, 1_000_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run(512) b: %v", err)
 	}
@@ -775,7 +775,7 @@ func TestRunGrowLimiter(t *testing.T) {
 
 	t.Run("refused", func(t *testing.T) {
 		frame := make([]byte, 100)
-		out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000)
+		out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -790,7 +790,7 @@ func TestRunGrowLimiter(t *testing.T) {
 
 	t.Run("succeeds", func(t *testing.T) {
 		frame := make([]byte, 1)
-		out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000)
+		out, err := e.Run(hc, codeHash, instrumented, frame, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -815,7 +815,7 @@ func TestRunNegativeReturnPassesThrough(t *testing.T) {
 	e := newTestEngine(t)
 	hc := testHostContext(t, newTestState(t, nil))
 
-	out, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000)
+	out, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -830,6 +830,8 @@ func TestRunNegativeReturnPassesThrough(t *testing.T) {
 	}
 }
 
+const testResultLimit = 64 << 10
+
 func TestRunResultPointerOutOfBounds(t *testing.T) {
 	// (ptr<<32)|len with ptr past the one declared page.
 	packed := (int64(70000) << 32) | 1
@@ -840,7 +842,7 @@ func TestRunResultPointerOutOfBounds(t *testing.T) {
 	e := newTestEngine(t)
 	hc := testHostContext(t, newTestState(t, nil))
 
-	out, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000)
+	out, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -866,7 +868,7 @@ func TestRunResultBlobIsWholeRange(t *testing.T) {
 	for i := range frame {
 		frame[i] = byte(i + 1)
 	}
-	out, err := e.Run(hc, codeHash, instrumented, frame, 10_000_000)
+	out, err := e.Run(hc, codeHash, instrumented, frame, 10_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -886,6 +888,11 @@ func TestRunResultBlobIsWholeRange(t *testing.T) {
 		if out.ResultBlob[i] != 0 {
 			t.Fatalf("ResultBlob[%d] = %d, want 0", i, out.ResultBlob[i])
 		}
+	}
+
+	bounded, err := e.Run(hc, codeHash, instrumented, frame, 10_000_000, 50000)
+	if err != nil || bounded.Kind != ResultTooLarge || bounded.ResultBlob != nil {
+		t.Fatalf("bounded result: kind=%d blob_len=%d err=%v", bounded.Kind, len(bounded.ResultBlob), err)
 	}
 }
 
@@ -919,7 +926,7 @@ func TestRunWithoutMemoryExportHalts(t *testing.T) {
 	e := newTestEngine(t)
 	hc := testHostContext(t, newTestState(t, nil))
 
-	got, err := e.Run(hc, codeHash, raw, nil, 1_000_000)
+	got, err := e.Run(hc, codeHash, raw, nil, 1_000_000, testResultLimit)
 	if err == nil {
 		t.Fatal("Run err = nil, want non-nil")
 	}
@@ -963,7 +970,7 @@ func TestRunWithNonSingleResultHalts(t *testing.T) {
 	e := newTestEngine(t)
 	hc := testHostContext(t, newTestState(t, nil))
 
-	got, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000)
+	got, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 	if err == nil {
 		t.Fatal("Run err = nil, want non-nil")
 	}

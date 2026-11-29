@@ -34,10 +34,11 @@ type Config struct {
 
 // Plugin is the WASM domain.Domain implementation.
 type Plugin struct {
-	cfg     Config
-	chainID types.Hash
-	store   codeTier
-	engine  *engine.Engine
+	cfg            Config
+	chainID        types.Hash
+	store          codeTier
+	engine         *engine.Engine
+	journalStaging bool
 }
 
 // New returns a WASM domain plugin, erroring on an empty NetworkName or an unusable
@@ -119,7 +120,11 @@ func (p *Plugin) DecodeInput(ctx domain.InputContext, payload []byte) (domain.In
 		if len(ctx.SourceData) > MaxDeployChunkData {
 			return nil, fmt.Errorf("wasm: decode input: chunk for code_hash %x chunk %d exceeds MaxDeployChunkData", args.CodeHash, args.ChunkIndex)
 		}
-		if err := p.store.put(entryDeployChunk, deployChunkKey(ctx.L1Sender, args.CodeHash, args.ChunkIndex), ctx.SourceData); err != nil {
+		key := deployChunkKey(ctx.L1Sender, args.CodeHash, args.ChunkIndex)
+		if err := p.recordDeployUndo(ctx, payload, []entryRef{{entryDeployChunk, key}}); err != nil {
+			return nil, fmt.Errorf("wasm: decode deployment chunk: %w", err)
+		}
+		if err := p.store.put(entryDeployChunk, key, ctx.SourceData); err != nil {
 			return nil, fmt.Errorf("wasm: decode input: %w", err)
 		}
 	case codec.DeployStartArgs:
@@ -142,6 +147,9 @@ func (p *Plugin) DecodeInput(ctx domain.InputContext, payload []byte) (domain.In
 		// decode i+1, ...), never batch-decoded ahead of Apply: a later DeployStart for the same
 		// deployer and code_hash deletes the chunks an already-decoded, not-yet-applied DeployFinalize for an
 		// earlier attempt still needs to read.
+		if err := p.recordDeployUndo(ctx, payload, deploymentRefs(ctx.L1Sender, args.CodeHash)); err != nil {
+			return nil, fmt.Errorf("wasm: decode deployment start: %w", err)
+		}
 		if err := clearDeployStaging(p.store, ctx.L1Sender, args.CodeHash); err != nil {
 			return nil, fmt.Errorf("wasm: decode input: %w", err)
 		}
@@ -150,11 +158,11 @@ func (p *Plugin) DecodeInput(ctx domain.InputContext, payload []byte) (domain.In
 			return nil, fmt.Errorf("wasm: decode input: %w", err)
 		}
 	case codec.DeployFinalizeArgs:
-		if err := p.markConsumed(ctx, args.CodeHash); err != nil {
+		if err := p.markConsumed(ctx, payload, args.CodeHash); err != nil {
 			return nil, fmt.Errorf("wasm: decode input: %w", err)
 		}
 	case codec.UpgradeArgs:
-		if err := p.markConsumed(ctx, args.NewCodeHash); err != nil {
+		if err := p.markConsumed(ctx, payload, args.NewCodeHash); err != nil {
 			return nil, fmt.Errorf("wasm: decode input: %w", err)
 		}
 	}
@@ -167,12 +175,16 @@ func (p *Plugin) DecodeInput(ctx domain.InputContext, payload []byte) (domain.In
 // record at every admitted finalize or upgrade whatever Apply returns,
 // so the mark does not depend on Apply's status. A simulate-mode store
 // keeps no staging, so it keeps no mark.
-func (p *Plugin) markConsumed(ctx domain.InputContext, codeHash types.Hash) error {
+func (p *Plugin) markConsumed(ctx domain.InputContext, payload []byte, codeHash types.Hash) error {
 	s, ok := p.store.(*codeStore)
 	if !ok {
 		return nil
 	}
-	return s.put(entryConsumedDeploy, pendingRecordKey(ctx.L1Sender, codeHash), encodeConsumedDeploy(ctx.GlobalInputIndex, ctx.L1Sender, codeHash))
+	key := pendingRecordKey(ctx.L1Sender, codeHash)
+	if err := p.recordDeployUndo(ctx, payload, []entryRef{{entryConsumedDeploy, key}}); err != nil {
+		return err
+	}
+	return s.put(entryConsumedDeploy, key, encodeConsumedDeploy(ctx.GlobalInputIndex, ctx.L1Sender, codeHash))
 }
 
 // Prune implements domain.Pruner. It deletes the chunks and pending
@@ -203,22 +215,22 @@ func (p *Plugin) Prune(throughSeq uint64) error {
 			return fmt.Errorf("wasm: prune: %w", err)
 		}
 	}
+	if err := s.pruneDeployUndo(throughSeq); err != nil {
+		return fmt.Errorf("wasm: prune deployment undo: %w", err)
+	}
 	return nil
 }
 
-// Rewind implements domain.Pruner. It deletes the mark of every
-// finalize or upgrade above lastInputSeq, or every mark when fresh.
-// After a restore, every remaining mark was written by a decode on the
-// restored lineage: PruneAbove keeps only snapshots on that lineage,
-// and every retracted input's index is above the restored position. A
-// mark therefore means its pair's last start or finalize on the lineage
-// was that finalize, so the pair's staging belongs to the consumed
-// attempt. Chunks and records stay, because a canonical finalize above
-// the position may still read them.
+// Rewind restores staging mutations after the snapshot, then drops
+// retracted legacy consumption marks. A successful rewind enables journaling
+// for the snapshot-aware worker. Existing content-addressed modules remain reusable.
 func (p *Plugin) Rewind(lastInputSeq uint64, fresh bool) error {
 	s, ok := p.store.(*codeStore)
 	if !ok {
 		return nil
+	}
+	if err := s.rewindDeployUndo(lastInputSeq, fresh); err != nil {
+		return fmt.Errorf("wasm: rewind deployment undo: %w", err)
 	}
 	marks, err := s.list(entryConsumedDeploy)
 	if err != nil {
@@ -235,6 +247,7 @@ func (p *Plugin) Rewind(lastInputSeq uint64, fresh bool) error {
 	if err := s.deleteMany(refs); err != nil {
 		return fmt.Errorf("wasm: rewind: %w", err)
 	}
+	p.journalStaging = true
 	return nil
 }
 
@@ -244,15 +257,20 @@ func (p *Plugin) Rewind(lastInputSeq uint64, fresh bool) error {
 // entry left by an earlier finalize must not let Prune reach it. It syncs each affected directory
 // once rather than once per entry.
 func clearDeployStaging(store codeTier, deployer types.Address, codeHash types.Hash) error {
-	refs := make([]entryRef, 0, MaxChunkCount+1)
+	refs := deploymentRefs(deployer, codeHash)
+	if err := store.deleteMany(refs[:len(refs)-1]); err != nil {
+		return err
+	}
+	return store.delete(entryConsumedDeploy, refs[len(refs)-1].key)
+}
+
+func deploymentRefs(deployer types.Address, codeHash types.Hash) []entryRef {
+	refs := make([]entryRef, 0, MaxChunkCount+2)
 	for i := uint32(0); i < MaxChunkCount; i++ {
 		refs = append(refs, entryRef{entryDeployChunk, deployChunkKey(deployer, codeHash, i)})
 	}
 	refs = append(refs, entryRef{entryPendingRecord, pendingRecordKey(deployer, codeHash)})
-	if err := store.deleteMany(refs); err != nil {
-		return err
-	}
-	return store.delete(entryConsumedDeploy, pendingRecordKey(deployer, codeHash))
+	return append(refs, entryRef{entryConsumedDeploy, pendingRecordKey(deployer, codeHash)})
 }
 
 var _ domain.Pruner = (*Plugin)(nil)

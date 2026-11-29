@@ -40,6 +40,8 @@ const (
 	// Written by Apply on kind 4/5 and on a kind-0/1 call that finds it absent; read by Apply
 	// on kinds 0/1.
 	entryModuleShape
+	// entryDeployUndo records staging before a snapshot-aware decode mutates it.
+	entryDeployUndo
 )
 
 func (k entryKind) dirName() string {
@@ -56,6 +58,8 @@ func (k entryKind) dirName() string {
 		return "consumed-deploy"
 	case entryModuleShape:
 		return "module-shape"
+	case entryDeployUndo:
+		return "deploy-undo"
 	default:
 		panic(fmt.Sprintf("wasm: code store: unknown entry kind %d", k))
 	}
@@ -82,7 +86,7 @@ var (
 	_ codeTier = (*memTier)(nil)
 )
 
-var allEntryKinds = []entryKind{entryDeployChunk, entryPendingRecord, entryAssembledModule, entryInstrumentedModule, entryConsumedDeploy, entryModuleShape}
+var allEntryKinds = []entryKind{entryDeployChunk, entryPendingRecord, entryAssembledModule, entryInstrumentedModule, entryConsumedDeploy, entryModuleShape, entryDeployUndo}
 
 // codeStore is the local, non-consensus, checksummed disk tier that
 // Apply and DecodeInput read and memoize into. There is no in-memory
@@ -120,12 +124,12 @@ func newCodeStore(root string) (*codeStore, error) {
 	return &codeStore{root: root}, nil
 }
 
-// path derives the on-disk location for (kind, key): a fixed-width digest of key under kind's
-// directory, so an arbitrary-length composite key (e.g. code_hash ‖ chunk_index) never
-// produces an invalid or colliding filename.
+// path hashes composite keys and uses order-preserving names for fixed-width undo keys.
 func (s *codeStore) path(kind entryKind, key []byte) string {
-	digest := crypto.Hash(key)
-	return filepath.Join(s.root, kind.dirName(), hex.EncodeToString(digest))
+	if kind != entryDeployUndo {
+		key = crypto.Hash(key)
+	}
+	return filepath.Join(s.root, kind.dirName(), hex.EncodeToString(key))
 }
 
 // put writes value under (kind, key), appending a SHA3-256 checksum of value and committing

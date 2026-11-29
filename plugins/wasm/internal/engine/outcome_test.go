@@ -12,7 +12,7 @@ func TestUnreachableIsTrapped(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule(nil, nil, []byte{0x00}, body, 1))
 	e := newTestEngine(t)
 
-	out, err := e.Run(testHostContext(t, newTestState(t, nil)), codeHash, instrumented, nil, 1_000_000)
+	out, err := e.Run(testHostContext(t, newTestState(t, nil)), codeHash, instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -30,7 +30,7 @@ func TestOutOfGasBeatsCoincidentTrap(t *testing.T) {
 
 	t.Run("ample budget: Trapped", func(t *testing.T) {
 		e := newTestEngine(t)
-		out, err := e.Run(testHostContext(t, newTestState(t, nil)), codeHash, instrumented, nil, 1_000_000)
+		out, err := e.Run(testHostContext(t, newTestState(t, nil)), codeHash, instrumented, nil, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -42,7 +42,7 @@ func TestOutOfGasBeatsCoincidentTrap(t *testing.T) {
 	t.Run("one short of the segment: OutOfGas", func(t *testing.T) {
 		e := newTestEngine(t)
 		budget := module.InitialMemoryCost(1) + segTotal - 1
-		out, err := e.Run(testHostContext(t, newTestState(t, nil)), codeHash, instrumented, nil, budget)
+		out, err := e.Run(testHostContext(t, newTestState(t, nil)), codeHash, instrumented, nil, budget, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -61,7 +61,7 @@ func TestExactExhaustionIsReturned(t *testing.T) {
 	e := newTestEngine(t)
 
 	budget := module.InitialMemoryCost(1) + opsCost(t, 0x42, 0x0B)
-	out, err := e.Run(testHostContext(t, newTestState(t, nil)), codeHash, instrumented, nil, budget)
+	out, err := e.Run(testHostContext(t, newTestState(t, nil)), codeHash, instrumented, nil, budget, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

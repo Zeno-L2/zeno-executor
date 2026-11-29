@@ -82,7 +82,7 @@ func TestStorageLenAbsentAndPresent(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			out, err := e.Run(HostContext{State: c.state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+			out, err := e.Run(HostContext{State: c.state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 			if err != nil {
 				t.Fatalf("Run: %v", err)
 			}
@@ -104,7 +104,7 @@ func TestStorageLenWitnessesAbsentRead(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_len"}, nil, []byte{0x00}, storageLenBody(int32(len(key))), 1))
 	e := newTestEngine(t)
 
-	if _, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, key, 1_000_000); err != nil {
+	if _, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -130,7 +130,7 @@ func TestStorageReadReturnCodes(t *testing.T) {
 	t.Run("absent", func(t *testing.T) {
 		instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, storageReadBody(int32(len(key)), 2000, 64), 1))
 		e := newTestEngine(t)
-		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -143,7 +143,7 @@ func TestStorageReadReturnCodes(t *testing.T) {
 		state := newTestState(t, map[domain.Path][]byte{presentEmptyPath: {1, 2, 3, 4, 5}})
 		instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, storageReadBody(int32(len(key)), 2000, 2), 1))
 		e := newTestEngine(t)
-		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -156,7 +156,7 @@ func TestStorageReadReturnCodes(t *testing.T) {
 		state := newTestState(t, map[domain.Path][]byte{presentEmptyPath: {}})
 		instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, storageReadBody(int32(len(key)), 2000, 64), 1))
 		e := newTestEngine(t)
-		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -171,7 +171,7 @@ func TestStorageReadReturnCodes(t *testing.T) {
 		state := newTestState(t, map[domain.Path][]byte{presentLPath: value})
 		instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, storageReadBody(int32(len(longKey)), 2000, 64), 1))
 		e := newTestEngine(t)
-		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, longKey, 1_000_000)
+		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, longKey, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -192,7 +192,7 @@ func TestStorageReadWritesValue(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, body, 1))
 	e := newTestEngine(t)
 
-	out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+	out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -212,7 +212,7 @@ func TestStorageReadWritesNothingOnMinusOneAndMinusTwo(t *testing.T) {
 		body := storageReadWriteBody(int32(len(key)), 1000, 64, 8)
 		instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, body, 1))
 		e := newTestEngine(t)
-		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -229,7 +229,7 @@ func TestStorageReadWritesNothingOnMinusOneAndMinusTwo(t *testing.T) {
 		body := storageReadWriteBody(int32(len(key)), 1000, 2, 8) // out_len=2 < L=8
 		instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, body, 1))
 		e := newTestEngine(t)
-		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -248,7 +248,7 @@ func TestStorageReadAbsentChargesBaseOnly(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, body, 1))
 	e := newTestEngine(t)
 
-	out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+	out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestStorageReadChargesPer32(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, body, 1))
 	e := newTestEngine(t)
 
-	out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+	out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -298,7 +298,7 @@ func TestHostChargeRefusesBeforeAnyWork(t *testing.T) {
 	t.Run("ample budget traps on the OOB read", func(t *testing.T) {
 		e := newTestEngine(t)
 		accessor := newTestState(t, nil)
-		out, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, nil, 1_000_000)
+		out, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -311,7 +311,7 @@ func TestHostChargeRefusesBeforeAnyWork(t *testing.T) {
 		e := newTestEngine(t)
 		accessor := newTestState(t, nil)
 		budget := memCost + segTotal + hostCost - 1
-		out, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, nil, budget)
+		out, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, nil, budget, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -345,7 +345,7 @@ func TestStorageReadPer32ChargeRefusesBeforeWriting(t *testing.T) {
 		e := newTestEngine(t)
 		state := newTestState(t, map[domain.Path][]byte{path: value})
 		budget := full - 1
-		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, budget)
+		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, budget, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -360,7 +360,7 @@ func TestStorageReadPer32ChargeRefusesBeforeWriting(t *testing.T) {
 	t.Run("exactly the per-32 charge", func(t *testing.T) {
 		e := newTestEngine(t)
 		state := newTestState(t, map[domain.Path][]byte{path: value})
-		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, full)
+		out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, full, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -381,7 +381,7 @@ func TestKeyLenAboveMaxTraps(t *testing.T) {
 	accessor := newTestState(t, nil)
 
 	frame := make([]byte, 33)
-	out, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, frame, 1_000_000)
+	out, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, frame, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -402,7 +402,7 @@ func TestKeyLenNegativeTraps(t *testing.T) {
 	e := newTestEngine(t)
 	accessor := newTestState(t, nil)
 
-	out, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, nil, 1_000_000)
+	out, err := e.Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -427,7 +427,7 @@ func TestStorageReadOutOfBoundsBufferAlsoTooSmallReturnsMinusTwo(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, body, 1))
 	e := newTestEngine(t)
 
-	out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+	out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -445,7 +445,7 @@ func TestStorageReadStateErrorHalts(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, body, 1))
 	e := newTestEngine(t)
 
-	out, err := e.Run(HostContext{State: failingState{}, ContractID: contractID}, codeHash, instrumented, []byte{0, 0}, 1_000_000)
+	out, err := e.Run(HostContext{State: failingState{}, ContractID: contractID}, codeHash, instrumented, []byte{0, 0}, 1_000_000, testResultLimit)
 	if err == nil {
 		t.Fatal("Run err = nil, want non-nil")
 	}
@@ -469,7 +469,7 @@ func TestOutPtrOutOfBoundsTraps(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_read"}, nil, []byte{0x00}, body, 1))
 	e := newTestEngine(t)
 
-	out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000)
+	out, err := e.Run(HostContext{State: state, ContractID: contractID}, codeHash, instrumented, key, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -496,7 +496,7 @@ func TestSingleLedgerAcrossChargeSites(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_len"}, nil, []byte{0x00}, body, 1))
 	e := newTestEngine(t)
 
-	out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, 1_000_000)
+	out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -539,7 +539,7 @@ func TestBudgetExhaustedInHostCallsTrapsAtNextInjectedCharge(t *testing.T) {
 	t.Run("one short: OutOfGas at segment B", func(t *testing.T) {
 		e := newTestEngine(t)
 		budget := memCost + costA + hostTotal + costB - 1
-		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget)
+		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -554,7 +554,7 @@ func TestBudgetExhaustedInHostCallsTrapsAtNextInjectedCharge(t *testing.T) {
 	t.Run("exact: Returned", func(t *testing.T) {
 		e := newTestEngine(t)
 		budget := memCost + costA + hostTotal + costB
-		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget)
+		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -573,7 +573,7 @@ func TestHostChargeAtDepth512(t *testing.T) {
 	contractID := testContractID()
 
 	frame := make([]byte, 511)
-	out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, frame, 1_000_000_000)
+	out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, frame, 1_000_000_000, testResultLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -615,7 +615,7 @@ func TestAbortReturnsCode(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"abort"}, nil, []byte{0x00}, abortBody(c.code, 0, 0), 1))
 			e := newTestEngine(t)
-			out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, 1_000_000)
+			out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, 1_000_000, testResultLimit)
 			if err != nil {
 				t.Fatalf("Run: %v", err)
 			}
@@ -682,7 +682,7 @@ func TestAbortResolution(t *testing.T) {
 				budget = c.budget(charge)
 			}
 			e := newTestEngine(t)
-			out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget)
+			out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget, testResultLimit)
 			if err != nil {
 				t.Fatalf("Run: %v", err)
 			}
@@ -718,7 +718,7 @@ func TestAbortWithoutGasIsOutOfGas(t *testing.T) {
 	t.Run("one short: OutOfGas", func(t *testing.T) {
 		e := newTestEngine(t)
 		budget := memCost + segTotal + hostCost - 1
-		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget)
+		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -730,7 +730,7 @@ func TestAbortWithoutGasIsOutOfGas(t *testing.T) {
 	t.Run("exact: Aborted", func(t *testing.T) {
 		e := newTestEngine(t)
 		budget := memCost + segTotal + hostCost
-		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget)
+		out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHash, instrumented, nil, budget, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -748,7 +748,7 @@ func TestStateErrorHalts(t *testing.T) {
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_len"}, nil, []byte{0x00}, storageLenBody(2), 1))
 	e := newTestEngine(t)
 
-	out, err := e.Run(HostContext{State: failingState{}, ContractID: contractID}, codeHash, instrumented, []byte{0, 0}, 1_000_000)
+	out, err := e.Run(HostContext{State: failingState{}, ContractID: contractID}, codeHash, instrumented, []byte{0, 0}, 1_000_000, testResultLimit)
 	if err == nil {
 		t.Fatal("Run err = nil, want non-nil")
 	}
@@ -808,7 +808,7 @@ func TestWitnessKeyCharge(t *testing.T) {
 		body, _ := witnessCallsBody(calls)
 		instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"storage_len", "storage_read"}, nil, []byte{0x00}, body, 1))
 		accessor := newState()
-		out, err := newTestEngine(t).Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, frame, budget)
+		out, err := newTestEngine(t).Run(HostContext{State: accessor, ContractID: contractID}, codeHash, instrumented, frame, budget, testResultLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}

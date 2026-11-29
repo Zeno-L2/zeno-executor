@@ -523,11 +523,14 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 	var out engine.Outcome
 	haveBlob := false
 	if args.PlasmaLimit >= loadCost {
-		out, err = p.engine.Run(engine.HostContext{State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost)
+		out, err = p.engine.Run(engine.HostContext{State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost, MaxResultBlob)
 		if err != nil {
 			t.Fatalf("%s: engine.Run: %v", spec.ID, err)
 		}
 		haveBlob = out.Kind == engine.Returned && out.Ret >= 0
+		if len(out.ResultBlob) > MaxResultBlob {
+			t.Fatalf("%s: the engine copied %d bytes beyond the result limit", spec.ID, len(out.ResultBlob))
+		}
 	}
 
 	eff, err := p.Apply(acc, decoded)

@@ -42,7 +42,7 @@ func (s settlement) settle(out engine.Outcome) (domain.Effects, error) {
 		eff.AbortCode = out.AbortCode
 		eff.ReturnData = out.RevertData
 		return eff, nil
-	case engine.AbortTooLarge:
+	case engine.AbortTooLarge, engine.ResultTooLarge:
 		return s.fail(codec.StatusResultTooLarge, out.GasUsed), nil
 	case engine.Returned:
 		if out.Ret < 0 {

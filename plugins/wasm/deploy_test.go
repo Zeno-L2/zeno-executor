@@ -1548,7 +1548,15 @@ func TestRewindDropsRetractedFinalize(t *testing.T) {
 		t.Fatalf("Prune(7): %v", err)
 	}
 	decodeFinalize(t, p, d, 12, codeHash)
+	if err := p.Rewind(7, false); err != nil {
+		t.Fatal(err)
+	}
+	wantEntries(t, p, d, codeHash, true, true, false)
+}
 
+func TestRewindDistinguishesFreshFromIndexZero(t *testing.T) {
+	raw := buildModule(nil, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, 1)
+	p := newTestPlugin(t)
 	other := types.Address{2}
 	otherHash := seedDeployment(t, p, raw, other, immutableMetadata)
 	decodeFinalize(t, p, other, 0, otherHash)
@@ -1563,6 +1571,57 @@ func TestRewindDropsRetractedFinalize(t *testing.T) {
 	}
 	if _, _, consumed := deployEntries(t, p, other, otherHash); consumed {
 		t.Fatal("Rewind(0, true) kept the entry at index 0")
+	}
+}
+
+func TestRewindRestoresStagingAcrossRestart(t *testing.T) {
+	p := newTestPlugin(t)
+	if err := p.Rewind(0, true); err != nil {
+		t.Fatal(err)
+	}
+	deployer, codeHash := types.Address{1}, types.Hash{7}
+	start := func(seq uint64, metadata byte) {
+		t.Helper()
+		decodeStart(t, p, codec.DeployStartArgs{
+			CodeHash: codeHash, TotalSize: 1, ChunkCount: 1, Metadata: []byte{metadata},
+		}, domain.InputContext{L1Sender: deployer, GlobalInputIndex: seq})
+	}
+	chunk := func(seq uint64, value byte) {
+		t.Helper()
+		data := []byte{value}
+		args := codec.DeployChunkArgs{CodeHash: codeHash, ChunkHash: CodeHash(data)}
+		ctx := domain.InputContext{L1Sender: deployer, GlobalInputIndex: seq, SourceData: data}
+		if _, err := p.DecodeInput(ctx, encodeInput(t, args)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start(10, 1)
+	chunk(11, 2)
+	start(20, 3)
+	start(20, 3) // Retry before the rollback must keep the original undo record.
+	chunk(21, 4)
+
+	reopened, err := New(p.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	for i := 0; i < 2; i++ {
+		if err := reopened.Rewind(11, false); err != nil {
+			t.Fatal(err)
+		}
+		raw, ok, err := reopened.store.get(entryPendingRecord, pendingRecordKey(deployer, codeHash))
+		if err != nil || !ok {
+			t.Fatalf("restored pending record: present=%v err=%v", ok, err)
+		}
+		record, ok := decodePendingRecord(raw)
+		if !ok || !bytes.Equal(record.Metadata, []byte{1}) {
+			t.Fatalf("restored metadata %x, want 01", record.Metadata)
+		}
+		got, ok, err := reopened.store.get(entryDeployChunk, deployChunkKey(deployer, codeHash, 0))
+		if err != nil || !ok || !bytes.Equal(got, []byte{2}) {
+			t.Fatalf("restored chunk %x, present=%v err=%v", got, ok, err)
+		}
 	}
 }
 
