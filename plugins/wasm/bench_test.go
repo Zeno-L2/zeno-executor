@@ -220,7 +220,7 @@ func BenchmarkCalibrateNsPerGas(b *testing.B) {
 	for _, c := range children {
 		m := instrumentFor(b, buildWasmModule(c.spec))
 
-		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit)
+		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob)
 		if err != nil {
 			b.Fatalf("%s: warm-up Run: %v", c.name, err)
 		}
@@ -232,7 +232,7 @@ func BenchmarkCalibrateNsPerGas(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit); err != nil {
+				if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -288,7 +288,7 @@ func BenchmarkResultBlobAtBound(b *testing.B) {
 	m := instrumentFor(b, buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, returnBlobBody(uint32(len(frame)), l), []dataSeg{{offset: uint32(len(frame)), bytes: blob}})))
 
 	eng := newBenchEngine(b)
-	out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit)
+	out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob)
 	if err != nil {
 		b.Fatalf("warm-up Run: %v", err)
 	}
@@ -376,7 +376,7 @@ func BenchmarkResultBlobAtTrueBound(b *testing.B) {
 	m := instrumentFor(b, buildWasmModule(runModuleSpec(nil, pages, []byte{0x00}, returnBlobBody(uint32(len(frame)), l), []dataSeg{{offset: uint32(len(frame)), bytes: blob}})))
 
 	eng := newBenchEngine(b)
-	out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit)
+	out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob)
 	if err != nil {
 		b.Fatalf("warm-up Run: %v", err)
 	}
@@ -430,7 +430,7 @@ func BenchmarkCompileMissAtBound(b *testing.B) {
 	}
 
 	m := next()
-	out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit)
+	out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob)
 	if err != nil {
 		b.Fatalf("warm-up Run: %v", err)
 	}
@@ -443,7 +443,7 @@ func BenchmarkCompileMissAtBound(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			m := next()
-			if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit); err != nil {
+			if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -463,7 +463,7 @@ func BenchmarkCompileMissAtBound(b *testing.B) {
 	}
 
 	mMF := nextMF()
-	outMF, err := eng.Run(engine.HostContext{State: &mapState{}}, mMF.hash, mMF.inst, frame, callPlasmaLimit)
+	outMF, err := eng.Run(engine.HostContext{State: &mapState{}}, mMF.hash, mMF.inst, frame, callPlasmaLimit, MaxResultBlob)
 	if err != nil {
 		b.Fatalf("many-functions warm-up Run: %v", err)
 	}
@@ -476,7 +476,7 @@ func BenchmarkCompileMissAtBound(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			m := nextMF()
-			if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit); err != nil {
+			if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -574,7 +574,7 @@ func BenchmarkInstantiateAtCaps(b *testing.B) {
 	for _, c := range children {
 		m := instrumentFor(b, c.raw)
 
-		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit)
+		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob)
 		if err != nil {
 			b.Fatalf("%s: warm-up Run: %v", c.name, err)
 		}
@@ -586,7 +586,7 @@ func BenchmarkInstantiateAtCaps(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit); err != nil {
+				if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -612,10 +612,10 @@ func BenchmarkCodeStoreReloadAtBound(b *testing.B) {
 
 	frame := benchFrame(b)
 
-	if _, err := p.engine.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit); err != nil {
+	if _, err := p.engine.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob); err != nil {
 		b.Fatalf("compile Run: %v", err)
 	}
-	out, err := p.engine.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit)
+	out, err := p.engine.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob)
 	if err != nil {
 		b.Fatalf("warm Run: %v", err)
 	}
@@ -720,7 +720,7 @@ func BenchmarkLocalsZeroing(b *testing.B) {
 	for _, c := range children {
 		m := instrumentFor(b, countedLoopModule(c.calls, c.iters, c.types, c.callees))
 
-		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, MaxInputGas)
+		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, MaxInputGas, MaxResultBlob)
 		if err != nil {
 			b.Fatalf("%s: warm-up Run: %v", c.name, err)
 		}
@@ -732,7 +732,7 @@ func BenchmarkLocalsZeroing(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, MaxInputGas); err != nil {
+				if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, MaxInputGas, MaxResultBlob); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -766,7 +766,7 @@ func BenchmarkLocalsLoopAtBudget(b *testing.B) {
 	eng := newBenchEngine(b)
 	frame := benchFrame(b)
 
-	out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit)
+	out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob)
 	if err != nil {
 		b.Fatalf("warm-up Run: %v", err)
 	}
@@ -788,7 +788,7 @@ func BenchmarkLocalsLoopAtBudget(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, c.budget)
+				out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, c.budget, MaxResultBlob)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -851,7 +851,7 @@ func BenchmarkControlTransferLoopAtBudget(b *testing.B) {
 		}
 		m := instrumentFor(b, buildWasmModule(spec))
 
-		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit)
+		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, callPlasmaLimit, MaxResultBlob)
 		if err != nil {
 			b.Fatalf("%s: warm-up Run: %v", s.name, err)
 		}
@@ -872,7 +872,7 @@ func BenchmarkControlTransferLoopAtBudget(b *testing.B) {
 			b.Run(s.name+"/"+c.name, func(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, c.budget)
+					out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, c.budget, MaxResultBlob)
 					if err != nil {
 						b.Fatal(err)
 					}

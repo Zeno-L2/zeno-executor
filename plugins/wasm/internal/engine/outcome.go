@@ -17,7 +17,8 @@ const (
 	Aborted
 	OutOfGas
 	Trapped
-	AbortTooLarge // env.abort with data_len > codec.MaxReturnData
+	AbortTooLarge  // env.abort with data_len > codec.MaxReturnData
+	ResultTooLarge // a valid memory range larger than the result limit
 )
 
 // Outcome is Run's deterministic result for one input. Every field is meaningful only for the

@@ -191,16 +191,9 @@ type applied struct {
 //     the state trie; and Domain.DecodeInput (called before any
 //     admission or cap decision) can mutate a domain plugin's own
 //     local, non-consensus store outside the state trie. The loop's
-//     call of domain.Pruner's Rewind after the rollback drops the
-//     prune bookkeeping such a decode wrote; chunks and pending
-//     records stay. Replay rewrites every chunk a canonical finalize
-//     assembles, because Settlement accepts a finalize only once every
-//     chunk is present.
-//     The unrepaired path: the retracted branch saw a pending record
-//     expire and accepted a second DeployContractStart from the same
-//     deployer for the same code_hash; that second record survives the
-//     rollback, and a canonical finalize for the first record assembles
-//     against it. Another deployer's start cannot reach the record.
+//     call of domain.Pruner's Rewind restores the domain plugin's staging
+//     at the recovered snapshot before replay. Content-addressed code can
+//     be reused because the restored state selects it by hash.
 //
 //   - After a *ledger.ReorgError, the caller MUST NOT reuse this Driver instance: it caches the
 //     store's current root (currentRoot) and only ever refreshes it from its own Store.Apply

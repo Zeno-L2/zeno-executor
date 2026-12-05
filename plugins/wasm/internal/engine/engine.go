@@ -152,7 +152,7 @@ func (e *Engine) rebuild(ctx context.Context) error {
 // Run holds the Engine's lock for its whole body: one input runs at a time, which is also what
 // makes cache eviction and runtime rebuilding safe, since no instance derived from an evicted
 // CompiledModule, and no instance at all, can be live between Run calls.
-func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []byte, gasBudget uint64) (Outcome, error) {
+func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []byte, gasBudget uint64, maxResultBlob uint32) (Outcome, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -269,7 +269,17 @@ func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []
 		if ret >= 0 {
 			resultPtr := uint32(uint64(ret) >> 32)
 			resultLen := uint32(uint64(ret))
-			// Read already bounds-checks exactly [resultPtr, resultPtr+resultLen) <= len(Buffer),
+			// The ABI gives an out-of-bounds range priority over blob validation.
+			// Size fits in uint32 because module validation caps linear memory.
+			if resultLen > maxResultBlob {
+				out.Ret = 0
+				out.Kind = ResultTooLarge
+				if uint64(resultPtr)+uint64(resultLen) > uint64(mem.Size()) {
+					out.Kind = Trapped
+				}
+				break
+			}
+			// Read bounds-checks exactly [resultPtr, resultPtr+resultLen) <= len(Buffer),
 			// including the resultLen == 0 edge, and returns a subslice without allocating.
 			view, ok := mem.Read(resultPtr, resultLen)
 			if !ok {

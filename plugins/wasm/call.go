@@ -125,7 +125,7 @@ func (p *Plugin) applyCall(state domain.StateAccess, ctx domain.InputContext, ar
 		}
 	}
 
-	out, err := p.engine.Run(engine.HostContext{State: state, ContractID: args.TargetContract}, s.CodeHash, instrumented, encodedFrame, gasBudget-loadCost)
+	out, err := p.engine.Run(engine.HostContext{State: state, ContractID: args.TargetContract}, s.CodeHash, instrumented, encodedFrame, gasBudget-loadCost, MaxResultBlob)
 	if err != nil {
 		return domain.Effects{}, fmt.Errorf("wasm: apply call: run: %w", err)
 	}
