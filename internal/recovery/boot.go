@@ -605,24 +605,11 @@ func momentumHashes(moms []*nom.DetailedMomentum) map[uint64]types.Hash {
 // The caller builds a fresh Follower at the returned Position, so the next expected ordinal
 // rolls back with the cursor.
 //
-// Rollback leaves the plugin's local code store alone. The loop then
-// calls domain.Pruner's Rewind at the returned position, which drops
-// the prune bookkeeping above it; chunks and pending records are not
-// rolled back. A replayed canonical DeployStartArgs
-// deletes every chunk slot and the pending record for its (deployer,
-// code_hash) before rewriting them, so a retracted start's slots are
-// rewritten idempotently, and a finalize or upgrade naming a code_hash
-// whose start was retracted is not an input at all, because Settlement
-// accepted no matching start on the canonical chain. Replay rewrites
-// every chunk a canonical finalize assembles, because Settlement
-// accepts a finalize only once every chunk is present. The unrepaired
-// path: the retracted branch saw a pending record expire and accepted a
-// second DeployContractStart for the same deployer and code_hash. That
-// second record survives the rollback, and a canonical finalize for the
-// first record assembles against it. Records are keyed by (deployer,
-// code_hash), so another deployer's start cannot reach the record. The
-// operator remedy is to stop the executor, remove the domain directory
-// and any plugin state kept outside it, and re-sync from genesis.
+// Rollback restores the ledger position and state trie. Before replay,
+// the loop calls domain.Pruner's Rewind at the recovered snapshot. The
+// WASM plugin uses deploy_undo records to restore pending deployments
+// and staged chunks, and drops retracted consumption marks. The restored
+// state continues to select reusable content-addressed code by hash.
 func Rollback(cfg Config, forkParent uint64) (Ready, error) {
 	if err := cfg.validate(needDomain); err != nil {
 		return Ready{}, err
