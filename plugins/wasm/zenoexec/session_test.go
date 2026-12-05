@@ -273,14 +273,14 @@ func mustAddr(t *testing.T, s string) types.Address {
 	return a
 }
 
-func TestSessionHaltKeepsGoing(t *testing.T) {
+func TestSessionRejectedInputKeepsGoing(t *testing.T) {
 	s := newSession(t)
 	dep := decode(t, exec(t, s, deployLine(noopModule())))
 	id := dep["contractId"].(string)
 
-	res := exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","plasmaLimit":1000000001}`, senderHex, id))
-	if errKind(t, res) != "halt" {
-		t.Fatalf("over-limit call = %s, want halt", res)
+	res := exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","plasmaLimit":%d}`, senderHex, id, wasm.MaxInputGas+1))
+	if errKind(t, res) != "bad_command" || !strings.Contains(res, "MaxInputGas") {
+		t.Fatalf("over-limit call = %s, want a bad_command naming MaxInputGas", res)
 	}
 	if got := exec(t, s, fmt.Sprintf(`{"op":"getStorage","contractId":%q,"localKey":"6b"}`, id)); got != `{"ok":true,"value":null}` {
 		t.Fatalf("getStorage = %s", got)

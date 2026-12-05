@@ -281,9 +281,12 @@ func runVector(t *testing.T, p *Plugin, vec vectorJSON, coldCache bool) runOutco
 		if limit := *vec.Input.PlasmaLimit; limit >= loadCost {
 			result, err := pe.Run(
 				engine.HostContext{State: probeAcc, ContractID: mustHash(t, vec.Receipt.ContractID)},
-				mustHash(t, vec.InstrumentedCodeHash), instrumented, mustHex(t, vec.InputFrameHex), limit-loadCost, MaxResultBlob)
+				mustHash(t, vec.InstrumentedCodeHash), instrumented, mustHex(t, vec.InputFrameHex), limit-loadCost, conformanceProbeMaxResultBlob)
 			if err != nil {
 				t.Fatalf("runVector: %s: probe engine.Run: %v", vec.ID, err)
+			}
+			if result.Kind == engine.ResultTooLarge {
+				t.Fatalf("runVector: %s: raw bytes exceeded the conformance probe limit", vec.ID)
 			}
 			if result.Kind == engine.Returned && result.Ret >= 0 {
 				out.ContractEffectsBlob = hex.EncodeToString(result.ResultBlob)

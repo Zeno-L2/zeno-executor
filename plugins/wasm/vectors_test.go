@@ -23,6 +23,10 @@ import (
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/module"
 )
 
+// The frozen artifact records raw return bytes even for rejected effects.
+// Give only the independent fixture probe enough room for those samples.
+const conformanceProbeMaxResultBlob = MaxResultBlob + 1024
+
 // --- the JSON schema, frozen here. It changes only alongside a change
 // to the committed bytes it describes: the artifact and its
 // vectorFileDigest.
@@ -523,13 +527,13 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 	var out engine.Outcome
 	haveBlob := false
 	if args.PlasmaLimit >= loadCost {
-		out, err = p.engine.Run(engine.HostContext{State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost, MaxResultBlob)
+		out, err = p.engine.Run(engine.HostContext{State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost, conformanceProbeMaxResultBlob)
 		if err != nil {
 			t.Fatalf("%s: engine.Run: %v", spec.ID, err)
 		}
 		haveBlob = out.Kind == engine.Returned && out.Ret >= 0
-		if len(out.ResultBlob) > MaxResultBlob {
-			t.Fatalf("%s: the engine copied %d bytes beyond the result limit", spec.ID, len(out.ResultBlob))
+		if out.Kind == engine.ResultTooLarge {
+			t.Fatalf("%s: raw bytes exceeded the conformance probe limit", spec.ID)
 		}
 	}
 

@@ -272,9 +272,9 @@ func Run(network string, in io.Reader, out io.Writer) error {
 	return RunWithBudget(network, 0, in, out)
 }
 
-// RunWithBudget is Run with a gas budget: a call or deposit whose
-// plasmaLimit exceeds the gas left is a bad_command, and each receipt's
-// gasUsed draws the gas left down. A gasBudget of 0 means no limit.
+// RunWithBudget applies a cumulative budget in addition to the per-input
+// ceiling. Each receipt's gasUsed draws down the remaining budget. A
+// gasBudget of 0 disables only the cumulative budget.
 func RunWithBudget(network string, gasBudget uint64, in io.Reader, out io.Writer) error {
 	s, err := NewSession(network)
 	if err != nil {
