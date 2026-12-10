@@ -1,3 +1,8 @@
+// The runtime's container-aware GOMAXPROCS keeps its cgroup's cpu.max
+// open for the life of the process; it is off here so every descriptor
+// above 3 is one the parent passed.
+//go:debug containermaxprocs=0
+
 // Command keyprobe is a domain worker stand-in for the key-isolation test: it reports every
 // descriptor it inherited, the frames it received before the supervisor's Config, its own
 // environment and arguments, and, on Linux, five direct attempts against its parent process.

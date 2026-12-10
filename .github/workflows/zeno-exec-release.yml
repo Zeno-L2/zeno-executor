@@ -4,15 +4,32 @@ on:
   push:
     tags: ["zeno-exec-v*"]
 
+permissions:
+  contents: read
+
 env:
-  GO_VERSION: "1.23.12"
-  # go.mod replaces go-zenon with ../../zenon-network/go-zenon, so the build needs this
-  # exact commit. Push it to GO_ZENON_REPO before pushing a release tag.
+  # go.mod replaces go-zenon with ../../zenon-network/go-zenon, so the build needs the
+  # commit go.mod pins. Push the commit go.mod pins to GO_ZENON_REPO before pushing a
+  # release tag.
   GO_ZENON_REPO: digitalSloth/go-zenon
-  GO_ZENON_REF: 2835c436b197fece5c76adf4ba8dc1decca2e3ea
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: the tag has no release yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then echo "release $GITHUB_REF_NAME already exists; a published release is never replaced" >&2; exit 1; fi
+
+  test:
+    needs: gate
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: [gate, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -22,19 +39,23 @@ jobs:
       run:
         working-directory: zeno/zeno-executor
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: zeno/zeno-executor
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: pin
+        run: |
+          commit="$(scripts/check-go-zenon.sh --pin)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           repository: ${{ env.GO_ZENON_REPO }}
-          ref: ${{ env.GO_ZENON_REF }}
+          ref: ${{ steps.pin.outputs.commit }}
           path: zenon-network/go-zenon
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: zeno/zeno-executor/go.mod
           cache: false
       - name: build
         run: |
@@ -47,7 +68,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          GO_ZENON_COMMIT: ${{ steps.pin.outputs.commit }}
         run: |
           VERSION="${GITHUB_REF_NAME#zeno-exec-v}"
-          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "zeno-exec $VERSION"
-          gh release upload "$GITHUB_REF_NAME" dist/zeno-exec-v${VERSION}/zeno-exec-{darwin,linux}-{amd64,arm64} dist/zeno-exec-v${VERSION}/SHA256SUMS --clobber
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "zeno-exec $VERSION, built from zeno-executor $GITHUB_SHA with go-zenon $GO_ZENON_COMMIT" dist/zeno-exec-v${VERSION}/zeno-exec-{darwin,linux}-{amd64,arm64} dist/zeno-exec-v${VERSION}/SHA256SUMS

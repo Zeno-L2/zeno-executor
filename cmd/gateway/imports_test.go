@@ -99,19 +99,21 @@ type sysImport struct{ importer, sys string }
 // package fails the closure check.
 var sysBaseline = map[string]map[sysImport]string{
 	"linux": {
-		{"github.com/ethereum/go-ethereum/metrics", sysUnix}: metricsReason,
-		{"github.com/mattn/go-isatty", sysUnix}:              isattyReason,
-		{"github.com/tklauser/go-sysconf", sysUnix}:          sysconfReason,
-		{"github.com/tklauser/numcpus", sysUnix}:             "reached via go-sysconf; the gateway calls no numcpus API",
-		{"golang.org/x/crypto/sha3", sysCPU}:                 sha3Reason,
+		{"github.com/ethereum/go-ethereum/metrics", sysUnix}:      metricsReason,
+		{"github.com/mattn/go-isatty", sysUnix}:                   isattyReason,
+		{"github.com/tklauser/go-sysconf", sysUnix}:               sysconfReason,
+		{"github.com/tklauser/numcpus", sysUnix}:                  "reached via go-sysconf; the gateway calls no numcpus API",
+		{"github.com/ethereum/go-ethereum/crypto/keccak", sysCPU}: sha3Reason,
+		{"golang.org/x/crypto/sha3", sysCPU}:                      sha3Reason,
 	},
 	"darwin": {
-		{"github.com/ethereum/go-ethereum/metrics", sysUnix}: metricsReason,
-		{"github.com/mattn/go-isatty", sysUnix}:              isattyReason,
-		{"github.com/shirou/gopsutil/cpu", sysUnix}:          gopsutilReason,
-		{gopsutilCommon, sysUnix}:                            gopsutilReason,
-		{"github.com/tklauser/go-sysconf", sysUnix}:          sysconfReason,
-		{"golang.org/x/crypto/sha3", sysCPU}:                 sha3Reason,
+		{"github.com/ethereum/go-ethereum/metrics", sysUnix}:      metricsReason,
+		{"github.com/mattn/go-isatty", sysUnix}:                   isattyReason,
+		{"github.com/shirou/gopsutil/cpu", sysUnix}:               gopsutilReason,
+		{gopsutilCommon, sysUnix}:                                 gopsutilReason,
+		{"github.com/tklauser/go-sysconf", sysUnix}:               sysconfReason,
+		{"github.com/ethereum/go-ethereum/crypto/keccak", sysCPU}: sha3Reason,
+		{"golang.org/x/crypto/sha3", sysCPU}:                      sha3Reason,
 	},
 }
 

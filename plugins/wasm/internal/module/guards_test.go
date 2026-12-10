@@ -131,7 +131,7 @@ func TestErrorCoverage(t *testing.T) {
 // TestImportBoundary parses every .go file in this package directory (including _test.go)
 // and asserts each import path is either standard library or begins with
 // github.com/Zeno-L2/zeno-executor/: the mechanical form of "internal/module never
-// imports wazero", following the precedent of scripts/check-trie-imports.sh.
+// imports wazero", following the precedent of TestOnlyPathNativeTrieAPI in internal/state.
 func TestImportBoundary(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {

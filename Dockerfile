@@ -1,11 +1,29 @@
-FROM golang:1.23-alpine@sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f AS build
-ENV CGO_ENABLED=0
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+ENV CGO_ENABLED=0 GOWORK=off
+# git checks the go-zenon checkout and stamps the binaries with this
+# repository's commit.
+RUN apk add --no-cache git && git config --global --add safe.directory '*'
 WORKDIR /src/zeno/zeno-executor
 COPY --from=go-zenon . /src/zenon-network/go-zenon
 COPY go.mod go.sum ./
+RUN want="$(sed -n 's/^toolchain //p' go.mod)"; got="$(go env GOVERSION)"; \
+    [ "$got" = "$want" ] || { echo "image has $got, go.mod toolchain is $want" >&2; exit 1; }
 RUN go mod download
+# go-zenon-git is the checkout's .git directory, so the check compares
+# the copied tree with the commit go.mod pins.
+COPY scripts/check-go-zenon.sh scripts/
+RUN --mount=type=bind,from=go-zenon-git,target=/src/zenon-network/go-zenon/.git,rw \
+    scripts/check-go-zenon.sh /src/zenon-network/go-zenon
 COPY . .
-RUN go build -o /out/ ./cmd/...
+RUN [ -d .git ] || { echo "the zeno-executor checkout must be a plain clone: .git is a file (a git worktree)" >&2; exit 1; }
+RUN go build -buildvcs=true -o /out/ ./cmd/...
+
+# The root test suite builds with cgo: go-zenon's secp256k1 helpers,
+# which some tests import, exist only with cgo. The shipped binaries
+# stay static builds from the build stage.
+FROM build AS test
+RUN apk add --no-cache gcc musl-dev
+ENV CGO_ENABLED=1
 
 FROM alpine:3.22@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 AS runtime
 RUN addgroup -S -g 9999 gateway \

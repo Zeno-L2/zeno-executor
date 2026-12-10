@@ -1,0 +1,47 @@
+name: devnet
+
+# Runs scripts/devnet-test.sh against the go-zenon commit go.mod pins.
+# Both triggers need this file on the default branch, so neither works
+# before it reaches main. GitHub disables a public repository's
+# schedule after 60 days without repository activity. A fork runs no
+# schedule until Actions are enabled on it.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GO_ZENON_REPO: digitalSloth/go-zenon
+
+jobs:
+  devnet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: zeno/zeno-executor
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: zeno/zeno-executor
+          persist-credentials: false
+      - id: pin
+        run: |
+          commit="$(scripts/check-go-zenon.sh --pin)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ env.GO_ZENON_REPO }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: zenon-network/go-zenon
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: zeno/zeno-executor/go.mod
+          cache-dependency-path: zeno/zeno-executor/go.sum
+      - name: go is the go.mod toolchain
+        run: test "$(go env GOVERSION)" = "$(sed -n 's/^toolchain //p' go.mod)"
+      - run: ./scripts/devnet-test.sh

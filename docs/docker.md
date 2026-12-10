@@ -1,6 +1,8 @@
 # Docker
 
-The build context expects a go-zenon checkout at `../../zenon-network/go-zenon` (see [Dependency on go-zenon](development.md#dependency-on-go-zenon)); `docker-compose.yml` and `docker/compose.test.yml` both pass it in as the `go-zenon` additional build context.
+The build context expects a go-zenon checkout at `../../zenon-network/go-zenon` (see [Dependency on go-zenon](development.md#dependency-on-go-zenon)); `docker-compose.yml` and `docker/compose.test.yml` both pass it in as the `go-zenon` additional build context, and the checkout's `.git` directory as the `go-zenon-git` context.
+
+The build stage runs `scripts/check-go-zenon.sh` on the copied go-zenon tree, with `go-zenon-git` mounted as its `.git`, so the build refuses a checkout that is not at the commit `go.mod` pins, has a modified tracked file, or has an untracked file the Go toolchain could compile (see [Dependency on go-zenon](development.md#dependency-on-go-zenon)). A caller that omits `go-zenon-git` fails the build. The image's binaries carry this repository's VCS stamp, so the executor checkout and the go-zenon checkout must both be plain clones, not git worktrees, for any Docker build, and the root compose suite runs from the main checkout. `go version -m <binary>` shows `vcs.revision`, `vcs.modified` and the line `dep github.com/zenon-network/go-zenon <pseudo-version> => ../../zenon-network/go-zenon`, whose pseudo-version ends in the first 12 hex digits of the go-zenon commit. `vcs.modified` is `true` when the executor tree has a change or an untracked file outside `.dockerignore`.
 
 Before the first `docker compose up`, set the submission key the example configuration expects:
 

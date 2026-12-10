@@ -56,6 +56,19 @@ func TestVersion(t *testing.T) {
 	if code != 0 || !strings.Contains(out, `"version":"devel"`) {
 		t.Fatalf("version: %d %s", code, out)
 	}
+	mod, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want string
+	for _, line := range strings.Split(string(mod), "\n") {
+		if rest, ok := strings.CutPrefix(line, "\tgithub.com/zenon-network/go-zenon "); ok {
+			want = rest
+		}
+	}
+	if want == "" || !strings.Contains(out, `"goZenon":"`+want+`"`) {
+		t.Fatalf("version: want goZenon %q in %s", want, out)
+	}
 }
 
 func TestValidate(t *testing.T) {

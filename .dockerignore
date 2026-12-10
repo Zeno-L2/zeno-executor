@@ -1,5 +1,6 @@
-.git
 .pipeline
 .idea
 data
 docker/secrets
+.claude
+vendor

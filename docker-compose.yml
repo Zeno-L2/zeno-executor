@@ -7,6 +7,7 @@ services:
       target: runtime
       additional_contexts:
         go-zenon: ../../zenon-network/go-zenon
+        go-zenon-git: ../../zenon-network/go-zenon/.git
     command: ["-config", "/etc/executor/executor.json"]
     # The image defaults to the gateway's uid. The supervisor needs root
     # to separate worker uids.
@@ -41,6 +42,7 @@ services:
       target: runtime
       additional_contexts:
         go-zenon: ../../zenon-network/go-zenon
+        go-zenon-git: ../../zenon-network/go-zenon/.git
     entrypoint: ["gateway"]
     command: ["-config", "/etc/gateway/gateway.json"]
     user: "9999:9999"
