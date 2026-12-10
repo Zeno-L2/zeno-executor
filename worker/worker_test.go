@@ -1,10 +1,12 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net"
 	"os"
 	"reflect"
@@ -57,6 +59,22 @@ func (payloadDomain) Apply(_ domain.StateAccess, in domain.Input) (domain.Effect
 		Status:    codec.StatusSuccess,
 		StateDiff: []domain.StateDiffEntry{{Path: path, Value: p.payload}},
 	}, nil
+}
+
+// seededDomain is a payloadDomain whose genesis seeds one leaf.
+type seededDomain struct{ payloadDomain }
+
+func (seededDomain) Genesis() domain.StateInit {
+	var path trie.Path
+	path[0] = 0xFE
+	return domain.StateInit{Paths: []trie.Path{path}, Values: [][]byte{[]byte("seed")}}
+}
+
+// malformedDomain is a payloadDomain whose genesis has a path with no value.
+type malformedDomain struct{ payloadDomain }
+
+func (malformedDomain) Genesis() domain.StateInit {
+	return domain.StateInit{Paths: []trie.Path{{}}}
 }
 
 func testNewPlugin(ipc.WorkerConfig) (domain.Domain, error) { return payloadDomain{}, nil }
@@ -414,6 +432,63 @@ func TestStatuses(t *testing.T) {
 		status := run(context.Background(), a, failingPlugin)
 		if status != ipc.ExitConfig {
 			t.Fatalf("status = %d, want %d", status, ipc.ExitConfig)
+		}
+	})
+
+	t.Run("genesis root mismatch", func(t *testing.T) {
+		var logs bytes.Buffer
+		log.SetOutput(&logs)
+		t.Cleanup(func() { log.SetOutput(os.Stderr) })
+		cfg := validWorkerConfig(t.TempDir())
+		cfg.GenesisStateRoot = types.Hash{0x01}
+		a, b := net.Pipe()
+		defer a.Close()
+		go func() {
+			ipc.WriteMessage(b, cfg)
+			b.Close()
+		}()
+		status := run(context.Background(), a, testNewPlugin)
+		if status != ipc.ExitConfig {
+			t.Fatalf("status = %d, want %d", status, ipc.ExitConfig)
+		}
+		for _, want := range []string{types.Hash{}.String(), types.Hash{0x01}.String()} {
+			if !strings.Contains(logs.String(), want) {
+				t.Errorf("log %q does not contain %s", logs.String(), want)
+			}
+		}
+	})
+
+	t.Run("malformed genesis init", func(t *testing.T) {
+		cfg := validWorkerConfig(t.TempDir())
+		a, b := net.Pipe()
+		defer a.Close()
+		go func() {
+			ipc.WriteMessage(b, cfg)
+			b.Close()
+		}()
+		status := run(context.Background(), a, func(ipc.WorkerConfig) (domain.Domain, error) { return malformedDomain{}, nil })
+		if status != ipc.ExitConfig {
+			t.Fatalf("status = %d, want %d", status, ipc.ExitConfig)
+		}
+	})
+
+	t.Run("genesis root match", func(t *testing.T) {
+		cfg := validWorkerConfig(t.TempDir())
+		root, err := recovery.GenesisRoot(seededDomain{})
+		if err != nil {
+			t.Fatalf("GenesisRoot: %v", err)
+		}
+		cfg.GenesisStateRoot = root
+		a, b := net.Pipe()
+		defer a.Close()
+		go func() {
+			ipc.WriteMessage(b, cfg)
+			ipc.ReadMessage(b, ipc.Worker)
+			b.Close()
+		}()
+		status := run(context.Background(), a, func(ipc.WorkerConfig) (domain.Domain, error) { return seededDomain{}, nil })
+		if status != 1 {
+			t.Fatalf("status = %d, want 1", status)
 		}
 	})
 

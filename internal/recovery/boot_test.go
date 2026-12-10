@@ -129,6 +129,39 @@ func TestBootFresh(t *testing.T) {
 	})
 }
 
+func TestGenesisRoot(t *testing.T) {
+	t.Run("empty genesis", func(t *testing.T) {
+		got, err := GenesisRoot(fakeDomain{})
+		if err != nil || got != (types.Hash{}) {
+			t.Fatalf("GenesisRoot = %v, %v, want the zero hash", got, err)
+		}
+	})
+
+	t.Run("seeded genesis", func(t *testing.T) {
+		got, err := GenesisRoot(fakeDomain{genesis: domain.StateInit{
+			Paths:  []domain.Path{leafPath(1), leafPath(2)},
+			Values: [][]byte{[]byte("a"), []byte("b")},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := state.OpenEmpty()
+		defer want.Close()
+		if _, err := want.Apply([]domain.StateDiffEntry{{Path: leafPath(1), Value: []byte("a")}, {Path: leafPath(2), Value: []byte("b")}}); err != nil {
+			t.Fatal(err)
+		}
+		if got != storeRoot(t, want) {
+			t.Fatalf("GenesisRoot = %v, want the root of the store with the leaves applied", got)
+		}
+	})
+
+	t.Run("mismatched StateInit", func(t *testing.T) {
+		if _, err := GenesisRoot(fakeDomain{genesis: domain.StateInit{Paths: []domain.Path{leafPath(1)}}}); err == nil {
+			t.Fatalf("GenesisRoot accepted a StateInit with unequal Paths and Values")
+		}
+	})
+}
+
 func TestBootAfterCommit(t *testing.T) {
 	cfg := buildTree(t, 4, 3)
 	cfg.Momenta = newChainSource(6, 0)

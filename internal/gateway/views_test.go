@@ -642,7 +642,7 @@ func TestReadErrors(t *testing.T) {
 	plain, _, _ := newTestServer(t, nil, r.c)
 	hash := types.Hash{0x77}
 
-	requireRPCErr(t, plain, "zeno_read", `[1,"contract",{"contractId":"`+hash.String()+`"}]`, -32005, "the domain has no such view")
+	requireRPCErr(t, plain, "zeno_read", `[1,"contract",{"contractId":"`+hash.String()+`"}]`, -32005, "views are unsupported for runtimeKind 0: this gateway has no reader for it")
 	requireRPCErr(t, srv, "zeno_read", `[1,"nope",{}]`, -32005, "the domain has no such view")
 	requireRPCErr(t, srv, "zeno_read", `[1,"contract"]`, -32602, "invalid params: contractId is required")
 
@@ -684,7 +684,33 @@ func TestReadErrorsRuntimeKind(t *testing.T) {
 	r := newIndexedChain(t, dir, s)
 	doPoll(t, r)
 	srv, _ := newReaderServer(t, r.c)
-	requireRPCErr(t, srv, "zeno_read", `[1,"contract",{"contractId":"`+types.Hash{1}.String()+`"}]`, -32005, "the domain has no such view")
+	requireRPCErr(t, srv, "zeno_read", `[1,"contract",{"contractId":"`+types.Hash{1}.String()+`"}]`, -32005, "views are unsupported for runtimeKind 1: this gateway has no reader for it")
+
+	if h := getHead(t, srv); h.Status != "OK" {
+		t.Fatalf("zeno_getHead status = %s, want OK", h.Status)
+	}
+	var b batchJSON
+	rpcOK(t, srv, "zeno_getBatch", `[1,0]`, &b)
+	if b.BatchID != 0 || len(b.Inputs) == 0 {
+		t.Fatalf("zeno_getBatch = %+v, want batch 0 with inputs", b)
+	}
+	var st stateJSON
+	rpcOK(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s",0]`, pathHex(pA)), &st)
+	var rc struct {
+		Input json.RawMessage `json:"input"`
+	}
+	rpcOK(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, b.Inputs[0].SendHash), &rc)
+	if string(rc.Input) != "null" {
+		t.Fatalf("zeno_getReceipt input = %s, want null", rc.Input)
+	}
+	var info struct {
+		Profiles []json.RawMessage `json:"profiles"`
+		Views    []json.RawMessage `json:"views"`
+	}
+	rpcOK(t, srv, "zeno_chainInfo", `[1]`, &info)
+	if info.Profiles == nil || len(info.Profiles) != 0 || info.Views == nil || len(info.Views) != 0 {
+		t.Fatalf("zeno_chainInfo = %+v, want empty profiles and views", info)
+	}
 }
 
 func TestReadBudgets(t *testing.T) {

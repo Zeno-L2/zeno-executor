@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -433,12 +435,20 @@ func (s *Supervisor) runOnce(ctx context.Context, host *workerproc.Host, sl *slo
 	st.runtimeConfig = rc
 	st.mu.Unlock()
 
+	bin, ok := s.cfg.WorkerBinaries[d.Record.RuntimeKind]
+	if !ok {
+		s.mu.Lock()
+		sl.lastExit = fmt.Sprintf("no worker binary is registered for runtimeKind %d", d.Record.RuntimeKind)
+		s.mu.Unlock()
+		return RunEnd{Refused: true}, false
+	}
+
 	supEnd, workerEnd, err := workerproc.Socketpair()
 	var p *workerproc.Process
 	if err == nil {
 		m := w.MemoryLimit
 		p, err = host.Start(workerproc.Spec{
-			Path:   w.Binary,
+			Path:   bin,
 			Name:   "worker-" + strconv.FormatUint(uint64(w.DomainID), 10),
 			UID:    workerUID(w.DomainID),
 			Env:    []string{"GOMEMLIMIT=" + strconv.FormatInt(m-m/10, 10)},
@@ -479,6 +489,7 @@ func (s *Supervisor) runOnce(ctx context.Context, host *workerproc.Host, sl *slo
 	// validation, and its exit status classifies the run.
 	wc := s.cfg.workerConfig(w)
 	wc.RuntimeConfig = rc
+	wc.GenesisStateRoot = d.Record.GenesisStateRoot
 	_ = ipc.WriteMessage(supEnd, wc)
 
 	serveErr := make(chan error, 1)
@@ -645,8 +656,8 @@ func checkWorkerAccess(cfg Config) error {
 	if err := checkReachable(cfg.StoragePath); err != nil {
 		return err
 	}
-	for _, w := range cfg.Workers {
-		if err := checkReachable(w.Binary); err != nil {
+	for _, kind := range slices.Sorted(maps.Keys(cfg.WorkerBinaries)) {
+		if err := checkReachable(cfg.WorkerBinaries[kind]); err != nil {
 			return err
 		}
 	}

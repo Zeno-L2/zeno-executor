@@ -11,6 +11,7 @@ import (
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 )
 
 func newTestPlugin(t *testing.T) *Plugin {
@@ -21,6 +22,13 @@ func newTestPlugin(t *testing.T) *Plugin {
 	}
 	t.Cleanup(func() { _ = p.Close() })
 	return p
+}
+
+func TestGenesisRootIsZero(t *testing.T) {
+	root, err := recovery.GenesisRoot(newTestPlugin(t))
+	if err != nil || root != (types.Hash{}) {
+		t.Fatalf("GenesisRoot = %v, %v, want the zero hash", root, err)
+	}
 }
 
 func TestNewRejectsEmptyNetworkName(t *testing.T) {

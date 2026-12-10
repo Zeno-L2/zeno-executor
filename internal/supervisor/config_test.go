@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,10 +50,10 @@ func baseConfig(storage, binary string) map[string]any {
 			"kind": "FILE",
 			"path": "/run/executor-key/key",
 		},
+		"workerBinaries": map[string]any{"0": binary},
 		"workers": []any{
 			map[string]any{
 				"domainId":    float64(1),
-				"binary":      binary,
 				"stfSpecHash": validHash,
 				"memoryLimit": float64(1 << 30),
 				"cpuLimit":    1.0,
@@ -122,8 +123,8 @@ func TestLoadConfigValid(t *testing.T) {
 	if w.DomainID != 1 {
 		t.Errorf("DomainID = %d, want 1", w.DomainID)
 	}
-	if w.Binary != binary {
-		t.Errorf("Binary = %q, want %q", w.Binary, binary)
+	if want := map[uint8]string{0: binary}; !maps.Equal(cfg.WorkerBinaries, want) {
+		t.Errorf("WorkerBinaries = %v, want %v", cfg.WorkerBinaries, want)
 	}
 	if w.STFSpecHash != wantHash {
 		t.Errorf("STFSpecHash = %v, want %v", w.STFSpecHash, wantHash)
@@ -214,7 +215,7 @@ func TestLoadConfigBinaryMustBeAbsolute(t *testing.T) {
 	}
 
 	m := baseConfig(storage, binary)
-	worker0(m)["binary"] = rel
+	m["workerBinaries"].(map[string]any)["0"] = rel
 	path := writeConfig(t, m)
 
 	_, err = LoadConfig(path)
@@ -236,7 +237,6 @@ func TestConfigWorkerConfig(t *testing.T) {
 	}
 	w := WorkerConfig{
 		DomainID:    7,
-		Binary:      "/usr/local/bin/worker",
 		STFSpecHash: types.Hash{0xAA},
 		MemoryLimit: 1 << 30,
 		CPULimit:    1.0,
@@ -314,10 +314,19 @@ func TestLoadConfigInvalid(t *testing.T) {
 			m["workers"] = append(m["workers"].([]any), dup)
 		}},
 		{name: "binary missing", mutate: func(m map[string]any) {
-			worker0(m)["binary"] = filepath.Join(missingDir, "does-not-exist-bin")
+			m["workerBinaries"].(map[string]any)["0"] = filepath.Join(missingDir, "does-not-exist-bin")
 		}},
-		{name: "binary a directory", mutate: func(m map[string]any) { worker0(m)["binary"] = storage }},
-		{name: "binary mode 0644", mutate: func(m map[string]any) { worker0(m)["binary"] = nonExecBinary }},
+		{name: "binary a directory", mutate: func(m map[string]any) { m["workerBinaries"].(map[string]any)["0"] = storage }},
+		{name: "binary mode 0644", mutate: func(m map[string]any) { m["workerBinaries"].(map[string]any)["0"] = nonExecBinary }},
+		{name: "workerBinaries missing", mutate: func(m map[string]any) { delete(m, "workerBinaries") }},
+		{name: "workerBinaries empty object", mutate: func(m map[string]any) { m["workerBinaries"] = map[string]any{} }},
+		{name: "workerBinaries key 256", mutate: func(m map[string]any) {
+			m["workerBinaries"] = map[string]any{"256": binary}
+		}},
+		{name: "workerBinaries key not a number", mutate: func(m map[string]any) {
+			m["workerBinaries"] = map[string]any{"x": binary}
+		}},
+		{name: "worker binary field", mutate: func(m map[string]any) { worker0(m)["binary"] = binary }},
 		{name: "unknown field worker role", mutate: func(m map[string]any) { worker0(m)["role"] = "executor" }},
 		{name: "stfSpecHash missing", mutate: func(m map[string]any) { delete(worker0(m), "stfSpecHash") }},
 		{name: "stfSpecHash 63 hex", mutate: func(m map[string]any) {

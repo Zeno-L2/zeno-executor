@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/zenon-network/go-zenon/common/types"
 
@@ -41,15 +43,19 @@ const cpuLimitMax = 1024.0
 // consumes and rejects any field it does not, so no setting is silently
 // ignored.
 type Config struct {
-	ExecutorAddress     types.Address  `json:"executorAddress"`
-	NetworkName         string         `json:"networkName"`
-	PillarName          string         `json:"pillarName"`
-	ZnndEndpoint        string         `json:"znndEndpoint"`
-	ConfirmationDepth   uint64         `json:"confirmationDepth"`
-	StoragePath         string         `json:"storagePath"`
-	SubmissionKeySource KeySource      `json:"submissionKeySource"`
-	MaxPendingBatches   uint64         `json:"maxPendingBatches"`
-	Workers             []WorkerConfig `json:"workers"`
+	ExecutorAddress     types.Address `json:"executorAddress"`
+	NetworkName         string        `json:"networkName"`
+	PillarName          string        `json:"pillarName"`
+	ZnndEndpoint        string        `json:"znndEndpoint"`
+	ConfirmationDepth   uint64        `json:"confirmationDepth"`
+	StoragePath         string        `json:"storagePath"`
+	SubmissionKeySource KeySource     `json:"submissionKeySource"`
+	MaxPendingBatches   uint64        `json:"maxPendingBatches"`
+	// WorkerBinaries maps a runtimeKind ordinal (the record's u8) to
+	// the worker binary the supervisor starts for a domain of that
+	// kind.
+	WorkerBinaries map[uint8]string `json:"workerBinaries"`
+	Workers        []WorkerConfig   `json:"workers"`
 }
 
 // KeySource names where the submission key comes from. See LoadKey.
@@ -62,7 +68,6 @@ type KeySource struct {
 // WorkerConfig is one configured domain worker.
 type WorkerConfig struct {
 	DomainID    uint32     `json:"domainId"`
-	Binary      string     `json:"binary"`
 	STFSpecHash types.Hash `json:"stfSpecHash"`
 	MemoryLimit int64      `json:"memoryLimit"` // bytes
 	CPULimit    float64    `json:"cpuLimit"`    // CPUs
@@ -126,6 +131,25 @@ func LoadConfig(path string) (Config, error) {
 		// would never be caught as living inside one.
 		return Config{}, fmt.Errorf("%w: submissionKeySource path %q is not absolute", ErrConfig, cfg.SubmissionKeySource.Path)
 	}
+	if len(cfg.WorkerBinaries) == 0 {
+		return Config{}, fmt.Errorf("%w: workerBinaries is empty", ErrConfig)
+	}
+	for _, kind := range slices.Sorted(maps.Keys(cfg.WorkerBinaries)) {
+		bin := cfg.WorkerBinaries[kind]
+		if !filepath.IsAbs(bin) {
+			return Config{}, fmt.Errorf("%w: workerBinaries[\"%d\"] %q is not absolute", ErrConfig, kind, bin)
+		}
+		fi, err := os.Stat(bin)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: workerBinaries[\"%d\"]: %w", ErrConfig, kind, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return Config{}, fmt.Errorf("%w: workerBinaries[\"%d\"] %q is not a regular file", ErrConfig, kind, bin)
+		}
+		if fi.Mode().Perm()&0o111 == 0 {
+			return Config{}, fmt.Errorf("%w: workerBinaries[\"%d\"] %q is not executable", ErrConfig, kind, bin)
+		}
+	}
 	if len(cfg.Workers) == 0 {
 		return Config{}, fmt.Errorf("%w: workers is empty", ErrConfig)
 	}
@@ -137,19 +161,6 @@ func LoadConfig(path string) (Config, error) {
 		}
 		seen[w.DomainID] = true
 
-		if !filepath.IsAbs(w.Binary) {
-			return Config{}, fmt.Errorf("%w: workers[%d].binary %q is not absolute", ErrConfig, i, w.Binary)
-		}
-		fi, err := os.Stat(w.Binary)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: workers[%d].binary: %w", ErrConfig, i, err)
-		}
-		if !fi.Mode().IsRegular() {
-			return Config{}, fmt.Errorf("%w: workers[%d].binary %q is not a regular file", ErrConfig, i, w.Binary)
-		}
-		if fi.Mode().Perm()&0o111 == 0 {
-			return Config{}, fmt.Errorf("%w: workers[%d].binary %q is not executable", ErrConfig, i, w.Binary)
-		}
 		if w.STFSpecHash.IsZero() {
 			return Config{}, fmt.Errorf("%w: workers[%d].stfSpecHash is required", ErrConfig, i)
 		}

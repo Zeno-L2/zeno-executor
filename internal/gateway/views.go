@@ -310,6 +310,9 @@ func (s *Server) read(params []json.RawMessage, b *budget) (any, error) {
 	if !startsWith(params[1], '"') || json.Unmarshal(params[1], &name) != nil {
 		return nil, &rpcError{codeInvalidParams, "invalid params: view must be a string"}
 	}
+	if rec := c.domainRecord(); rec != nil && s.readers[rec.RuntimeKind] == nil {
+		return nil, &rpcError{codeNoSuchView, fmt.Sprintf("views are unsupported for runtimeKind %d: this gateway has no reader for it", rec.RuntimeKind)}
+	}
 	var vw domain.View
 	found := false
 	if rd := s.readerOf(c); rd != nil {

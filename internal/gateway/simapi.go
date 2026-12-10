@@ -179,6 +179,9 @@ func (s *Server) simulate(params []json.RawMessage, b *budget) (any, error) {
 	if p == nil {
 		return nil, &rpcError{codeSimulation, "simulation is disabled"}
 	}
+	if rec := c.domainRecord(); rec != nil && s.readers[rec.RuntimeKind] == nil {
+		return nil, &rpcError{codeSimulation, fmt.Sprintf("simulation is unsupported for runtimeKind %d: this gateway has no reader for it", rec.RuntimeKind)}
+	}
 	cfg, err := c.limits()
 	if err != nil {
 		return nil, err
