@@ -298,6 +298,51 @@ func TestReleaseQueueMeta(t *testing.T) {
 	mustHalt(t, "ReleaseQueueMeta(garbage)", err)
 }
 
+// TestPeripheryConfig serves proofs from its own trees, as
+// TestReleaseQueueMeta does, one tree per case.
+func TestPeripheryConfig(t *testing.T) {
+	fx := znndtest.Load(t)
+	raw := append(append(append([]byte{0x03}, types.SettlementContract.Bytes()...), 0x04), peripheryConfigKey...)
+
+	mem := db.DisableNotFound(db.NewMemDB())
+	want := &definition.PeripheryConfig{ZnnPerByteOfPayload: big.NewInt(3), ZnnPerByteOfState: big.NewInt(4), FallbackDelay: 180}
+	if err := want.Save(mem); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	stored, err := mem.Get(peripheryConfigKey)
+	if err != nil || len(stored) == 0 {
+		t.Fatalf("go-zenon stores nothing under the local peripheryConfigKey: %v", err)
+	}
+
+	view := func(leaf []byte) *View {
+		path := trie.Path(types.NewHash(raw))
+		tree := trie.NewCompactTree()
+		if leaf != nil {
+			tree.Insert(path, leaf)
+		}
+		root := tree.Root()
+		_, value, proof := tree.ProveByPath(path)
+		synth := *fx
+		synth.Proofs = []znndtest.FixtureProof{{
+			Height: fx.ReadHeight,
+			Key:    raw,
+			Result: znndtest.Proof{Value: value, Proof: proof, Root: root},
+		}}
+		srv := znndtest.NewServer(t, &synth, fx.ReadHeight+10)
+		return &View{Height: fx.ReadHeight, c: znnd.NewClient(srv.URL), root: root}
+	}
+
+	c, ok, err := view(stored).PeripheryConfig()
+	if err != nil || !ok || c.ZnnPerByteOfPayload.Cmp(big.NewInt(3)) != 0 || c.ZnnPerByteOfState.Cmp(big.NewInt(4)) != 0 || c.FallbackDelay != 180 {
+		t.Fatalf("PeripheryConfig(stored) = %+v, %v, %v; want payload 3, state 4, delay 180", c, ok, err)
+	}
+	if c, ok, err := view(nil).PeripheryConfig(); err != nil || ok || c != nil {
+		t.Fatalf("PeripheryConfig(absent) = %+v, %v, %v; want nil, false, nil", c, ok, err)
+	}
+	_, _, err = view([]byte{0xde, 0xad}).PeripheryConfig()
+	mustHalt(t, "PeripheryConfig(garbage)", err)
+}
+
 // TestInputChainHead serves proofs from its own tree, as
 // TestReleaseQueueMeta does.
 func TestInputChainHead(t *testing.T) {

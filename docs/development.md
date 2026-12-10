@@ -19,7 +19,7 @@ The worker file-mode test across uids (`TestModesUnderUIDSeparation` in `interna
 
 ## Dependency on go-zenon
 
-This module requires `github.com/zenon-network/go-zenon`. The module imports these go-zenon packages: `common/trie` (its path-native API), `common/types`, `common/crypto`, `chain/nom`, `vm/embedded/definition`, `wallet` and `dp`, and the devnet integration test also imports `vm/constants`; go-zenon never imports this module.
+This module requires `github.com/zenon-network/go-zenon`. The module imports these go-zenon packages: `common/trie` (its path-native API), `common/types`, `common/crypto`, `chain/nom`, `vm/constants`, `vm/embedded/definition`, `wallet` and `dp`. The tests also import `common/db` and `vm/embedded/implementation`, which needs cgo, and one cgo-only test checks the executor's copy of the proposer rotation against go-zenon's. go-zenon never imports this module.
 
 `go.mod` replaces the canonical path with a checkout of the [`digitalSloth/go-zenon`](https://github.com/digitalSloth/go-zenon) fork, on a branch carrying the path-native trie API and the Settlement contract:
 

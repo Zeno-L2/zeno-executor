@@ -341,6 +341,9 @@ func (s *Server) call(req rpcRequest, tamper func(p *Proof)) (any, *rpcError) {
 		}
 		return nil, &rpcError{Code: -32000, Message: "fixture has no proof for key"}
 
+	case "embedded.settlement.getExecutorSet":
+		return map[string]any{"count": 1, "list": []map[string]any{{"pillarName": s.fx.PillarName, "executorAddress": s.fx.ExecutorAddress}}}, nil
+
 	case "ledger.getStateRoot":
 		var h uint64
 		if len(req.Params) != 1 || json.Unmarshal(req.Params[0], &h) != nil {

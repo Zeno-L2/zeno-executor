@@ -104,6 +104,13 @@ func (r *Reader) CheckNode(confirmationDepth uint64) error {
 // does not export.
 const pillarInfoVariableName = "pillarInfo"
 
+// peripheryConfigKey and peripheryConfigVariableName are go-zenon's
+// storage key and ABI variable name for the Periphery record, which
+// go-zenon does not export.
+var peripheryConfigKey = []byte{0x0D}
+
+const peripheryConfigVariableName = "peripheryConfig"
+
 // receivedInputCounterKey and receivedInputCounterVariableName are
 // go-zenon's storage key and ABI variable name for the global
 // received-input counter, which go-zenon does not export.
@@ -363,6 +370,20 @@ func (v *View) ExecutorSetMember(pillarName string) (*definition.ExecutorSetMemb
 		return nil, false, err
 	}
 	return m, true, nil
+}
+
+// PeripheryConfig returns the network-wide Periphery record, or false
+// when none is stored.
+func (v *View) PeripheryConfig() (*definition.PeripheryConfig, bool, error) {
+	value, err := v.read(peripheryConfigKey)
+	if err != nil || value == nil {
+		return nil, false, err
+	}
+	c := new(definition.PeripheryConfig)
+	if err := v.unpack(c, peripheryConfigVariableName, value); err != nil {
+		return nil, false, err
+	}
+	return c, true, nil
 }
 
 // PillarActive reports whether the pillar is registered and not revoked, from the Pillar

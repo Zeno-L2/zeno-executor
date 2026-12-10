@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"sync"
 
 	"github.com/zenon-network/go-zenon/common/types"
@@ -195,15 +196,20 @@ func (a AnchorSource) Tip(domainID uint32) (Tip, error) {
 // Gates is what Settlement's submit checks read besides the batch and the cursor, read in one
 // view at the confirmed height.
 type Gates struct {
-	Height       uint64                        // the confirmed height read
-	GlobalPause  bool                          // the global PauseState's SubmitPaused
-	DomainPause  bool                          // the domain's PauseState's SubmitPaused
-	Member       *definition.ExecutorSetMember // pillarName's executor-set member; nil when it has none
-	PillarActive bool                          // pillarName is registered and not revoked
+	Height        uint64                        // the confirmed height read
+	GlobalPause   bool                          // the global PauseState's SubmitPaused
+	DomainPause   bool                          // the domain's PauseState's SubmitPaused
+	Member        *definition.ExecutorSetMember // pillarName's executor-set member; nil when it has none
+	PillarActive  bool                          // pillarName is registered and not revoked
+	Holder        string                        // pillar of the listed member, of any status, whose executor address is the executor's; "" when none
+	Primary       string                        // pillar of primary(domainID, Height / FeeEpochMomentums); "" when no listed member is ACTIVE
+	FallbackDelay uint64                        // the Periphery record's FallbackDelay; 0 when none is stored
+	FallbackOpen  bool                          // any ACTIVE member may submit at Height; always false when Primary is pillarName
 }
 
-// Gates reads the submit pauses and pillarName's standing, at the confirmed height.
-func (a AnchorSource) Gates(domainID uint32, pillarName string) (Gates, error) {
+// Gates reads the submit pauses, pillarName's standing, the holder of executor's address and the
+// domain's proposer turn, at the confirmed height.
+func (a AnchorSource) Gates(domainID uint32, pillarName string, executor types.Address) (Gates, error) {
 	h, err := a.r.ConfirmedHeight(a.depth)
 	if err != nil {
 		return Gates{}, err
@@ -212,7 +218,11 @@ func (a AnchorSource) Gates(domainID uint32, pillarName string) (Gates, error) {
 	if err != nil {
 		return Gates{}, err
 	}
-	return gates(v, h, domainID, pillarName)
+	names, err := a.r.c.ExecutorSetNames()
+	if err != nil {
+		return Gates{}, err
+	}
+	return gates(v, h, domainID, pillarName, executor, names)
 }
 
 // gateReader is the part of a View gates reads.
@@ -221,11 +231,16 @@ type gateReader interface {
 	DomainPauseState(domainID uint32) (definition.PauseState, error)
 	ExecutorSetMember(pillarName string) (*definition.ExecutorSetMember, bool, error)
 	PillarActive(name string) (bool, error)
+	DomainRecord(domainID uint32) (*definition.DomainRecord, bool, error)
+	PeripheryConfig() (*definition.PeripheryConfig, bool, error)
 }
 
-// gates reads the global pause, the domain's pause, the member and the pillar, in that order,
-// all from v. Read errors return unchanged.
-func gates(v gateReader, height uint64, domainID uint32, pillarName string) (Gates, error) {
+// gates reads the global pause, the domain's pause, pillarName's member
+// and pillar, then the member and pillar of every other listed name,
+// the Periphery record and, when pillarName is not the primary, the
+// domain record, all from v. names may repeat and need not hold
+// pillarName. Read errors return unchanged.
+func gates(v gateReader, height uint64, domainID uint32, pillarName string, executor types.Address, names []string) (Gates, error) {
 	global, err := v.GlobalPauseState()
 	if err != nil {
 		return Gates{}, err
@@ -246,7 +261,114 @@ func gates(v gateReader, height uint64, domainID uint32, pillarName string) (Gat
 	if err != nil {
 		return Gates{}, err
 	}
+
+	seen := map[string]bool{}
+	var sorted []string
+	for _, name := range append(append([]string{}, names...), pillarName) {
+		if !seen[name] {
+			seen[name] = true
+			sorted = append(sorted, name)
+		}
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return bytes.Compare(definition.ExecutorSetMemberKey(sorted[i]), definition.ExecutorSetMemberKey(sorted[j])) < 0
+	})
+	var set []*definition.ExecutorSetMember
+	var activePillars []*definition.PillarInfo
+	for _, name := range sorted {
+		member, active := g.Member, g.PillarActive
+		if name != pillarName {
+			var ok bool
+			member, ok, err = v.ExecutorSetMember(name)
+			if err != nil {
+				return Gates{}, err
+			}
+			if !ok {
+				continue
+			}
+			active, err = v.PillarActive(name)
+			if err != nil {
+				return Gates{}, err
+			}
+		} else if member == nil {
+			continue
+		}
+		set = append(set, member)
+		if active {
+			activePillars = append(activePillars, &definition.PillarInfo{Name: name})
+		}
+	}
+	for _, member := range set {
+		if member.ExecutorAddress == executor {
+			g.Holder = member.PillarName
+			break
+		}
+	}
+	if p := proposerPrimary(set, activePillars, domainID, height/constants.FeeEpochMomentums); p != nil {
+		g.Primary = p.PillarName
+	}
+	cfg, ok, err := v.PeripheryConfig()
+	if err != nil {
+		return Gates{}, err
+	}
+	if !ok {
+		return g, nil
+	}
+	g.FallbackDelay = cfg.FallbackDelay
+	if g.Primary == pillarName {
+		return g, nil
+	}
+	rec, ok, err := v.DomainRecord(domainID)
+	if err != nil {
+		return Gates{}, err
+	}
+	if !ok {
+		return g, nil
+	}
+	g.FallbackOpen = rec.BacklogSinceHeight != 0 && height >= rec.BacklogSinceHeight && height-rec.BacklogSinceHeight >= cfg.FallbackDelay
 	return g, nil
+}
+
+// proposerPrimary returns primary(domainID, epoch) =
+// eligible[(epoch + domainID) mod len(eligible)]. eligible is the ACTIVE
+// members of set that are not timed-out at epoch, in set order, or every
+// ACTIVE member when all of them are timed-out. It returns nil when no
+// member is ACTIVE. set must be in storage-key order. It copies
+// go-zenon's implementation.ProposerPrimary, which the executor cannot
+// import because that package needs cgo; proposer_cgo_test.go checks
+// that the two agree.
+func proposerPrimary(set []*definition.ExecutorSetMember, activePillars []*definition.PillarInfo, domainID uint32, epoch uint64) *definition.ExecutorSetMember {
+	var active, eligible []*definition.ExecutorSetMember
+	for _, member := range set {
+		if !isActiveMember(member, activePillars) {
+			continue
+		}
+		active = append(active, member)
+		if !member.IsTimedOut(epoch) {
+			eligible = append(eligible, member)
+		}
+	}
+	if len(eligible) == 0 {
+		eligible = active
+	}
+	if len(eligible) == 0 {
+		return nil
+	}
+	return eligible[(epoch+uint64(domainID))%uint64(len(eligible))]
+}
+
+// isActiveMember reports whether m's status is ExecutorStatusActive and
+// its pillar is in activePillars.
+func isActiveMember(m *definition.ExecutorSetMember, activePillars []*definition.PillarInfo) bool {
+	if m.Status != definition.ExecutorStatusActive {
+		return false
+	}
+	for _, pillar := range activePillars {
+		if pillar.Name == m.PillarName {
+			return true
+		}
+	}
+	return false
 }
 
 // RelayQuery names the batch and the outbox ids a Relay read checks.

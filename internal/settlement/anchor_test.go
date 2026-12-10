@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -786,16 +787,22 @@ func TestTipReadsAtTheConfirmedHeight(t *testing.T) {
 	}
 }
 
-// fakeGates is a gateReader that records what it is asked for. DomainRecord is not part of
-// gateReader: it shows that a domain record's status is never read.
+// fakeGates is a gateReader that records what it is asked for. It serves members and pillar
+// activity per name, and a domain record and a Periphery record, each optional. The record it
+// serves is PAUSED, which shows that gates never reads the record's status.
 type fakeGates struct {
 	global, domain definition.PauseState
-	member         *definition.ExecutorSetMember
-	active         bool
+	members        map[string]*definition.ExecutorSetMember
+	active         map[string]bool
+	record         *definition.DomainRecord
+	periphery      *definition.PeripheryConfig
 	errs           map[string]error // keyed by method name
 
-	domainAsked uint32
-	pillarAsked []string
+	domainAsked  uint32
+	pillarAsked  []string
+	memberAsked  []string
+	recordReads  int
+	peripheryRds int
 }
 
 func (f *fakeGates) GlobalPauseState() (definition.PauseState, error) {
@@ -808,25 +815,44 @@ func (f *fakeGates) DomainPauseState(domainID uint32) (definition.PauseState, er
 }
 
 func (f *fakeGates) ExecutorSetMember(pillarName string) (*definition.ExecutorSetMember, bool, error) {
+	f.memberAsked = append(f.memberAsked, pillarName)
 	f.pillarAsked = append(f.pillarAsked, pillarName)
-	return f.member, f.member != nil, f.errs["member"]
+	m := f.members[pillarName]
+	return m, m != nil, f.errs["member"]
 }
 
 func (f *fakeGates) PillarActive(name string) (bool, error) {
 	f.pillarAsked = append(f.pillarAsked, name)
-	return f.active, f.errs["pillar"]
+	return f.active[name], f.errs["pillar"]
 }
 
 func (f *fakeGates) DomainRecord(uint32) (*definition.DomainRecord, bool, error) {
-	return &definition.DomainRecord{Status: definition.DomainStatusPaused}, true, nil
+	f.recordReads++
+	return f.record, f.record != nil, f.errs["record"]
+}
+
+func (f *fakeGates) PeripheryConfig() (*definition.PeripheryConfig, bool, error) {
+	f.peripheryRds++
+	return f.periphery, f.periphery != nil, f.errs["periphery"]
+}
+
+func activeMember(name string, addr types.Address) *definition.ExecutorSetMember {
+	return &definition.ExecutorSetMember{PillarName: name, ExecutorAddress: addr, Status: definition.ExecutorStatusActive}
 }
 
 func TestGates(t *testing.T) {
-	member := &definition.ExecutorSetMember{PillarName: "p", ExecutorAddress: types.Address{0x42}}
+	addr := types.Address{0x42}
+	member := &definition.ExecutorSetMember{PillarName: "p", ExecutorAddress: addr}
+	only := func(m *definition.ExecutorSetMember) map[string]*definition.ExecutorSetMember {
+		if m == nil {
+			return nil
+		}
+		return map[string]*definition.ExecutorSetMember{"p": m}
+	}
 
 	t.Run("all clear passes values through", func(t *testing.T) {
-		f := &fakeGates{member: member, active: true}
-		g, err := gates(f, 77, 3, "p")
+		f := &fakeGates{members: only(member), active: map[string]bool{"p": true}}
+		g, err := gates(f, 77, 3, "p", addr, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -838,14 +864,14 @@ func TestGates(t *testing.T) {
 		}
 	})
 	t.Run("global submit pause sets the global flag only", func(t *testing.T) {
-		g, err := gates(&fakeGates{global: definition.PauseState{SubmitPaused: true}}, 1, 3, "p")
+		g, err := gates(&fakeGates{global: definition.PauseState{SubmitPaused: true}}, 1, 3, "p", addr, nil)
 		if err != nil || !g.GlobalPause || g.DomainPause {
 			t.Fatalf("gates = %+v, %v", g, err)
 		}
 	})
 	t.Run("domain submit pause sets the domain flag only", func(t *testing.T) {
 		f := &fakeGates{domain: definition.PauseState{SubmitPaused: true}}
-		g, err := gates(f, 1, 3, "p")
+		g, err := gates(f, 1, 3, "p", addr, nil)
 		if err != nil || g.GlobalPause || !g.DomainPause || f.domainAsked != 3 {
 			t.Fatalf("gates = %+v, %v, domain asked %d", g, err, f.domainAsked)
 		}
@@ -855,24 +881,213 @@ func TestGates(t *testing.T) {
 			global: definition.PauseState{RelayPaused: true},
 			domain: definition.PauseState{RelayPaused: true},
 		}
-		g, err := gates(f, 1, 3, "p")
+		g, err := gates(f, 1, 3, "p", addr, nil)
 		if err != nil || g.GlobalPause || g.DomainPause {
 			t.Fatalf("gates = %+v, %v", g, err)
 		}
 	})
 	t.Run("an absent member is nil", func(t *testing.T) {
-		g, err := gates(&fakeGates{active: true}, 1, 3, "p")
+		g, err := gates(&fakeGates{active: map[string]bool{"p": true}}, 1, 3, "p", addr, nil)
 		if err != nil || g.Member != nil {
 			t.Fatalf("gates = %+v, %v", g, err)
 		}
 	})
 	t.Run("read errors return unchanged", func(t *testing.T) {
-		for _, m := range []string{"global", "domain", "member", "pillar"} {
+		for _, m := range []string{"global", "domain", "member", "pillar", "record", "periphery"} {
 			boom := errors.New("boom " + m)
-			_, err := gates(&fakeGates{errs: map[string]error{m: boom}}, 1, 3, "p")
+			f := &fakeGates{
+				errs:      map[string]error{m: boom},
+				record:    &definition.DomainRecord{Status: definition.DomainStatusPaused},
+				periphery: &definition.PeripheryConfig{},
+			}
+			_, err := gates(f, 1, 3, "p", addr, nil)
 			if err != boom {
 				t.Fatalf("%s error = %v, want it returned unchanged", m, err)
 			}
+		}
+	})
+	t.Run("the primary rotates over the members in storage-key order", func(t *testing.T) {
+		names := []string{"p", "a", "b"}
+		members := map[string]*definition.ExecutorSetMember{}
+		for _, n := range names {
+			members[n] = activeMember(n, types.Address{0x01})
+		}
+		sorted := append([]string{}, names...)
+		sort.Slice(sorted, func(i, j int) bool {
+			return bytes.Compare(definition.ExecutorSetMemberKey(sorted[i]), definition.ExecutorSetMemberKey(sorted[j])) < 0
+		})
+		for e := uint64(0); e < 6; e++ {
+			f := &fakeGates{members: members, active: map[string]bool{"p": true, "a": true, "b": true}}
+			g, err := gates(f, e*constants.FeeEpochMomentums, 2, "p", addr, []string{"b", "a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := sorted[(e+2)%3]; g.Primary != want {
+				t.Fatalf("epoch %d primary = %q, want %q", e, g.Primary, want)
+			}
+		}
+	})
+	t.Run("a repeated name is read once and an unknown name is skipped", func(t *testing.T) {
+		f := &fakeGates{
+			members: map[string]*definition.ExecutorSetMember{"x": activeMember("x", types.Address{0x01})},
+			active:  map[string]bool{"x": true},
+		}
+		g, err := gates(f, 1, 3, "p", addr, []string{"x", "x", "ghost"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := map[string]int{}
+		for _, n := range f.memberAsked {
+			count[n]++
+		}
+		if count["x"] != 1 || count["ghost"] != 1 || g.Primary != "x" {
+			t.Fatalf("member reads %v, primary %q; want x and ghost once each and primary x", f.memberAsked, g.Primary)
+		}
+	})
+	t.Run("the holder is the first member with the address, of any status", func(t *testing.T) {
+		other := &definition.ExecutorSetMember{PillarName: "o", ExecutorAddress: addr, Status: 1}
+		f := &fakeGates{members: map[string]*definition.ExecutorSetMember{"o": other}}
+		if g, err := gates(f, 1, 3, "p", addr, []string{"o"}); err != nil || g.Holder != "o" {
+			t.Fatalf("holder = %q, %v; want o", g.Holder, err)
+		}
+		f = &fakeGates{members: only(member)}
+		if g, err := gates(f, 1, 3, "p", addr, nil); err != nil || g.Holder != "p" {
+			t.Fatalf("holder = %q, %v; want p", g.Holder, err)
+		}
+		if g, err := gates(f, 1, 3, "p", types.Address{0x99}, nil); err != nil || g.Holder != "" {
+			t.Fatalf("holder = %q, %v; want none", g.Holder, err)
+		}
+	})
+	t.Run("the primary reads the delay but no domain record", func(t *testing.T) {
+		f := &fakeGates{
+			members:   map[string]*definition.ExecutorSetMember{"p": activeMember("p", addr)},
+			active:    map[string]bool{"p": true},
+			record:    &definition.DomainRecord{BacklogSinceHeight: 1, Status: definition.DomainStatusPaused},
+			periphery: &definition.PeripheryConfig{},
+		}
+		g, err := gates(f, 100, 3, "p", addr, nil)
+		if err != nil || g.Primary != "p" || g.FallbackOpen || f.recordReads != 0 || f.peripheryRds != 1 {
+			t.Fatalf("gates = %+v, %v, record reads %d, periphery reads %d", g, err, f.recordReads, f.peripheryRds)
+		}
+	})
+	t.Run("the fallback opens after the delay", func(t *testing.T) {
+		const b, delay = 50, 20
+		run := func(height uint64, rec *definition.DomainRecord, cfg *definition.PeripheryConfig) bool {
+			f := &fakeGates{
+				members:   map[string]*definition.ExecutorSetMember{"o": activeMember("o", types.Address{0x01})},
+				active:    map[string]bool{"o": true},
+				record:    rec,
+				periphery: cfg,
+			}
+			g, err := gates(f, height, 3, "p", addr, []string{"o"})
+			if err != nil || g.Primary != "o" {
+				t.Fatalf("gates = %+v, %v", g, err)
+			}
+			return g.FallbackOpen
+		}
+		cfg := &definition.PeripheryConfig{FallbackDelay: delay}
+		rec := &definition.DomainRecord{BacklogSinceHeight: b, Status: definition.DomainStatusPaused}
+		if run(b+delay-1, rec, cfg) || !run(b+delay, rec, cfg) {
+			t.Fatal("fallback must be closed at B+T-1 and open at B+T")
+		}
+		if run(b+delay, &definition.DomainRecord{}, cfg) {
+			t.Fatal("fallback open with no backlog")
+		}
+		if run(b+delay, nil, cfg) || run(b+delay, rec, nil) {
+			t.Fatal("fallback open with a missing record")
+		}
+		if run(math.MaxUint64, &definition.DomainRecord{BacklogSinceHeight: 10}, &definition.PeripheryConfig{FallbackDelay: math.MaxUint64}) {
+			t.Fatal("fallback open with the maximum delay")
+		}
+	})
+}
+
+// TestGatesEpochBoundaryAndEligibility checks the primary at the last height of an epoch and
+// the first of the next, with a member marked at the epoch and with a member that is not active.
+func TestGatesEpochBoundaryAndEligibility(t *testing.T) {
+	addr := types.Address{0x42}
+	n := constants.FeeEpochMomentums
+	names := []string{"a", "b", "c"}
+	sorted := append([]string{}, names...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return bytes.Compare(definition.ExecutorSetMemberKey(sorted[i]), definition.ExecutorSetMemberKey(sorted[j])) < 0
+	})
+	build := func(edit func(m map[string]*definition.ExecutorSetMember)) *fakeGates {
+		members := map[string]*definition.ExecutorSetMember{}
+		for _, name := range names {
+			members[name] = activeMember(name, types.Address{0x01})
+		}
+		if edit != nil {
+			edit(members)
+		}
+		return &fakeGates{members: members, active: map[string]bool{"a": true, "b": true, "c": true}}
+	}
+	primary := func(f *fakeGates, height uint64) string {
+		g, err := gates(f, height, 0, "a", addr, names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g.Primary
+	}
+
+	t.Run("the primary changes exactly at the epoch start", func(t *testing.T) {
+		f := build(nil)
+		if got, want := primary(f, 2*n-1), sorted[1]; got != want {
+			t.Fatalf("primary at the last height of epoch 1 = %q, want %q", got, want)
+		}
+		if got, want := primary(f, 2*n), sorted[2]; got != want {
+			t.Fatalf("primary at the first height of epoch 2 = %q, want %q", got, want)
+		}
+	})
+	t.Run("a marked member is skipped until the mark lapses", func(t *testing.T) {
+		f := build(func(m map[string]*definition.ExecutorSetMember) {
+			m[sorted[2]].TimedOut, m[sorted[2]].TimedOutEpoch = true, 2
+		})
+		if got, want := primary(f, 3*n), sorted[1]; got != want {
+			t.Fatalf("primary the epoch after the mark = %q, want %q", got, want)
+		}
+		if got, want := primary(f, 2*n), sorted[0]; got != want {
+			t.Fatalf("primary at the mark epoch = %q, want %q (index 2 of two eligible)", got, want)
+		}
+		if got, want := primary(f, 5*n), sorted[2]; got != want {
+			t.Fatalf("primary after the mark lapses = %q, want %q", got, want)
+		}
+	})
+	t.Run("every member marked leaves all of them eligible", func(t *testing.T) {
+		f := build(func(m map[string]*definition.ExecutorSetMember) {
+			for _, x := range m {
+				x.TimedOut, x.TimedOutEpoch = true, 1
+			}
+		})
+		if got, want := primary(f, 2*n), sorted[2]; got != want {
+			t.Fatalf("primary = %q, want %q", got, want)
+		}
+	})
+	t.Run("a member whose pillar is revoked is skipped", func(t *testing.T) {
+		f := build(nil)
+		f.active[sorted[2]] = false
+		if got, want := primary(f, 2*n), sorted[0]; got != want {
+			t.Fatalf("primary = %q, want %q", got, want)
+		}
+	})
+	t.Run("no active member leaves no primary and opens the fallback", func(t *testing.T) {
+		f := build(nil)
+		f.active = map[string]bool{}
+		f.record = &definition.DomainRecord{BacklogSinceHeight: 1}
+		f.periphery = &definition.PeripheryConfig{FallbackDelay: 1}
+		g, err := gates(f, 2*n, 0, "a", addr, names)
+		if err != nil || g.Primary != "" || !g.FallbackOpen {
+			t.Fatalf("gates = %+v, %v; want no primary and the fallback open", g, err)
+		}
+	})
+	t.Run("the fallback stays closed below the backlog height", func(t *testing.T) {
+		f := build(nil)
+		f.active["a"] = false
+		f.record = &definition.DomainRecord{BacklogSinceHeight: 500}
+		f.periphery = &definition.PeripheryConfig{FallbackDelay: 0}
+		g, err := gates(f, 400, 0, "a", addr, names)
+		if err != nil || g.FallbackOpen {
+			t.Fatalf("gates = %+v, %v; want the fallback closed", g, err)
 		}
 	})
 }
@@ -916,7 +1131,7 @@ func TestGatesReadAtTheConfirmedHeight(t *testing.T) {
 	defer proxy.Close()
 
 	src := NewAnchorSource(NewReader(znnd.NewClient(proxy.URL)), 10)
-	_, _ = src.Gates(fx.DomainID, fx.PillarName)
+	_, _ = src.Gates(fx.DomainID, fx.PillarName, fx.ExecutorAddress)
 
 	mu.Lock()
 	defer mu.Unlock()

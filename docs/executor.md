@@ -5,6 +5,8 @@ go build -o <dir>/ ./cmd/...
 <dir>/executor -config <file>
 ```
 
+A devnet executor is built with `go build -tags devnet -o <dir>/ ./cmd/...`, so it takes go-zenon's devnet values, the fee epoch length among them, as the devnet node does. Built without the tag, it mispredicts the proposer rotation whenever the devnet has two or more executor-set members.
+
 `-config` names the supervisor's JSON configuration file. The decoder rejects any field not listed below. `docker/executor.json` is a complete example.
 
 | Field | Type | Notes |

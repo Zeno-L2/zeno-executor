@@ -51,7 +51,7 @@ type fakeAnchors struct {
 	// accepted, when set, answers AcceptedEntries.
 	accepted func(domainID uint32, from uint64, max int) (settlement.Accepted, error)
 	tip      func(domainID uint32) (settlement.Tip, error)
-	gates    func(domainID uint32, pillarName string) (settlement.Gates, error)
+	gates    func(domainID uint32, pillarName string, executor types.Address) (settlement.Gates, error)
 	// relay, when set, answers Relay; a nil relay reads as an idle domain.
 	relay func(domainID uint32, q *settlement.RelayQuery) (settlement.RelayState, error)
 	// domain, when set, answers Domain; a nil domain answers the
@@ -91,11 +91,11 @@ func (f fakeAnchors) Relay(domainID uint32, q *settlement.RelayQuery) (settlemen
 	return f.relay(domainID, q)
 }
 
-func (f fakeAnchors) Gates(domainID uint32, pillarName string) (settlement.Gates, error) {
+func (f fakeAnchors) Gates(domainID uint32, pillarName string, executor types.Address) (settlement.Gates, error) {
 	if f.gates == nil {
 		return settlement.Gates{}, errors.New("fake: no gates source")
 	}
-	return f.gates(domainID, pillarName)
+	return f.gates(domainID, pillarName, executor)
 }
 
 func (f fakeAnchors) Tip(domainID uint32) (settlement.Tip, error) {

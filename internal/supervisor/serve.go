@@ -78,8 +78,9 @@ type AnchorSource interface {
 	AcceptedEntries(domainID uint32, from uint64, max int) (settlement.Accepted, error)
 	// Tip returns what the domain's next batch must extend.
 	Tip(domainID uint32) (settlement.Tip, error)
-	// Gates returns the submit pauses for the domain and pillarName's standing.
-	Gates(domainID uint32, pillarName string) (settlement.Gates, error)
+	// Gates returns the submit pauses for the domain, pillarName's standing, the holder of
+	// executor's address and the domain's proposer turn.
+	Gates(domainID uint32, pillarName string, executor types.Address) (settlement.Gates, error)
 	// Relay returns what the domain's relay and release sends check; q may
 	// be nil.
 	Relay(domainID uint32, q *settlement.RelayQuery) (settlement.RelayState, error)
