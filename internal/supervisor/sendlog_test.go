@@ -881,6 +881,48 @@ func TestSendLogLanes(t *testing.T) {
 	})
 }
 
+func TestSendLogRotationKeepsSignedData(t *testing.T) {
+	path := newLogPath(t)
+	l := mustOpenLog(t, path)
+	l.limit = 1
+
+	r := logRec(1, 3, 0xaa)
+	r.DataHex = "0102ff"
+	r.PreviousHex = types.Hash{0x06}.String()
+	relay := func(tag byte) SendRecord {
+		return SendRecord{
+			DomainID: 1, Method: definition.SettlementRelayMessageMethodName, BatchID: 1, Height: 8,
+			Hash: types.Hash{tag}, DataHash: types.Hash{tag, 0x01}, OutboxID: types.Hash{0x0d},
+		}
+	}
+	x, y := relay(0xbb), relay(0xcc)
+	x.DataHex = "03aa"
+	x.PreviousHex = types.Hash{0x07}.String()
+
+	// The second rotation drops the first file's lines, so the current
+	// file holds r and x only as the copies the rotation wrote.
+	for _, rec := range []SendRecord{r, x, y} {
+		if err := l.Sent(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lines := strings.Split(strings.TrimSuffix(readLog(t, path), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("current file has %d lines, want 3: %q", len(lines), lines)
+	}
+	for i, want := range []SendRecord{r, x, y} {
+		got, unreadable, err := decodeSendRecord([]byte(lines[i]))
+		if unreadable != nil || err != nil || got != want {
+			t.Fatalf("line %d = %+v (unreadable %v, err %v), want %+v", i, got, unreadable, err, want)
+		}
+	}
+
+	l.Close()
+	if got, want := mustOpenLog(t, path).Unresolved(), []SendRecord{r, y}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Unresolved after reopen = %+v, want %+v", got, want)
+	}
+}
+
 func TestSendLogKeepsTheSignedData(t *testing.T) {
 	path := newLogPath(t)
 	l := mustOpenLog(t, path)

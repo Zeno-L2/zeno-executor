@@ -258,6 +258,7 @@ func equalityRun(t *testing.T, v equalityVector, cfg codec.RuntimeConfig, pinVec
 			PlasmaLimit:    10_000_000,
 			PayloadHash:    types.NewHash(deployPayload),
 			TotalSize:      uint64(len(deployPayload)),
+			ChunksHash:     codec.PayloadChunksHash(deployPayload),
 		})},
 	}}
 	driver, err := batch.New(batch.Config{

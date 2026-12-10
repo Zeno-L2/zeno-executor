@@ -2,8 +2,13 @@ package module
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -277,6 +282,32 @@ func TestCrossFieldConsistency(t *testing.T) {
 	if table.MemoryModel.MemoryGrowPerPage != table.Surcharges.MemoryGrow.PerPage {
 		t.Errorf("memory_model.memory_grow_per_page = %d, surcharges[memory.grow].per_page = %d", table.MemoryModel.MemoryGrowPerPage, table.Surcharges.MemoryGrow.PerPage)
 	}
+
+	var doc struct {
+		Surcharges map[string]struct {
+			Note string `json:"note"`
+		} `json:"surcharges"`
+	}
+	if err := json.Unmarshal(gasTableJSON, &doc); err != nil {
+		t.Fatalf("decode surcharges: %v", err)
+	}
+	for _, c := range []struct {
+		surcharge string
+		want      []string
+	}{
+		{"br_table", []string{fmt.Sprintf("base(%d)", mustOpcodeCost(t, "br_table"))}},
+		{"memory.grow", []string{
+			fmt.Sprintf("base(%d)", memoryGrowBase),
+			fmt.Sprintf("%d * delta_pages", table.MemoryModel.MemoryGrowPerPage),
+		}},
+	} {
+		note := doc.Surcharges[c.surcharge].Note
+		for _, want := range c.want {
+			if !strings.Contains(note, want) {
+				t.Errorf("surcharges[%s] note %q does not contain %q", c.surcharge, note, want)
+			}
+		}
+	}
 }
 
 func TestLeaderSet(t *testing.T) {
@@ -316,11 +347,44 @@ func TestOpcodeCostsAllNonZero(t *testing.T) {
 	}
 }
 
+// artifactWith returns the embedded artifact with the value at path
+// replaced by value.
+func artifactWith(t *testing.T, value any, path ...string) string {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(gasTableJSON))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatalf("decode artifact: %v", err)
+	}
+	node := doc
+	for _, key := range path[:len(path)-1] {
+		node = node[key].(map[string]any)
+	}
+	node[path[len(path)-1]] = value
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("encode artifact: %v", err)
+	}
+	return string(out)
+}
+
 func TestMustParseGasTablePanics(t *testing.T) {
 	cases := []struct {
 		name string
 		json string
+		msg  string // a substring of the panic value, when set
 	}{
+		{
+			name: "memory_grow_per_page differs from the memory.grow surcharge",
+			json: artifactWith(t, 999, "memory_model", "memory_grow_per_page"),
+			msg:  "memory_grow_per_page = 999",
+		},
+		{
+			name: "memory_grow_base differs from the memory.grow opcode cost",
+			json: artifactWith(t, 6, "memory_model", "memory_grow_base"),
+			msg:  "memory_grow_base = 6",
+		},
 		{
 			name: "invalid JSON",
 			json: `{`,
@@ -353,8 +417,13 @@ func TestMustParseGasTablePanics(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			defer func() {
-				if r := recover(); r == nil {
+				r := recover()
+				if r == nil {
 					t.Errorf("mustParseGasTable did not panic for %s", c.name)
+					return
+				}
+				if msg := fmt.Sprint(r); !strings.Contains(msg, c.msg) {
+					t.Errorf("mustParseGasTable panic %q does not contain %q", msg, c.msg)
 				}
 			}()
 			mustParseGasTable([]byte(c.json))
@@ -392,6 +461,12 @@ func TestArtifactDrift(t *testing.T) {
 	}
 	if !bytes.Equal(published, gasTableJSON) {
 		t.Errorf("embedded gas table differs from %s", publishedPath)
+	}
+
+	const wantDigest = "1a1cab016d17033fddea289e0e56ba8d382a61f6bf8d65f6b939012b905cbe02"
+	sum := sha256.Sum256(gasTableJSON)
+	if got := hex.EncodeToString(sum[:]); got != wantDigest {
+		t.Errorf("gas table SHA-256 = %s, want %s", got, wantDigest)
 	}
 }
 

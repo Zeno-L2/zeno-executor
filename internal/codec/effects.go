@@ -200,26 +200,19 @@ type ContractEffects struct {
 	ClaimedDeposit   U256
 }
 
-// Encode returns the canonical encoding of c. It rejects a struct
-// whose bytes would also parse as a 9-field ExecutionResult (i.e. one
-// that would carry roots) with ErrRootsPresent, so no invalid struct
-// has an encoding.
+// Encode returns the canonical encoding of c.
 func (c ContractEffects) Encode(cfg RuntimeConfig) ([]byte, error) {
 	w := &writer{}
 	if err := encodeContractEffectsBody(w, c, cfg); err != nil {
 		return nil, fmt.Errorf("codec: encode contract effects: %w", err)
 	}
-	if parsesAsExecutionResult(w.buf, cfg) {
-		return nil, fmt.Errorf("codec: encode contract effects: %w", ErrRootsPresent)
-	}
 	return w.buf, nil
 }
 
-// DecodeContractEffects decodes a canonical ContractEffects blob.
-// After a successful 7-field decode, it additionally attempts
-// DecodeExecutionResult on the same bytes and returns ErrRootsPresent
-// if that also succeeds: the fail-safe direction for a blob that
-// happens to parse both ways.
+// DecodeContractEffects decodes a ContractEffects blob under its one
+// grammar and rejects trailing bytes. A blob that also parses as an
+// ExecutionResult is decoded as a ContractEffects: the decoder probes
+// for no other structure.
 func DecodeContractEffects(b []byte, cfg RuntimeConfig) (ContractEffects, error) {
 	r := newReader(b)
 	c, err := decodeContractEffectsBody(r, cfg)
@@ -228,9 +221,6 @@ func DecodeContractEffects(b []byte, cfg RuntimeConfig) (ContractEffects, error)
 	}
 	if err := r.end(); err != nil {
 		return ContractEffects{}, fmt.Errorf("codec: decode contract effects: %w", err)
-	}
-	if parsesAsExecutionResult(b, cfg) {
-		return ContractEffects{}, fmt.Errorf("codec: decode contract effects: %w", ErrRootsPresent)
 	}
 	return c, nil
 }
@@ -321,7 +311,7 @@ func (e ExecutionResult) Encode(cfg RuntimeConfig) ([]byte, error) {
 // DecodeExecutionResult decodes a canonical ExecutionResult.
 func DecodeExecutionResult(b []byte, cfg RuntimeConfig) (ExecutionResult, error) {
 	r := newReader(b)
-	e, err := decodeExecutionResultBody(r, cfg, cfg.MaxReturnData)
+	e, err := decodeExecutionResultBody(r, cfg)
 	if err != nil {
 		return e, fmt.Errorf("codec: decode execution result: %w", err)
 	}
@@ -329,17 +319,6 @@ func DecodeExecutionResult(b []byte, cfg RuntimeConfig) (ExecutionResult, error)
 		return e, fmt.Errorf("codec: decode execution result: %w", err)
 	}
 	return e, nil
-}
-
-// parsesAsExecutionResult reports whether b is a canonical 9-field
-// ExecutionResult with no bound on ReturnData, which is the
-// roots-present probe.
-func parsesAsExecutionResult(b []byte, cfg RuntimeConfig) bool {
-	r := newReader(b)
-	if _, err := decodeExecutionResultBody(r, cfg, ^uint32(0)); err != nil {
-		return false
-	}
-	return r.end() == nil
 }
 
 func encodeExecutionResultBody(w *writer, e ExecutionResult, cfg RuntimeConfig) error {
@@ -367,7 +346,7 @@ func encodeExecutionResultBody(w *writer, e ExecutionResult, cfg RuntimeConfig) 
 	return nil
 }
 
-func decodeExecutionResultBody(r *reader, cfg RuntimeConfig, maxReturnData uint32) (ExecutionResult, error) {
+func decodeExecutionResultBody(r *reader, cfg RuntimeConfig) (ExecutionResult, error) {
 	var e ExecutionResult
 	var err error
 
@@ -398,7 +377,7 @@ func decodeExecutionResultBody(r *reader, cfg RuntimeConfig, maxReturnData uint3
 	if e.Outbox, err = readOutboxList(r, e.GlobalInputIndex, cfg.maxOutboxPerResult()); err != nil {
 		return e, err
 	}
-	if e.ReturnData, err = r.bytes(maxReturnData); err != nil {
+	if e.ReturnData, err = r.bytes(cfg.MaxReturnData); err != nil {
 		return e, err
 	}
 	if e.ClaimedDeposit, err = r.u256(); err != nil {

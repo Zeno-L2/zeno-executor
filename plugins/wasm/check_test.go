@@ -110,3 +110,47 @@ func TestCheckModuleRejectsZeroOwnerLikeFinalize(t *testing.T) {
 		t.Fatalf("finalize status = %v, want StatusValidationFailed", eff.Status)
 	}
 }
+
+func TestCheckModuleRejectsWideFrame(t *testing.T) {
+	if _, err := CheckModule(frameWideModule(nil, 24577), nil); !errors.Is(err, module.ErrFrameTooLarge) {
+		t.Errorf("CheckModule(frame of %d slots) = %v, want ErrFrameTooLarge", MaxFrameSlots+1, err)
+	}
+	if _, err := CheckModule(frameWideModule(nil, 24576), nil); err != nil {
+		t.Errorf("CheckModule(frame of %d slots) = %v, want nil", MaxFrameSlots, err)
+	}
+}
+
+func TestCheckModuleWithoutMetadataIsAnUpgradeCheck(t *testing.T) {
+	raw := buildModule(nil, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, 1)
+
+	// A DEPLOY with empty metadata fails in both paths.
+	if _, err := CheckModule(raw, []byte{}); err == nil {
+		t.Fatal("CheckModule with empty metadata succeeded, want the metadata error")
+	}
+	if eff := finalizeEffects(t, raw, []byte{}); eff.Status != codec.StatusValidationFailed {
+		t.Fatalf("finalize with empty metadata: status %v, want VALIDATION_FAILED", eff.Status)
+	}
+
+	// An UPGRADE carries no metadata, so a nil metadata checks only the
+	// module, and the module an UPGRADE of it stores is the one
+	// checked.
+	chk, err := CheckModule(raw, nil)
+	if err != nil {
+		t.Fatalf("CheckModule with nil metadata: %v", err)
+	}
+	p := newTestPlugin(t)
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 9, L1Sender: deployerSender}
+	upgrade := chunkedDeployer(ctx, codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: types.Hash{0x20}, Bytecode: raw})
+	eff := applyDeployerInput(t, p, authorizedUpgrade(types.Hash{0x20}, types.Hash{0xBB}), upgrade)
+	if eff.Status != codec.StatusSuccess || eff.CodeHash != chk.InstrumentedCodeHash {
+		t.Fatalf("upgrade: status %v, CodeHash %x, want SUCCESS and %x", eff.Status, eff.CodeHash, chk.InstrumentedCodeHash)
+	}
+
+	// The metadata is decoded before the module, so a module a DEPLOY
+	// would refuse reports the metadata error.
+	custom := append(append([]byte{}, raw...), section(0, appendName(nil, "x"))...)
+	_, err = CheckModule(custom, []byte{})
+	if err == nil || errors.Is(err, module.ErrCustomSection) {
+		t.Fatalf("CheckModule(custom, empty metadata) = %v, want the metadata error", err)
+	}
+}

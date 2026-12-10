@@ -27,22 +27,23 @@ type ModuleCheck struct {
 	MetadataHash types.Hash
 }
 
-// CheckModule runs the module checks a deploy finalize runs, without a
-// plugin or any state. A non-nil metadata is decoded after the module
-// derivation succeeds, in finalize's order, and its decode error is
-// returned.
+// CheckModule runs a deployment's checks without a plugin or any
+// state. A non-nil metadata is a DEPLOY's: it is decoded first, as the
+// deployer decodes it, and its decode error is returned. A nil
+// metadata is an UPGRADE's, which carries none, so only the module is
+// checked.
 func CheckModule(raw []byte, metadata []byte) (ModuleCheck, error) {
-	instrumented, instrumentedHash, err := deriveModuleErr(raw)
-	if err != nil {
-		return ModuleCheck{}, err
-	}
-
 	var metadataHash types.Hash
 	if metadata != nil {
 		if _, err := codec.DecodeContractMetadata(metadata); err != nil {
 			return ModuleCheck{}, err
 		}
 		metadataHash = hashOf(crypto.Hash(metadata))
+	}
+
+	instrumented, instrumentedHash, err := deriveModuleErr(raw)
+	if err != nil {
+		return ModuleCheck{}, err
 	}
 
 	pages, err := module.InitialPages(raw)

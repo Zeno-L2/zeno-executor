@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -450,6 +451,75 @@ func TestInstrumentedDepthDoesNotLeak(t *testing.T) {
 	}
 }
 
+// slotLeakBodies returns three run bodies that each push 1,500
+// operands of 42 and leave by a different exit: a block whose end
+// falls through to the final end, a return, and a br to the function's
+// label. Each frame is 1,502 slots, so a frame that is never removed
+// traps within 700 calls.
+func slotLeakBodies() []struct {
+	name string
+	code []byte
+} {
+	pushes := bytes.Repeat([]byte{0x42, 0x2A}, 1500)
+	cat := func(parts ...[]byte) []byte {
+		var out []byte
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+	return []struct {
+		name string
+		code []byte
+	}{
+		{"block end", cat([]byte{0x02, 0x7E}, pushes, []byte{0x0C, 0x00, 0x0B, 0x0B})},
+		{"return", cat(pushes, []byte{0x0F, 0x0B})},
+		{"br to the function label", cat(pushes, []byte{0x0C, 0x00, 0x0B})},
+	}
+}
+
+func TestInstrumentedSlotsDoNotLeak(t *testing.T) {
+	for _, b := range slotLeakBodies() {
+		b := b
+		t.Run(b.name, func(t *testing.T) {
+			original := moduleWithBody([]byte{0x00}, b.code)
+			if err := module.Validate(original, testLimits); err != nil {
+				t.Fatalf("Validate = %v, want nil", err)
+			}
+			instrumented, err := module.Instrument(original, testLimits)
+			if err != nil {
+				t.Fatalf("Instrument = %v, want nil", err)
+			}
+
+			ctx := context.Background()
+			r := wazero.NewRuntimeWithConfig(ctx, runtimeConfig())
+			defer func() { _ = r.Close(ctx) }()
+			mod, err := r.Instantiate(ctx, instrumented)
+			if err != nil {
+				t.Fatalf("instantiate: %v", err)
+			}
+			defer func() { _ = mod.Close(ctx) }()
+			if _, err := mod.ExportedFunction("__zenon_gas_set").Call(ctx, uint64(1_000_000_000)); err != nil {
+				t.Fatalf("__zenon_gas_set: %v", err)
+			}
+
+			// A frame that __zenon_exit never removed would push the slot count past
+			// the bound within 700 calls; 1,000 non-trapping calls on one instance
+			// are the observable proxy for "__zenon_slots is 0 after every return",
+			// since the global is deliberately not exported.
+			for i := 0; i < 1000; i++ {
+				results, err := mod.ExportedFunction("run").Call(ctx, api.EncodeI32(0), api.EncodeI32(0))
+				if err != nil {
+					t.Fatalf("run call %d = %v, want nil (slots leaked?)", i, err)
+				}
+				if int64(results[0]) != 42 {
+					t.Fatalf("run call %d = %d, want 42", i, int64(results[0]))
+				}
+			}
+		})
+	}
+}
+
 func TestInstrumentedDepthCeiling(t *testing.T) {
 	original := moduleWithBody([]byte{0x00}, depthCeilingBody())
 	if err := module.Validate(original, testLimits); err != nil {
@@ -512,6 +582,9 @@ func TestInstrumentedModulesCompile(t *testing.T) {
 		namedModule{"branches", moduleWithBody([]byte{0x00}, branchesBody())},
 		namedModule{"env import", storageLenImportModule()},
 	)
+	for _, b := range slotLeakBodies() {
+		modules = append(modules, namedModule{"slot leak " + b.name, moduleWithBody([]byte{0x00}, b.code)})
+	}
 
 	for _, m := range modules {
 		m := m

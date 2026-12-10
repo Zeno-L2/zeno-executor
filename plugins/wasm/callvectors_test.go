@@ -36,6 +36,65 @@ func seedQuota(cid types.Hash, leaves map[domain.Path][]byte, purchased uint64) 
 	return out
 }
 
+// seedCustody returns a copy of leaves plus the custody-balance leaf of cid for each asset in
+// balances. A balance of 0 adds no leaf, since an absent leaf is a balance of 0.
+func seedCustody(t *testing.T, cid types.Hash, leaves map[domain.Path][]byte, balances map[codec.AssetID]*big.Int) map[domain.Path][]byte {
+	t.Helper()
+	out := make(map[domain.Path][]byte, len(leaves)+len(balances))
+	for path, value := range leaves {
+		out[path] = value
+	}
+	for asset, balance := range balances {
+		if balance.Sign() != 0 {
+			out[custodyPath(cid, asset)] = custodyLeaf(t, balance)
+		}
+	}
+	return out
+}
+
+// coverBalances is the custody balances that let a blob's debits pass step 4a with nothing to
+// spare beyond the claim: per asset, min(total, 2^256 - 1) less the blob's claimed_deposit when
+// the asset is depositAsset, floored at 0. A blob that does not decode needs none.
+func coverBalances(t *testing.T, blob []byte, depositAsset codec.AssetID) map[codec.AssetID]*big.Int {
+	t.Helper()
+	eff, err := codec.DecodeContractEffects(blob, codec.Phase1RuntimeConfig())
+	if err != nil {
+		return nil
+	}
+	maxU256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	totals := map[codec.AssetID]*big.Int{}
+	for _, m := range eff.Outbox {
+		var asset codec.AssetID
+		var amount codec.U256
+		switch tgt := m.Target.(type) {
+		case codec.L1Withdrawal:
+			asset, amount = tgt.Asset, tgt.Amount
+		case codec.L1Burn:
+			asset, amount = tgt.Asset, tgt.Amount
+		default:
+			continue
+		}
+		if totals[asset] == nil {
+			totals[asset] = new(big.Int)
+		}
+		totals[asset].Add(totals[asset], new(big.Int).SetBytes(amount[:]))
+	}
+	for asset, total := range totals {
+		if total.Cmp(maxU256) > 0 {
+			total = maxU256
+		}
+		balance := new(big.Int).Set(total)
+		if asset == depositAsset {
+			balance.Sub(balance, new(big.Int).SetBytes(eff.ClaimedDeposit[:]))
+		}
+		if balance.Sign() < 0 {
+			balance.SetInt64(0)
+		}
+		totals[asset] = balance
+	}
+	return totals
+}
+
 // blobOffset is where a fixture's pre-encoded ContractEffects blob is
 // placed when it is the module's only data segment. It is clear of the
 // input frame, which the runtime writes at offset 0 after segment
@@ -203,9 +262,10 @@ func corruptBlob(t *testing.T, eff codec.ContractEffects, wantErr error, edit fu
 	return out
 }
 
-// segBlob returns the minimal blob CV-GROW-1 and the four CV-SEG-* vectors share: ReturnData
-// only, two bytes, no state diff, no messages, so their gas_used values differ only by the
-// opcode cost of the path charged.
+// segBlob returns the minimal blob CV-GROW-1 and the eight CV-SEG-*
+// vectors share: ReturnData only, two bytes, no state diff, no
+// messages, so their gas_used values differ only by the opcode cost of
+// the path charged.
 func segBlob(t *testing.T, idx uint64) []byte {
 	return encodeEffects(t, codec.ContractEffects{
 		Version:          codec.ExecutionResultVersion,
@@ -273,6 +333,11 @@ func withdrawal(idx uint64, i uint32, asset codec.AssetID, amount uint64) codec.
 	return wideWithdrawal(idx, i, asset, u256(amount))
 }
 
+// burn is cid2's L1Burn at input idx, outbox index i.
+func burn(idx uint64, i uint32, asset codec.AssetID, amount uint64) codec.OutboxMessage {
+	return codec.OutboxMessage{SourceContract: cid2, InputIndex: idx, OutboxIndex: i, Target: codec.L1Burn{Asset: asset, Amount: u256(amount)}}
+}
+
 // seeded is cid2's quota leaf alone: purchased vectorQuota, used 0.
 func seeded() map[domain.Path][]byte { return seedQuota(cid2, nil, vectorQuota) }
 
@@ -288,6 +353,7 @@ func orderVector(t *testing.T, idx uint64, id, purpose string, status codec.Stat
 		probe := build(0)
 		plasmaLimit = loadCostOf(t, blobModule(probe)) + module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B) + module.ResultBlobCost(len(probe))
 	}
+	blob := build(idx)
 	return vectorSpec{
 		ID:             id,
 		Purpose:        purpose,
@@ -296,8 +362,8 @@ func orderVector(t *testing.T, idx uint64, id, purpose string, status codec.Stat
 		Ctx:            stdCtx(idx),
 		Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: plasmaLimit},
 		ContractID:     cid2,
-		Module:         blobModule(build(idx)),
-		ExtraPreState:  preState,
+		Module:         blobModule(blob),
+		ExtraPreState:  seedCustody(t, cid2, preState, coverBalances(t, blob, codec.AssetID{})),
 		WithdrawalCaps: caps,
 		WantStatus:     status,
 	}
@@ -465,6 +531,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid1, PlasmaLimit: callPlasmaLimit},
 			ContractID:     cid1,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid1, nil, coverBalances(t, blob, codec.AssetID{})),
 			WithdrawalCaps: capTable{testAsset(): u256(2000)},
 			WantStatus:     codec.StatusSuccess,
 		})
@@ -1165,6 +1232,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, codec.AssetID{})),
 			WithdrawalCaps: capsOf(1000, assetsTestAssetRange(1, 17)...),
 			WantStatus:     codec.StatusRuntimeFault,
 		})
@@ -1186,6 +1254,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, DepositAsset: testAsset(), DepositAmount: u256(1000)},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, testAsset())),
 			WithdrawalCaps: capsOf(1000, append(assetsTestAssetRange(1, 16), testAsset())...),
 			WantStatus:     codec.StatusRuntimeFault,
 		})
@@ -1328,6 +1397,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, codec.AssetID{})),
 			WithdrawalCaps: capsOfOne(),
 			WantStatus:     codec.StatusSuccess,
 		})
@@ -1351,6 +1421,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, DepositAsset: testAsset(), DepositAmount: u256(1000)},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, testAsset())),
 			WithdrawalCaps: capsOfOne(),
 			WantStatus:     codec.StatusRuntimeFault,
 		})
@@ -1373,6 +1444,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, DepositAsset: testAsset(), DepositAmount: u256(1000)},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, testAsset())),
 			WithdrawalCaps: capsOfOne(),
 			WantStatus:     codec.StatusRuntimeFault,
 		})
@@ -1386,8 +1458,8 @@ func callVectors(t *testing.T) []vectorSpec {
 			Outbox:           []codec.OutboxMessage{withdrawal(idx, 0, assetsTestAssetDistinct(1), 0)},
 		})
 		specs = append(specs, vectorSpec{
-			ID:             "CV-CAP-4",
-			Purpose:        "a zero-amount withdrawal in an asset with no AssetConfig (cap 0) passes step 5a",
+			ID:             "CV-RELAY-1",
+			Purpose:        "a zero-amount contract withdrawal is not relayable: RUNTIME_FAULT at step 2, so it never reaches step 5a",
 			Shape:          "call",
 			BatchID:        2,
 			Ctx:            stdCtx(idx),
@@ -1395,7 +1467,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			ContractID:     cid2,
 			Module:         blobModule(blob),
 			WithdrawalCaps: capsOfOne(),
-			WantStatus:     codec.StatusSuccess,
+			WantStatus:     codec.StatusRuntimeFault,
 		})
 	}
 
@@ -1430,6 +1502,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, codec.AssetID{})),
 			WithdrawalCaps: threeCaps,
 			WantStatus:     codec.StatusSuccess,
 		})
@@ -1455,6 +1528,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, DepositAsset: testAsset(), DepositAmount: u256(1000)},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, testAsset())),
 			WithdrawalCaps: threeCaps,
 			WantStatus:     codec.StatusRuntimeFault,
 		})
@@ -1478,6 +1552,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCost + module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B) + module.ResultBlobCost(len(blob))},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, codec.AssetID{})),
 			WithdrawalCaps: capsOfOne(),
 			WantStatus:     codec.StatusRuntimeFault,
 		})
@@ -1517,14 +1592,14 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           args,
 			ContractID:     cid2,
 			Module:         blobModule(blob),
-			ExtraPreState:  preState,
+			ExtraPreState:  seedCustody(t, cid2, preState, coverBalances(t, blob, args.DepositAsset)),
 			WithdrawalCaps: capTable{testAsset(): u256FromBig(t, capValue)},
 			WantStatus:     status,
 		})
 	}
 
 	capVector("CV-CAP-8",
-		"two withdrawals of 2^255 in one asset capped at 2^256 - 1: each is within the cap and the exact total 2^256 is over it, though a u256 sum wraps to 0: RUNTIME_FAULT at the metered gas from step 5a; with a state write, an event and a deposit: full rollback and the full deposit refunded",
+		"two withdrawals of 2^255 in one asset capped at 2^256 - 1: each is within the cap and the exact total 2^256 exceeds every balance and every cap, though a u256 sum wraps to 0: RUNTIME_FAULT at the metered gas from step 4a; with a state write, an event and a deposit: full rollback and the full deposit refunded",
 		[]*big.Int{pow2(255), pow2(255)}, maxU256, codec.StatusRuntimeFault)
 	capVector("CV-CAP-9",
 		"withdrawals of 2^64 + 1 and 2^128 + 1 in one asset capped at 2^129: the exact total is within the cap and step 5a passes",
@@ -1552,6 +1627,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, DepositAsset: testAsset(), DepositAmount: u256(1000)},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, testAsset())),
 			WithdrawalCaps: capsOfOne(),
 			WantStatus:     codec.StatusSuccess,
 		})
@@ -1579,6 +1655,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, codec.AssetID{})),
 			WithdrawalCaps: capsOf(1000, assetsTestAssetRange(1, 16)...),
 			WantStatus:     codec.StatusSuccess,
 		})
@@ -1596,6 +1673,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, DepositAsset: assetsTestAssetDistinct(1), DepositAmount: u256(100)},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, assetsTestAssetDistinct(1))),
 			WithdrawalCaps: capsOf(1000, assetsTestAssetRange(1, 16)...),
 			WantStatus:     codec.StatusSuccess,
 		})
@@ -1603,18 +1681,19 @@ func callVectors(t *testing.T) []vectorSpec {
 
 	{
 		idx := nextIndex()
-		outbox := append(footprintOutbox(idx), withdrawal(idx, 16, assetsTestAssetDistinct(17), 0))
+		outbox := append(footprintOutbox(idx), withdrawal(idx, 16, assetsTestAssetDistinct(17), 1))
 		blob := encodeEffects(t, codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: outbox})
 		specs = append(specs, vectorSpec{
 			ID:             "CV-ASSETS-5",
-			Purpose:        "16 capped distinct-asset withdrawals plus a zero-amount withdrawal in a 17th, uncapped asset breach the footprint, since a zero-amount withdrawal still names its asset: RUNTIME_FAULT at the metered gas",
+			Purpose:        "16 distinct-asset withdrawals plus a withdrawal of 1 in a 17th asset, all capped above their totals, breach the footprint: RUNTIME_FAULT at the metered gas",
 			Shape:          "call",
 			BatchID:        2,
 			Ctx:            stdCtx(idx),
 			Args:           codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
 			ContractID:     cid2,
 			Module:         blobModule(blob),
-			WithdrawalCaps: capsOf(1000, assetsTestAssetRange(1, 16)...),
+			ExtraPreState:  seedCustody(t, cid2, nil, coverBalances(t, blob, codec.AssetID{})),
+			WithdrawalCaps: capsOf(1000, assetsTestAssetRange(1, 17)...),
 			WantStatus:     codec.StatusRuntimeFault,
 		})
 	}
@@ -1950,6 +2029,10 @@ func callVectors(t *testing.T) []vectorSpec {
 
 	specs = append(specs, moduleVectors(t, nextIndex)...)
 	specs = append(specs, chargeVectors(t, nextIndex)...)
+	specs = append(specs, custodyVectors(t, nextIndex)...)
+	specs = append(specs, stackVectors(t, nextIndex)...)
+	specs = append(specs, grammarVectors(t, nextIndex)...)
+	specs = append(specs, gasPathVectors(t, nextIndex)...)
 
 	return specs
 }
@@ -2443,5 +2526,338 @@ func moduleVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 		specs = append(specs, v)
 	}
 
+	return specs
+}
+
+// custodyVectors returns the relayability, custody-ledger and burn vectors, drawing their
+// indices from nextIndex.
+func custodyVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	var specs []vectorSpec
+
+	// row returns a call-shape spec for the next index; the caller sets Module and any field
+	// beyond the defaults.
+	row := func(idx uint64, id, purpose string, status codec.Status) vectorSpec {
+		return vectorSpec{
+			ID:         id,
+			Purpose:    purpose,
+			Shape:      "call",
+			BatchID:    2,
+			Ctx:        stdCtx(idx),
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
+			ContractID: cid2,
+			WantStatus: status,
+		}
+	}
+
+	{
+		idx := nextIndex()
+		blob := encodeEffects(t, codec.ContractEffects{
+			Version:          codec.ExecutionResultVersion,
+			GlobalInputIndex: idx,
+			Outbox: []codec.OutboxMessage{{
+				SourceContract: cid2, InputIndex: idx, OutboxIndex: 0,
+				Target: codec.L1Withdrawal{RecipientL1: repeatedAddr(0x01), Asset: testAsset(), Amount: u256(1)},
+			}},
+		})
+		v := row(idx, "CV-RELAY-2", "a withdrawal of 1 to a recipient in the embedded-contract address class is not relayable: RUNTIME_FAULT at step 2 with the full deposit refunded", codec.StatusRuntimeFault)
+		v.Args = codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, DepositAsset: testAsset(), DepositAmount: u256(1000)}
+		v.Module = blobModule(blob)
+		v.ExtraPreState = seedCustody(t, cid2, nil, coverBalances(t, blob, testAsset()))
+		v.WithdrawalCaps = capsOfOne()
+		specs = append(specs, v)
+	}
+
+	// --- the custody ledger: CV-CUSTODY-1..6 and 9..11. Withdrawals go to repeatedAddr(0xCC)
+	// through withdrawal, and the caps never bind. A is testAsset(); the two-asset rows use
+	// lo = assetsTestAssetDistinct(1) and hi = assetsTestAssetDistinct(2), so lo sorts below hi.
+
+	lo, hi := assetsTestAssetDistinct(1), assetsTestAssetDistinct(2)
+	balances := func(pairs ...any) map[codec.AssetID]*big.Int {
+		out := map[codec.AssetID]*big.Int{}
+		for i := 0; i < len(pairs); i += 2 {
+			out[pairs[i].(codec.AssetID)] = big.NewInt(int64(pairs[i+1].(int)))
+		}
+		return out
+	}
+	custodyVector := func(id, purpose string, status codec.Status, args codec.InputArgs, pre map[domain.Path][]byte, caps capTable, effects func(idx uint64) codec.ContractEffects) {
+		idx := nextIndex()
+		v := row(idx, id, purpose, status)
+		v.Args = args
+		v.Module = blobModule(encodeEffects(t, effects(idx)))
+		v.ExtraPreState = pre
+		v.WithdrawalCaps = caps
+		specs = append(specs, v)
+	}
+	callArgs := func(asset codec.AssetID, deposit uint64) codec.CallL2Args {
+		a := codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit}
+		if deposit != 0 {
+			a.DepositAsset, a.DepositAmount = asset, u256(deposit)
+		}
+		return a
+	}
+	// at rebuilds a message for the vector's own input index, which nextIndex fixes only when
+	// custodyVector runs.
+	at := func(i uint32, asset codec.AssetID, amount uint64) func(idx uint64) codec.OutboxMessage {
+		return func(idx uint64) codec.OutboxMessage { return withdrawal(idx, i, asset, amount) }
+	}
+	effectsOf := func(claim uint64, ms ...func(idx uint64) codec.OutboxMessage) func(idx uint64) codec.ContractEffects {
+		return func(idx uint64) codec.ContractEffects {
+			var outbox []codec.OutboxMessage
+			for _, m := range ms {
+				outbox = append(outbox, m(idx))
+			}
+			return codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: outbox, ClaimedDeposit: u256(claim)}
+		}
+	}
+
+	custodyVector("CV-CUSTODY-1",
+		"a Deposit of 1000 in an asset the contract already holds 100 of, claiming 600 with no messages and no quota leaf: SUCCESS, the custody balance is credited to 700 and is the only StateDiff entry, and the refund of 400 is the only outbox message",
+		codec.StatusSuccess,
+		codec.DepositArgs{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, DepositAsset: testAsset(), DepositAmount: u256(1000)},
+		seedCustody(t, cid2, nil, balances(testAsset(), 100)), capsOfOne(), effectsOf(600))
+	custodyVector("CV-CUSTODY-2",
+		"a withdrawal of 400 from a custody balance of 1000: SUCCESS, the balance is debited to 600",
+		codec.StatusSuccess, callArgs(testAsset(), 0),
+		seedCustody(t, cid2, nil, balances(testAsset(), 1000)), capsOfOne(),
+		effectsOf(0, at(0, testAsset(), 400)))
+	custodyVector("CV-CUSTODY-3",
+		"500 deposited and claimed on top of a custody balance of 100, then a withdrawal of 600: SUCCESS, the balance falls to 0 and its leaf is deleted, with no refund",
+		codec.StatusSuccess, callArgs(testAsset(), 500),
+		seedCustody(t, cid2, nil, balances(testAsset(), 100)), capsOfOne(),
+		effectsOf(500, at(0, testAsset(), 600)))
+	custodyVector("CV-CUSTODY-4",
+		"as CV-CUSTODY-3 but withdrawing 601, one above the balance plus the claim: RUNTIME_FAULT at the metered gas, the full 500 refunded, and the custody leaf witnessed",
+		codec.StatusRuntimeFault, callArgs(testAsset(), 500),
+		seedCustody(t, cid2, nil, balances(testAsset(), 100)), capsOfOne(),
+		effectsOf(500, at(0, testAsset(), 601)))
+	custodyVector("CV-CUSTODY-5",
+		"only another contract holds a custody balance of the asset (1000) and the executing contract withdraws 1: RUNTIME_FAULT, the executing contract's custody leaf is witnessed and the other's is not",
+		codec.StatusRuntimeFault, callArgs(testAsset(), 0),
+		map[domain.Path][]byte{custodyPath(cid1, testAsset()): custodyLeaf(t, big.NewInt(1000))}, capsOfOne(),
+		effectsOf(0, at(0, testAsset(), 1)))
+	custodyVector("CV-CUSTODY-6",
+		"a claim of 400 with a withdrawal of 400 from an empty custody balance, 1000 deposited: SUCCESS, the balance stays 0 so StateDiff holds no custody entry, the leaf is still witnessed, and the refund of 600 follows the withdrawal at outbox_index 1",
+		codec.StatusSuccess, callArgs(testAsset(), 1000),
+		nil, capsOfOne(),
+		effectsOf(400, at(0, testAsset(), 400)))
+	custodyVector("CV-CUSTODY-9",
+		"custody balances of 10 in two assets and withdrawals of 11 in the lower asset and 1 in the other: RUNTIME_FAULT, and both custody leaves are witnessed, because step 4a reads every leaf before it checks any",
+		codec.StatusRuntimeFault, callArgs(lo, 0),
+		seedCustody(t, cid2, nil, balances(lo, 10, hi, 10)), capsOf(1000, lo, hi),
+		effectsOf(0, at(0, lo, 11), at(1, hi, 1)))
+	custodyVector("CV-CUSTODY-10",
+		"no custody balances, 1000 deposited in the lower asset with 600 claimed and a withdrawal of 1 in the other: RUNTIME_FAULT because the claim credits only the deposit asset, both custody leaves are witnessed and the full 1000 is refunded",
+		codec.StatusRuntimeFault, callArgs(lo, 1000),
+		nil, capsOf(1000, lo, hi),
+		effectsOf(600, at(0, hi, 1)))
+	{
+		idx := nextIndex()
+		blob := encodeEffects(t, codec.ContractEffects{
+			Version:          codec.ExecutionResultVersion,
+			GlobalInputIndex: idx,
+			StateDiff:        []codec.LocalStateDiffEntry{{LocalKey: []byte("c"), Value: []byte{0x01}}},
+			Outbox:           []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 101)},
+		})
+		v := row(idx, "CV-CUSTODY-11",
+			"a withdrawal of 101 from a custody balance of 100 at a plasma_limit that leaves nothing for the §10.4 effect charge: RUNTIME_FAULT from step 4a, not OUT_OF_GAS from step 6",
+			codec.StatusRuntimeFault)
+		v.Args = codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCostOf(t, blobModule(blob)) + module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B) + module.ResultBlobCost(len(blob))}
+		v.Module = blobModule(blob)
+		v.ExtraPreState = seedCustody(t, cid2, nil, balances(testAsset(), 100))
+		v.WithdrawalCaps = capsOfOne()
+		specs = append(specs, v)
+	}
+
+	// --- burns: CV-RELAY-3, CV-CUSTODY-7 and -8, CV-CAP-13.
+
+	burnVector := func(id, purpose string, status codec.Status, pre map[codec.AssetID]*big.Int, caps capTable, messages func(idx uint64) []codec.OutboxMessage) {
+		idx := nextIndex()
+		blob := encodeEffects(t, codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: messages(idx)})
+		v := row(idx, id, purpose, status)
+		v.Module = blobModule(blob)
+		v.ExtraPreState = seedCustody(t, cid2, nil, pre)
+		v.WithdrawalCaps = caps
+		specs = append(specs, v)
+	}
+	burnVector("CV-RELAY-3",
+		"a zero-amount contract burn is not relayable: RUNTIME_FAULT at step 2",
+		codec.StatusRuntimeFault, nil, capsOfOne(),
+		func(idx uint64) []codec.OutboxMessage { return []codec.OutboxMessage{burn(idx, 0, testAsset(), 0)} })
+	burnVector("CV-CUSTODY-7",
+		"a burn of 300 from a custody balance of 1000: SUCCESS, the burn is kept at its outbox index and the balance is debited to 700",
+		codec.StatusSuccess, balances(testAsset(), 1000), capsOfOne(),
+		func(idx uint64) []codec.OutboxMessage { return []codec.OutboxMessage{burn(idx, 0, testAsset(), 300)} })
+	burnVector("CV-CUSTODY-8",
+		"a withdrawal of 600 and a burn of 401 in one asset against a custody balance of 1000 and a cap of 2000: RUNTIME_FAULT from step 4a, because the two debits are summed, and the custody leaf is witnessed",
+		codec.StatusRuntimeFault, balances(testAsset(), 1000), capsOf(2000, testAsset()),
+		func(idx uint64) []codec.OutboxMessage {
+			return []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 600), burn(idx, 1, testAsset(), 401)}
+		})
+	burnVector("CV-CAP-13",
+		"a withdrawal and a burn in one asset count together toward its MaxBatchWithdrawal: 600 and 401 against a cap of 1000 and a custody balance of 2000 is RUNTIME_FAULT from step 5a",
+		codec.StatusRuntimeFault, balances(testAsset(), 2000), capsOfOne(),
+		func(idx uint64) []codec.OutboxMessage {
+			return []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 600), burn(idx, 1, testAsset(), 401)}
+		})
+
+	return specs
+}
+
+// stackModule returns the CV-STACK module: run, with runLocals i64
+// locals, calls f(31) and returns blob; f(n) holds 24,573 operands,
+// each computed at run time, across its call to f(n-1) and stops at
+// n = 0. run's frame is runLocals + 3 slots and each of f's 32
+// frames is 32,767.
+func stackModule(runLocals uint32, blob []byte) []byte {
+	runBody := []byte{0x41, 0x1F, 0x10, 0x01} // i32.const 31; call 1 (f)
+	runBody = append(runBody, returnBlobBody(blobOffset, len(blob))...)
+
+	fBody := bytes.Repeat([]byte{0x20, 0x00, 0xAD}, 24573) // local.get 0; i64.extend_i32_u
+	fBody = append(fBody, []byte{
+		0x20, 0x00, // local.get 0
+		0x04, 0x40, // if (void)
+		0x20, 0x00, // local.get 0
+		0x41, 0x01, // i32.const 1
+		0x6B,       // i32.sub
+		0x10, 0x01, // call 1 (f)
+		0x0B,       // end (if)
+		0x0C, 0x00, // br 0
+		0x0B, // end (function)
+	}...)
+
+	return buildWasmModule(wasmModuleSpec{
+		Types: []wasmFuncType{
+			{Params: []byte{0x7F, 0x7F}, Results: []byte{0x7E}}, // run: (i32,i32) -> i64
+			{Params: []byte{0x7F}},                              // f: (i32) -> ()
+		},
+		Funcs: []wasmFunc{
+			{TypeIdx: 0, Locals: localsDecl(runLocals, 0x7E), Body: runBody},
+			{TypeIdx: 1, Locals: localsDecl(8191, 0x7E), Body: fBody},
+		},
+		MemoryPages: 1,
+		Exports: []wasmExport{
+			{Name: "memory", Kind: 0x02, Index: 0},
+			{Name: "run", Kind: 0x00, Index: 0},
+		},
+		Data: []dataSeg{{offset: blobOffset, bytes: blob}},
+	})
+}
+
+// stackVectors returns the operand-stack bound vectors, drawing their
+// indices from nextIndex.
+func stackVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	var specs []vectorSpec
+	for _, r := range []struct {
+		id        string
+		runLocals uint32
+		status    codec.Status
+		purpose   string
+	}{
+		{
+			id:        "CV-STACK-1",
+			runLocals: 29,
+			status:    codec.StatusSuccess,
+			purpose:   "`run`, a frame of 32 slots, calls `f` 32 frames deep, each frame 32,767 slots with 24,573 computed operands live across its call: the live frames sum to exactly `MaxOperandStackValues` (2^20) slots and the call succeeds",
+		},
+		{
+			id:        "CV-STACK-2",
+			runLocals: 30,
+			status:    codec.StatusRuntimeFault,
+			purpose:   "as `CV-STACK-1` with one more local in `run`: the 32nd frame of `f` would bring the sum to 2^20 + 1 slots, so its entry faults before its entry charge",
+		},
+	} {
+		idx := nextIndex()
+		blob := segBlob(t, idx)
+		specs = append(specs, vectorSpec{
+			ID:         r.id,
+			Purpose:    r.purpose,
+			Shape:      "call",
+			BatchID:    2,
+			Ctx:        stdCtx(idx),
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
+			ContractID: cid2,
+			Module:     stackModule(r.runLocals, blob),
+			WantStatus: r.status,
+		})
+	}
+	return specs
+}
+
+// grammarVectors returns the vectors for the one ContractEffects
+// grammar, drawing their indices from nextIndex.
+func grammarVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	idx := nextIndex()
+	blob := encodeEffects(t, codec.ContractEffects{
+		Version:          codec.ExecutionResultVersion,
+		GlobalInputIndex: idx,
+		ReturnData:       append(bytes.Repeat([]byte{0xAB}, 48), make([]byte, 16)...),
+	})
+	return []vectorSpec{{
+		ID:         "CV-ROOTS-2",
+		Purpose:    "an honest blob with 64 bytes of `ReturnData` whose last 16 are zero, which also parses as a 9-field `ExecutionResult`, is decoded under the `ContractEffects` grammar alone: `SUCCESS`",
+		Shape:      "call",
+		BatchID:    2,
+		Ctx:        stdCtx(idx),
+		Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
+		ContractID: cid2,
+		Module:     blobModule(blob),
+		WantStatus: codec.StatusSuccess,
+	}}
+}
+
+// gasPathVectors returns the vectors whose gas depends on a loop
+// back-edge, a br_table surcharge, an else landing and a call_indirect
+// callee's entry charge, drawing their indices from nextIndex.
+func gasPathVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	var specs []vectorSpec
+	add := func(id, purpose string, build func(blob, body []byte) wasmModuleSpec, body []byte) {
+		idx := nextIndex()
+		blob := segBlob(t, idx)
+		full := append(append([]byte{}, body...), returnBlobBody(blobOffset, len(blob))...)
+		specs = append(specs, vectorSpec{
+			ID:         id,
+			Purpose:    purpose,
+			Shape:      "call",
+			BatchID:    2,
+			Ctx:        stdCtx(idx),
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
+			ContractID: cid2,
+			Module:     buildWasmModule(build(blob, full)),
+			WantStatus: codec.StatusSuccess,
+		})
+	}
+	plain := func(locals []byte) func(blob, body []byte) wasmModuleSpec {
+		return func(blob, body []byte) wasmModuleSpec {
+			return runModuleSpec(nil, 1, locals, body, []dataSeg{{offset: blobOffset, bytes: blob}})
+		}
+	}
+
+	add("CV-SEG-LOOP-1", "a loop whose `br_if` back-edge is taken twice charges the loop body's segment three times; with `run`'s one declared local, the executed path costs 26 gas of opcode and entry charges",
+		plain(localsDecl(1, 0x7F)),
+		[]byte{0x41, 0x03, 0x21, 0x02, 0x03, 0x40, 0x20, 0x02, 0x41, 0x01, 0x6B, 0x22, 0x02, 0x0D, 0x00, 0x0B})
+	add("CV-SEG-BRTABLE-1", "a `br_table` with two labels and a default, branching to the middle block, costs its base 2 plus 1 for each label and the default, 5; the executed path costs 14 gas of opcode charges",
+		plain([]byte{0x00}),
+		[]byte{0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x41, 0x01, 0x0E, 0x02, 0x00, 0x01, 0x02, 0x0B, 0x01, 0x0B, 0x01, 0x01, 0x0B})
+	add("CV-SEG-ELSE-1", "a true `if` pays the `else` its arm falls into and lands after `end` without paying it; a false `if` lands after `else` and pays its arm's `end`; the executed path costs 10 gas of opcode charges",
+		plain([]byte{0x00}),
+		[]byte{0x41, 0x01, 0x04, 0x40, 0x01, 0x05, 0x01, 0x01, 0x0B, 0x41, 0x00, 0x04, 0x40, 0x01, 0x01, 0x05, 0x01, 0x0B})
+	add("CV-SEG-INDIRECT-1", "two `call_indirect`s, 79 each, to a `() -> ()` function declaring 3 `i64` locals each pay that function's entry charge of 6; the executed path costs 178 gas of opcode and entry charges",
+		func(blob, body []byte) wasmModuleSpec {
+			s := runModuleSpec(nil, 1, []byte{0x00}, body, []dataSeg{{offset: blobOffset, bytes: blob}})
+			s.Types = append(s.Types, wasmFuncType{})
+			s.Funcs = append(s.Funcs, wasmFunc{TypeIdx: 1, Locals: localsDecl(3, 0x7E), Body: []byte{0x01, 0x0B}})
+			s.TableMin = 1
+			s.Elements = []wasmElem{{Offset: 0, Funcs: []uint32{1}}}
+			return s
+		},
+		[]byte{0x41, 0x00, 0x11, 0x01, 0x00, 0x41, 0x00, 0x11, 0x01, 0x00})
 	return specs
 }

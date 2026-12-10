@@ -777,95 +777,103 @@ func TestExecutionResultTrailingBytes(t *testing.T) {
 	}
 }
 
-// TestRootsPresentPinned constructs a 122-byte blob that decodes both as a valid
-// ExecutionResult and, via a different four-field split of the same 80 bytes between
-// preStateRoot/postStateRoot and the four zero list-count prefixes, as a valid
-// ContractEffects. DecodeContractEffects on it MUST return exactly ErrRootsPresent.
-func TestRootsPresentPinned(t *testing.T) {
-	// ExecutionResult reading:
-	//   version(2) globalInputIndex(8) preStateRoot(32) postStateRoot(32)
-	//   stateDiffCount(4)=0 eventCount(4)=0 outboxCount(4)=0 returnDataLen(4)=0
-	//   claimedDeposit(32)
-	// Total = 2+8+32+32+4+4+4+4+32 = 122 bytes.
-	//
-	// The 80 bytes spanning preStateRoot||postStateRoot||four-zero-prefixes are chosen so a
-	// ContractEffects reading of the SAME bytes sees:
-	//   stateDiffCount(4)=1, one local entry {keyLen(4)=4,key(4),valueLen(4)=0} = 16 bytes,
-	//   eventCount(4)=0, outboxCount(4)=0, returnDataLen(4)=52 (covers the remaining bytes).
-	// 4 (count=1) + 16 (entry) + 4 (eventCount) + 4 (outboxCount) + 4 (returnDataLen) = 32
-	// bytes, leaving 80-32 = 48 bytes to be absorbed as part of returnData's 52 declared
-	// bytes together with the trailing claimed_deposit's leading 4 bytes... instead, we
-	// build the 80 bytes directly rather than reason about the split twice.
-	buf := &writer{}
-	buf.u16(ExecutionResultVersion) // executionresult_version / version, shared field
-	buf.u64(42)                     // globalInputIndex, shared field
+// TestContractEffectsOneGrammar pins that DecodeContractEffects and
+// Encode use the 7-field grammar alone: a blob that also parses as a
+// 9-field ExecutionResult is a valid ContractEffects.
+func TestContractEffectsOneGrammar(t *testing.T) {
+	cfg := Phase1RuntimeConfig()
 
-	// The 80-byte region: for the ExecutionResult reading this is preStateRoot(32) +
-	// postStateRoot(32) + four zero u32 prefixes (16), i.e. an empty StateDiff/Events/
-	// Outbox/ReturnData. For the ContractEffects reading, the SAME 80 bytes are
-	// stateDiffCount(4)=1 + one entry (keyLen=4,key=4 bytes,valueLen=0 => 12 bytes, so
-	// count+entry=16) + eventCount(4)=0 + outboxCount(4)=0 + returnDataLen(4)=52, followed
-	// by 52 bytes of return-data payload — 16+4+4+4+52 = 80.
-	region := &writer{}
-	region.u32(1)                              // ContractEffects: stateDiffCount = 1
-	region.u32(4)                              // local key length = 4
-	region.raw([]byte{0xAA, 0xBB, 0xCC, 0xDD}) // local key bytes
-	region.u32(0)                              // value length = 0 (present-empty)
-	region.u32(0)                              // ContractEffects: eventCount = 0
-	region.u32(0)                              // ContractEffects: outboxCount = 0
-	region.u32(52)                             // ContractEffects: returnDataLen = 52
-	if len(region.buf) != 28 {
-		t.Fatalf("region header is %d bytes, want 28", len(region.buf))
-	}
-	region.raw(make([]byte, 52)) // the 52 bytes of returnData payload
-	if len(region.buf) != 80 {
-		t.Fatalf("region is %d bytes, want 80", len(region.buf))
+	// The ExecutionResult reading of the 80 bytes after the version and
+	// index is preStateRoot, postStateRoot and four zero list counts.
+	// The ContractEffects reading is one present-empty StateDiff entry
+	// with key AA BB CC DD, empty event and outbox lists, and a
+	// 52-byte ReturnData.
+	pinned := &writer{}
+	pinned.u16(ExecutionResultVersion)
+	pinned.u64(42)
+	pinned.u32(1)
+	pinned.u32(4)
+	pinned.raw([]byte{0xAA, 0xBB, 0xCC, 0xDD})
+	pinned.u32(0)
+	pinned.u32(0)
+	pinned.u32(0)
+	pinned.u32(52)
+	pinned.raw(make([]byte, 52))
+	pinned.raw(make([]byte, 32))
+	if len(pinned.buf) != 122 {
+		t.Fatalf("constructed blob is %d bytes, want 122", len(pinned.buf))
 	}
 
-	buf.raw(region.buf)       // preStateRoot || postStateRoot || four zero prefixes (ER view)
-	buf.raw(make([]byte, 32)) // claimed_deposit = 0, shared tail field
-
-	if len(buf.buf) != 122 {
-		t.Fatalf("constructed blob is %d bytes, want 122", len(buf.buf))
+	// 48 bytes of 0xAB then 16 zero bytes of ReturnData: the zero tail
+	// reads as the ExecutionResult's four zero list counts.
+	zeroTail := ContractEffects{
+		Version:          ExecutionResultVersion,
+		GlobalInputIndex: 42,
+		ReturnData:       append(bytes.Repeat([]byte{0xAB}, 48), make([]byte, 16)...),
 	}
-
-	// Sanity: it is a valid ExecutionResult.
-	if _, err := DecodeExecutionResult(buf.buf, Phase1RuntimeConfig()); err != nil {
-		t.Fatalf("sanity DecodeExecutionResult: %v", err)
-	}
-
-	// Pinned assertion: DecodeContractEffects rejects it with exactly ErrRootsPresent.
-	if _, err := DecodeContractEffects(buf.buf, Phase1RuntimeConfig()); !errors.Is(err, ErrRootsPresent) {
-		t.Fatalf("got %v, want ErrRootsPresent", err)
-	}
-
-	// An ordinary ExecutionResult fed to DecodeContractEffects (this exact blob, since it IS
-	// an ordinary ExecutionResult) must be rejected — any error is acceptable there; this
-	// asserts the stronger, pinned case above. Now check the reverse: a genuinely ordinary
-	// ExecutionResult encoding (with a non-degenerate shape) still gets rejected by
-	// DecodeContractEffects with some error.
-	ordinary := sampleExecutionResult(0)
-	ob, err := ordinary.Encode(Phase1RuntimeConfig())
+	zeroTailBytes, err := zeroTail.Encode(cfg)
 	if err != nil {
-		t.Fatalf("Encode ordinary: %v", err)
-	}
-	if _, err := DecodeContractEffects(ob, Phase1RuntimeConfig()); err == nil {
-		t.Fatalf("expected DecodeContractEffects to reject an ordinary ExecutionResult encoding")
+		t.Fatalf("Encode zero-tail blob: %v", err)
 	}
 
-	// ContractEffects.Encode on the struct decoded from the crafted blob's ContractEffects
-	// reading must also return ErrRootsPresent.
-	r := newReader(buf.buf)
-	crafted, err := decodeContractEffectsBody(r, Phase1RuntimeConfig())
-	if err != nil {
-		t.Fatalf("decodeContractEffectsBody on crafted blob: %v", err)
+	// ReturnData of MaxReturnData+65 bytes: the ExecutionResult reading
+	// carries MaxReturnData+1 bytes of ReturnData, which
+	// DecodeExecutionResult refuses.
+	const m = MaxReturnData + 1
+	over := &writer{}
+	over.u16(ExecutionResultVersion)
+	over.u64(42)
+	over.raw(make([]byte, 12))
+	over.u32(64 + m)
+	over.raw(make([]byte, 48))
+	over.u32(0)
+	over.u32(0)
+	over.u32(0)
+	over.u32(m)
+	over.raw(make([]byte, m))
+	over.raw(make([]byte, 32))
+
+	rows := []struct {
+		name           string
+		blob           []byte
+		alsoExecResult bool
+	}{
+		{"present-empty state diff entry", pinned.buf, true},
+		{"return data with a zero tail", zeroTailBytes, true},
+		{"return data above MaxReturnData", over.buf, false},
 	}
-	if err := r.end(); err != nil {
-		t.Fatalf("crafted blob ContractEffects reading did not consume exactly: %v", err)
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			_, erErr := DecodeExecutionResult(tc.blob, cfg)
+			if tc.alsoExecResult && erErr != nil {
+				t.Fatalf("DecodeExecutionResult: %v", erErr)
+			}
+			if !tc.alsoExecResult && !errors.Is(erErr, ErrLimitExceeded) {
+				t.Fatalf("DecodeExecutionResult: got %v, want ErrLimitExceeded", erErr)
+			}
+			c, err := DecodeContractEffects(tc.blob, cfg)
+			if err != nil {
+				t.Fatalf("DecodeContractEffects: %v", err)
+			}
+			enc, err := c.Encode(cfg)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			if !bytes.Equal(enc, tc.blob) {
+				t.Fatalf("re-encoding differs from the blob")
+			}
+		})
 	}
-	if _, err := crafted.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrRootsPresent) {
-		t.Fatalf("ContractEffects.Encode on crafted struct: got %v, want ErrRootsPresent", err)
-	}
+
+	t.Run("an execution result with non-zero roots still fails", func(t *testing.T) {
+		ob, err := sampleExecutionResult(0).Encode(cfg)
+		if err != nil {
+			t.Fatalf("Encode ordinary: %v", err)
+		}
+		if _, err := DecodeContractEffects(ob, cfg); err == nil {
+			t.Fatalf("expected DecodeContractEffects to reject an ExecutionResult encoding")
+		}
+	})
 }
 
 func TestExecutionResultReturnDataBound(t *testing.T) {
@@ -908,41 +916,4 @@ func TestExecutionResultReturnDataBound(t *testing.T) {
 			t.Fatalf("ReturnData = %d bytes, want %d", len(out.ReturnData), len(in.ReturnData))
 		}
 	})
-}
-
-// TestRootsPresentProbeUnbounded builds a blob whose 9-field ExecutionResult reading carries
-// MaxReturnData+1 bytes of ReturnData. DecodeExecutionResult rejects it, yet both
-// ContractEffects entry points still treat it as roots-present.
-func TestRootsPresentProbeUnbounded(t *testing.T) {
-	const m = MaxReturnData + 1
-	buf := &writer{}
-	buf.u16(ExecutionResultVersion)
-	buf.u64(42)
-	// 64-byte region: ContractEffects sees three zero counts and returnDataLen = 64 + m.
-	buf.raw(make([]byte, 12))
-	buf.u32(64 + m)
-	buf.raw(make([]byte, 48))
-	// ExecutionResult sees the region as the two roots, then its own counts and ReturnData.
-	buf.u32(0)
-	buf.u32(0)
-	buf.u32(0)
-	buf.u32(m)
-	buf.raw(make([]byte, m))
-	buf.raw(make([]byte, 32))
-
-	if _, err := DecodeExecutionResult(buf.buf, Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
-		t.Fatalf("DecodeExecutionResult: got %v, want ErrLimitExceeded", err)
-	}
-	if _, err := DecodeContractEffects(buf.buf, Phase1RuntimeConfig()); !errors.Is(err, ErrRootsPresent) {
-		t.Fatalf("DecodeContractEffects: got %v, want ErrRootsPresent", err)
-	}
-
-	eff := ContractEffects{
-		Version:          ExecutionResultVersion,
-		GlobalInputIndex: 42,
-		ReturnData:       buf.buf[10+16 : len(buf.buf)-32],
-	}
-	if _, err := eff.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrRootsPresent) {
-		t.Fatalf("ContractEffects.Encode: got %v, want ErrRootsPresent", err)
-	}
 }

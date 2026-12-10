@@ -206,6 +206,13 @@ func mustParseGasTable(raw []byte) gasTable {
 		}
 	}
 
+	if t.MemoryModel.MemoryGrowPerPage != t.Surcharges.MemoryGrow.PerPage {
+		panic(fmt.Sprintf("module: gas table memory_model.memory_grow_per_page = %d, surcharges[memory.grow].per_page = %d", t.MemoryModel.MemoryGrowPerPage, t.Surcharges.MemoryGrow.PerPage))
+	}
+	if growCost, ok := t.opcodeCosts[0x40]; !ok || growCost != t.MemoryModel.MemoryGrowBase {
+		panic(fmt.Sprintf("module: gas table memory_model.memory_grow_base = %d, memory.grow opcode cost = %d", t.MemoryModel.MemoryGrowBase, growCost))
+	}
+
 	return t
 }
 

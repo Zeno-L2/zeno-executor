@@ -227,18 +227,22 @@ func TestSessionCallResult(t *testing.T) {
 		t.Fatalf("setStorage = %s", got)
 	}
 
-	res := exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","deposit":{"asset":%q,"amount":"1000"}}`, senderHex, id, zeroHash))
+	res := exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","deposit":{"asset":%q,"amount":"1000"}}`, senderHex, id, testAssetHex()))
 	gas := decode(t, res)["receipt"].(map[string]any)["gasUsed"].(float64)
 
 	leaf := keys.Derive(id, []byte("k"))
 	quota := keys.Derive(id, keys.Quota)
 	quotaLeaf := make([]byte, 16)
 	binary.BigEndian.PutUint64(quotaLeaf[:8], 4096)
+	// 400 claimed less the 7 withdrawn leaves a custody balance of 393 (0x0189).
+	custody := make([]byte, 32)
+	custody[30], custody[31] = 0x01, 0x89
 	diff := []struct {
 		path  types.Hash
 		value string
 	}{
 		{types.Hash(leaf), "null"},
+		{types.Hash(keys.Derive(id, append([]byte{0x00, 0x06}, asset[:]...))), fmt.Sprintf("%q", hex.EncodeToString(custody))},
 		{types.Hash(quota), fmt.Sprintf("%q", hex.EncodeToString(quotaLeaf))},
 	}
 	sort.Slice(diff, func(i, j int) bool { return bytes.Compare(diff[i].path[:], diff[j].path[:]) < 0 })
@@ -253,7 +257,7 @@ func TestSessionCallResult(t *testing.T) {
 		`"stateDiff":[%s],"claimedDeposit":"400"}}`,
 		uint64(gas), id, chk.InstrumentedCodeHash, id, topic,
 		id, mustAddr(t, recipientHex), testAssetHex(),
-		zeroHash, senderAddr, zeroHash,
+		zeroHash, senderAddr, testAssetHex(),
 		strings.Join(diffJSON, ","))
 	if res != want {
 		t.Fatalf("call result\n got %s\nwant %s", res, want)
@@ -261,6 +265,58 @@ func TestSessionCallResult(t *testing.T) {
 
 	if got := exec(t, s, fmt.Sprintf(`{"op":"getStorage","contractId":%q,"localKey":"6b"}`, id)); got != `{"ok":true,"value":null}` {
 		t.Fatalf("getStorage after delete = %s", got)
+	}
+}
+
+// TestSessionCallBurn checks the call result of a contract that burns
+// part of its claimed deposit: the outbox renders the burn as L1_BURN
+// with no recipient, and the custody leaf holds the rest.
+func TestSessionCallBurn(t *testing.T) {
+	var idx [8]byte
+	binary.BigEndian.PutUint64(idx[:], 1)
+	chain := keys.ChainID("testnet")
+	id := sha3(senderAddr[:], idx[:], chain[:])
+
+	asset := testAsset()
+	blob, err := codec.ContractEffects{
+		Version:          codec.ExecutionResultVersion,
+		GlobalInputIndex: 2,
+		Outbox: []codec.OutboxMessage{{
+			SourceContract: id,
+			InputIndex:     2,
+			OutboxIndex:    0,
+			Target:         codec.L1Burn{Asset: asset, Amount: u256Of(200)},
+		}},
+		ClaimedDeposit: u256Of(300),
+	}.Encode(codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("encode effects: %v", err)
+	}
+
+	s := newSession(t)
+	if got := status(t, exec(t, s, deployLine(effectsModule(blob)))); got != "SUCCESS" {
+		t.Fatalf("deploy status = %s", got)
+	}
+	res := exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","deposit":{"asset":%q,"amount":"300"}}`, senderHex, id, testAssetHex()))
+	m := decode(t, res)
+	receipt, ok := m["receipt"].(map[string]any)
+	if !ok || receipt["status"] != "SUCCESS" {
+		t.Fatalf("call result = %s, want a SUCCESS receipt", res)
+	}
+	outbox, _ := receipt["outbox"].([]any)
+	if len(outbox) != 1 {
+		t.Fatalf("outbox = %v, want exactly the burn", outbox)
+	}
+	msg := outbox[0].(map[string]any)
+	if msg["kind"] != "L1_BURN" || msg["assetId"] != testAssetHex() || msg["amount"] != "200" || msg["recipient"] != nil || msg["sourceContract"] != id.String() {
+		t.Fatalf("burn message = %v, want an L1_BURN of 200 with no recipient from %s", msg, id)
+	}
+	diff, _ := receipt["stateDiff"].([]any)
+	custody := make([]byte, 32)
+	custody[31] = 100
+	wantLeaf := hex.EncodeToString(custody)
+	if len(diff) != 1 || diff[0].(map[string]any)["value"] != wantLeaf {
+		t.Fatalf("stateDiff = %v, want the custody leaf of 100 alone", diff)
 	}
 }
 

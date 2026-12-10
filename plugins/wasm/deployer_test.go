@@ -2,6 +2,9 @@ package wasm
 
 import (
 	"bytes"
+	"errors"
+	"io/fs"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -31,6 +34,7 @@ func chunkedDeployer(ctx domain.InputContext, call codec.DeployerCall) Input {
 		PlasmaLimit:    10_000_000,
 		PayloadHash:    hashOf(crypto.Hash(payload)),
 		TotalSize:      uint64(len(payload)),
+		ChunksHash:     codec.PayloadChunksHash(payload),
 	}}
 }
 
@@ -362,11 +366,31 @@ func TestDeployerChunkedPayloadMismatch(t *testing.T) {
 		wantNoRead(t, state)
 	})
 
+	t.Run("bytes that are not the accepted chunks halt before any read", func(t *testing.T) {
+		p := newTestPlugin(t)
+		in := chunkedDeployer(ctx, call)
+		source := append([]byte(nil), in.Ctx.SourceData...)
+		source[len(source)-1] ^= 1
+		in.Ctx.SourceData = source
+		state := &mapState{values: map[domain.Path][]byte{}}
+		eff, err := p.Apply(state, in)
+		if !errors.Is(err, ErrChunksHashMismatch) {
+			t.Fatalf("Apply error = %v, want ErrChunksHashMismatch", err)
+		}
+		if !reflect.DeepEqual(eff, domain.Effects{}) {
+			t.Fatalf("Effects = %+v, want none", eff)
+		}
+		wantNoRead(t, state)
+		if hasAssembled(p, CodeHash(raw)) {
+			t.Fatal("module stored")
+		}
+	})
+
 	t.Run("mismatch to a deployed contract keeps its code hash", func(t *testing.T) {
 		p, f := chunkedFixture(t)
 		payload := []byte("payload")
 		in := Input{Ctx: deployerCtx(payload), Args: codec.ChunkedInputFinalizeArgs{
-			TargetContract: f.contractID, PlasmaLimit: 10_000_000, PayloadHash: types.Hash{1}, TotalSize: uint64(len(payload)),
+			TargetContract: f.contractID, PlasmaLimit: 10_000_000, PayloadHash: types.Hash{1}, TotalSize: uint64(len(payload)), ChunksHash: codec.PayloadChunksHash(payload),
 		}}
 		eff := applyDeployerInput(t, p, f.state(), in)
 		assertRejected(t, eff)
@@ -444,5 +468,99 @@ func TestDeployerGasUsedIsZeroWhateverPlasmaLimit(t *testing.T) {
 		if eff.Status != codec.StatusSuccess || eff.GasUsed != 0 {
 			t.Fatalf("limit %d: Status/GasUsed = %v/%d, want SUCCESS/0", limit, eff.Status, eff.GasUsed)
 		}
+	}
+}
+
+// dirListing returns the relative path and size of every file under
+// dir.
+func dirListing(t *testing.T, dir string) map[string]int64 {
+	t.Helper()
+	out := make(map[string]int64)
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		out[rel] = info.Size()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", dir, err)
+	}
+	return out
+}
+
+func TestDeployIgnoresCodeStoreHistory(t *testing.T) {
+	deploy := func(owner types.Address) codec.DeployerCall {
+		metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyOwnerUpgradeable, Owner: owner}.Encode()
+		return codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: deployerRaw()}
+	}
+	in := chunkedDeployer(deployerCtx(nil), deploy(types.Address{0x0A}))
+	want := applyDeployerInput(t, newTestPlugin(t), &mapState{}, in)
+	if want.Status != codec.StatusSuccess {
+		t.Fatalf("reference deploy: status %v, want SUCCESS", want.Status)
+	}
+
+	dir := t.TempDir()
+	p := newPluginAt(t, dir)
+
+	// Inputs a reorg retracts, or that fail, leave nothing a later
+	// deploy of the same module reads.
+	otherOwner := chunkedDeployer(deployerCtx(nil), deploy(types.Address{0x0B}))
+	if eff := applyDeployerInput(t, p, &mapState{}, otherOwner); eff.Status != codec.StatusSuccess {
+		t.Fatalf("deploy with another owner: status %v, want SUCCESS", eff.Status)
+	}
+	badMetadata := deploy(types.Address{0x0A})
+	badMetadata.Metadata = []byte{0x00}
+	if eff := applyDeployerInput(t, p, &mapState{}, chunkedDeployer(deployerCtx(nil), badMetadata)); eff.Status != codec.StatusValidationFailed {
+		t.Fatalf("deploy with bad metadata: status %v, want VALIDATION_FAILED", eff.Status)
+	}
+	wrongSize := in
+	args := in.Args.(codec.ChunkedInputFinalizeArgs)
+	args.TotalSize++
+	wrongSize.Args = args
+	if eff := applyDeployerInput(t, p, &mapState{}, wrongSize); eff.Status != codec.StatusValidationFailed {
+		t.Fatalf("deploy with a wrong total size: status %v, want VALIDATION_FAILED", eff.Status)
+	}
+
+	if got := applyDeployerInput(t, p, &mapState{}, in); !reflect.DeepEqual(got, want) {
+		t.Fatalf("deploy after that history:\n got %+v\nwant %+v", got, want)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// DecodeInput writes nothing, and the decoded input applies to the
+	// same effects.
+	p = newPluginAt(t, dir)
+	t.Cleanup(func() { _ = p.Close() })
+	before := dirListing(t, dir)
+	payload, err := codec.Input{SourceAccountBlockHash: types.Hash{1}, Args: in.Args}.Encode(codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("encode input: %v", err)
+	}
+	decoded, err := p.DecodeInput(in.Ctx, payload)
+	if err != nil {
+		t.Fatalf("DecodeInput: %v", err)
+	}
+	if after := dirListing(t, dir); !reflect.DeepEqual(after, before) {
+		t.Fatalf("DecodeInput changed the code store:\nbefore %v\nafter  %v", before, after)
+	}
+	got, err := p.Apply(&mapState{}, decoded)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("apply of the decoded input:\n got %+v\nwant %+v", got, want)
 	}
 }

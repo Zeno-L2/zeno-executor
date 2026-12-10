@@ -649,16 +649,19 @@ func TestCommitmentPassesSettlementValidation(t *testing.T) {
 		t.Errorf("full-width feeTotal: %v", err)
 	}
 
-	height := c
-	height.SubmittedAtHeight = 12345
-	if err := settlementValidates(t, height); !errors.Is(err, constants.ErrForbiddenParam) {
-		t.Errorf("non-zero submittedAtHeight: got %v, want ErrForbiddenParam", err)
-	}
-
 	enc, err := c.Encode()
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
+
+	// The codec refuses a non-zero submittedAtHeight, so the bytes are
+	// patched at the field's offset.
+	height := append([]byte(nil), enc...)
+	copy(height[215:223], []byte{0, 0, 0, 0, 0, 0, 0x30, 0x39})
+	if err := validateSubmit(t, height, c.ExecutorID); !errors.Is(err, constants.ErrForbiddenParam) {
+		t.Errorf("non-zero submittedAtHeight: got %v, want ErrForbiddenParam", err)
+	}
+
 	var other types.Address
 	other[0] = 0x01
 	if err := validateSubmit(t, enc, other); !errors.Is(err, constants.ErrPermissionDenied) {

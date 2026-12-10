@@ -37,18 +37,29 @@ func init() {
 // --- fixtures ---
 
 // payloadDomain is scriptDomain-like (runtime/runtime_test.go:31-49), but writes the input's
-// payload as its leaf value, so every state root depends on the payload bytes.
+// payload as its leaf value, so every state root depends on the payload bytes. It claims the
+// whole deposit, so it owes no refund.
 type payloadDomain struct{}
 
 type payloadInput struct {
 	idx     uint64
 	payload []byte
+	deposit codec.U256
 }
 
 func (payloadDomain) Genesis() domain.StateInit { return domain.StateInit{} }
 
 func (payloadDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.Input, error) {
-	return payloadInput{idx: ctx.GlobalInputIndex, payload: append([]byte(nil), payload...)}, nil
+	in := payloadInput{idx: ctx.GlobalInputIndex, payload: append([]byte(nil), payload...)}
+	if decoded, err := codec.DecodeInput(payload, ctx.RuntimeConfig); err == nil {
+		switch a := decoded.Args.(type) {
+		case codec.CallL2Args:
+			in.deposit = a.DepositAmount
+		case codec.DepositArgs:
+			in.deposit = a.DepositAmount
+		}
+	}
+	return in, nil
 }
 
 func (payloadDomain) Apply(_ domain.StateAccess, in domain.Input) (domain.Effects, error) {
@@ -56,8 +67,9 @@ func (payloadDomain) Apply(_ domain.StateAccess, in domain.Input) (domain.Effect
 	var path trie.Path
 	binary.BigEndian.PutUint64(path[:8], p.idx)
 	return domain.Effects{
-		Status:    codec.StatusSuccess,
-		StateDiff: []domain.StateDiffEntry{{Path: path, Value: p.payload}},
+		Status:         codec.StatusSuccess,
+		ClaimedDeposit: p.deposit,
+		StateDiff:      []domain.StateDiffEntry{{Path: path, Value: p.payload}},
 	}, nil
 }
 

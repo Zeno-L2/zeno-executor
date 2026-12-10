@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -336,6 +337,106 @@ func TestWithdrawalStoreRemove(t *testing.T) {
 	}
 }
 
+// allocDuring returns the bytes f allocates, after a collection.
+func allocDuring(f func()) uint64 {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// TestWithdrawalStoreBoundsDecodeMemory opens a file of the largest
+// size the store reads, whose withdrawals array holds as many empty
+// elements as fit. The decode refuses it at the entry count, so the
+// memory it allocates is bounded by that count and not by the file.
+func TestWithdrawalStoreBoundsDecodeMemory(t *testing.T) {
+	empty, err := json.Marshal(storedFile{Version: withdrawalStoreVersion, StoredBatch: StoredBatch{DomainID: 1, BatchID: 7, Withdrawals: []StoredWithdrawal{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := bytes.Index(empty, []byte("[]"))
+	if at < 0 {
+		t.Fatalf("no empty array in %s", empty)
+	}
+
+	for _, element := range []string{"null", "{}"} {
+		t.Run(element, func(t *testing.T) {
+			n := (maxWithdrawalFileSize - len(empty) + 1) / (len(element) + 1)
+			data := append(slices.Clone(empty[:at+1]), []byte(strings.Repeat(element+",", n-1)+element)...)
+			data = append(data, empty[at+1:]...)
+			if len(data) > maxWithdrawalFileSize || len(data) < maxWithdrawalFileSize-64 {
+				t.Fatalf("file is %d bytes, want within 64 of %d", len(data), maxWithdrawalFileSize)
+			}
+
+			dir := filepath.Join(t.TempDir(), "withdrawals")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "7.json")
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			data = nil
+
+			var openErr error
+			alloc := allocDuring(func() { _, openErr = openWithdrawalStore(dir, 1) })
+			t.Logf("open allocated %d bytes", alloc)
+			if openErr == nil || !strings.Contains(openErr.Error(), path) || !strings.Contains(openErr.Error(), "damaged") {
+				t.Fatalf("open = %v, want a damaged-file error naming %s", openErr, path)
+			}
+			if errors.Is(openErr, recovery.ErrTooLarge) {
+				t.Fatalf("open = %v, want an error from the entry count, not the file size", openErr)
+			}
+			if alloc >= 128<<20 {
+				t.Fatalf("open allocated %d bytes, want under 128 MiB", alloc)
+			}
+		})
+	}
+}
+
+// TestDecodeStoredFile pins the file grammar decodeStoredFile reads:
+// any key order, a null or empty withdrawals list, at most
+// ipc.MaxHandOffWithdrawals entries, exact key names and nothing after
+// the object.
+func TestDecodeStoredFile(t *testing.T) {
+	const head = `{"version":1,"domainId":2,"batchId":3,"verified":true,"outboxRoot":"` + "0000000000000000000000000000000000000000000000000000000000000000" + `"`
+	entries := func(n int) string { return "[" + strings.TrimSuffix(strings.Repeat("{},", n), ",") + "]" }
+
+	for _, tc := range []struct {
+		name    string
+		data    string
+		entries int
+		wantErr bool
+	}{
+		{"null withdrawals", head + `,"withdrawals":null}`, 0, false},
+		{"empty withdrawals", head + `,"withdrawals":[]}`, 0, false},
+		{"no withdrawals key", head + `}`, 0, false},
+		{"withdrawals first", `{"withdrawals":[{}],` + head[1:] + `}`, 1, false},
+		{"the largest list", head + `,"withdrawals":` + entries(ipc.MaxHandOffWithdrawals) + `}`, ipc.MaxHandOffWithdrawals, false},
+		{"one entry past the largest list", head + `,"withdrawals":` + entries(ipc.MaxHandOffWithdrawals+1) + `}`, 0, true},
+		{"one null past the largest list", head + `,"withdrawals":[` + strings.TrimSuffix(strings.Repeat("null,", ipc.MaxHandOffWithdrawals+1), ",") + `]}`, 0, true},
+		{"key in another case", `{"Version":1}`, 0, true},
+		{"version of the wrong type", `{"version":"1"}`, 0, true},
+		{"withdrawals a string", head + `,"withdrawals":"x"}`, 0, true},
+		{"object not closed", head, 0, true},
+		{"not an object", `[]`, 0, true},
+		{"empty file", ``, 0, true},
+		{"garbage after the object", head + `}x`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := decodeStoredFile([]byte(tc.data))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("decodeStoredFile err = %v, want error %v", err, tc.wantErr)
+			}
+			if err == nil && len(f.Withdrawals) != tc.entries {
+				t.Fatalf("decoded %d withdrawals, want %d", len(f.Withdrawals), tc.entries)
+			}
+		})
+	}
+}
+
 func TestWithdrawalStoreDamage(t *testing.T) {
 	good := sampleBatch(t, 1, 7)
 	marshal := func(version uint32, b StoredBatch) []byte {
@@ -396,6 +497,10 @@ func TestWithdrawalStoreDamage(t *testing.T) {
 		{"unverified non-zero root", mutate(func(b *StoredBatch) { b.Verified = false })},
 		{"unverified proof count 33", unverified(func(b *StoredBatch) { b.Withdrawals[0].Proof = proofWith(33, 0) })},
 		{"unverified side byte 2", unverified(func(b *StoredBatch) { b.Withdrawals[0].Proof = proofWith(1, 2) })},
+		{"unknown key", append(slices.Clone(valid[:len(valid)-1]), []byte(`,"extra":1}`)...)},
+		{"repeated key", append([]byte(`{"batchId":7,`), valid[1:]...)},
+		{"data after the object", append(slices.Clone(valid), []byte(" {}")...)},
+		{"withdrawals not an array", append(slices.Clone(valid[:bytes.Index(valid, []byte(`"withdrawals":`))]), []byte(`"withdrawals":{}}`)...)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

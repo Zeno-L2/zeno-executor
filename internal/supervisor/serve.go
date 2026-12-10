@@ -1003,9 +1003,6 @@ func checkCommitment(c codec.BatchCommitment, w WorkerConfig, executor types.Add
 	if c.ExecutorID != executor {
 		return fmt.Errorf("%w: commitment executorId %s, want %s", ErrMalformed, c.ExecutorID, executor)
 	}
-	if c.SubmittedAtHeight != 0 {
-		return fmt.Errorf("%w: commitment submittedAtHeight %d, want 0", ErrMalformed, c.SubmittedAtHeight)
-	}
 	return nil
 }
 

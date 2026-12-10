@@ -9,15 +9,17 @@ import (
 )
 
 // TestInstrumentedSizeBoundary pins the instrumented-size limit that CV-INSTR-SIZE-1 relies on:
-// a run body of n `return`s instruments to 7 bytes each, 149,763 of them land exactly on
-// MaxInstrumentedCodeSize, one more exceeds it, and the vector's count exceeds it while the raw
-// module stays under MaxCodeSize.
+// a run body of n `return`s instruments to 9 bytes each. With k `nop`s after the leading
+// `i64.const 0`, the instrumented module is 9n + 271 + k bytes. No count of `return`s alone lands
+// on MaxInstrumentedCodeSize, since 1,048,576 - 271 is not a multiple of 9, so k = 3 and
+// n = 116,478 land exactly on it. One more `return` exceeds it, and the vector's count exceeds it
+// while the raw module stays under MaxCodeSize.
 func TestInstrumentedSizeBoundary(t *testing.T) {
 	build := func(n int) []byte {
-		body := append([]byte{0x42, 0x00}, bytes.Repeat([]byte{0x0F}, n)...)
+		body := append([]byte{0x42, 0x00, 0x01, 0x01, 0x01}, bytes.Repeat([]byte{0x0F}, n)...)
 		return buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, append(body, 0x0B), nil))
 	}
-	const atCap = 149_763
+	const atCap = 116_478
 
 	for _, tc := range []struct {
 		name    string

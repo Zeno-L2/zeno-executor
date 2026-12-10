@@ -254,7 +254,7 @@ func commitmentFor(domainID uint32, executor types.Address, batchID, lastInputSe
 		ReceiptRoot:       types.Hash{0x04},
 		OutboxRoot:        types.Hash{0x06},
 		DAHash:            types.Hash{0x07},
-		DAMode:            1,
+		DAMode:            0,
 		ExecutorID:        executor,
 		SubmittedAtHeight: 0,
 		// codec.DecodeBatchCommitment always produces a non-nil, empty AssetFlowSummary and
@@ -1382,11 +1382,6 @@ func TestServeMalformed(t *testing.T) {
 	}{
 		{"wrong domain", commitmentFor(w.DomainID+1, executor, 1, 1)},
 		{"wrong executor", commitmentFor(w.DomainID, types.Address{0xFF}, 1, 1)},
-		{"submittedAtHeight 1", func() codec.BatchCommitment {
-			c := commitmentFor(w.DomainID, executor, 1, 1)
-			c.SubmittedAtHeight = 1
-			return c
-		}()},
 	}
 	frames := []struct {
 		name string

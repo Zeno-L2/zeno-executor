@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,6 +27,8 @@ var instrumentLimits = Limits{
 	MaxTotalLocals:         1 << 20,
 	MaxTableEntries:        10000,
 	MaxTotalParams:         1 << 16,
+	MaxTypeParams:          1000,
+	MaxExportNameLength:    256,
 	MaxGlobals:             1024,
 	MaxDataSegments:        1024,
 	MaxFunctions:           8192,
@@ -227,12 +230,12 @@ func TestInstrumentGolden(t *testing.T) {
 	// SHA3-vs-anything-else property is pinned separately by keys_test.go's NIST vectors
 	// against plugins/wasm.CodeHash.
 	wantDigests := map[string]string{
-		"minimal":   "78ee73d754a4370541b1ebed93d95001c4764eb32d9cfb70dfdd8a69edaa3478",
-		"branches":  "8fe614267fa8e70c7ad85cefc0fd34c50cf2a2b3dbd0c7e83965d6c79cd7517f",
-		"endleader": "a17362c2c484f3a6e4af713e9e3aac4d39b3d02fc7fab2b6172dfbb7968b4049",
-		"grow":      "ce59d568b628b4114dc048ae0fc47804f3120d87da366d0c82f8269a0022be82",
-		"imports":   "9d10ac216120a86b51ba53221e85e695ce66b2659f3001b384b35a429c649b2f",
-		"void":      "51960d6236255f37ec5eb1b41674ab69bf1da5565942284d0f61ed4538d8d632",
+		"minimal":   "8f4a43152507e0a37fdd1cf06191710e5700b1926d84316273cc267ae2b285d4",
+		"branches":  "29d3d81a304cc0924e67497f8ab37b3b77091e831fc12a751e3589b1a0d70c6f",
+		"endleader": "0334212f459dc8d1279680b2ad7a94ea1b7c85e7f1ca21f0303821c7e2cd9e9c",
+		"grow":      "02527ed7cbec34e9c96621c1bb32253136f1843d98548599800604edafba887a",
+		"imports":   "5af036839db66eb256fec1bc94e9c1b7e9235dce65dddd923e0083434f5ba380",
+		"void":      "bde597840d396444cff56164ca7504472dc72dde9e173df28ba830234adfadaf",
 	}
 	for name, wantHex := range wantDigests {
 		golden, err := os.ReadFile(goldenPath(name))
@@ -312,7 +315,7 @@ func TestInstrumentAppendOnly(t *testing.T) {
 			}
 			checkGrown(1, 4, "types")
 			checkGrown(3, 6, "functions")
-			checkGrown(6, 2, "globals")
+			checkGrown(6, 3, "globals")
 			checkGrown(7, 2, "exports")
 
 			checkVerbatim := func(id byte, label string) {
@@ -461,6 +464,13 @@ func firstBody(t *testing.T, wasm []byte) []byte {
 	return body
 }
 
+// fixtureReturn is newBuilder()'s module with a run body of i64.const 1; return; end.
+func fixtureReturn() []byte {
+	b := newBuilder()
+	b.bodies = []body{{code: []byte{0x42, 0x01, 0x0F, 0x0B}}}
+	return b.bytes()
+}
+
 func TestInstrumentBodyShape(t *testing.T) {
 	// Every fixture here is newBuilder()'s module with I=0, F=1, so base = 1: call
 	// __zenon_charge = call 1, call __zenon_enter = call 2, call __zenon_exit = call 3, call
@@ -476,12 +486,14 @@ func TestInstrumentBodyShape(t *testing.T) {
 			// i64.const 0; end: one segment [i64.const, end], cost 1+1=2.
 			want: []byte{
 				0x00,       // locals
+				0x41, 0x03, // i32.const 3 (frame)
 				0x10, 0x02, // call __zenon_enter
 				0x02, 0x7E, // block i64
 				0x42, 0x02, // i64.const 2
 				0x10, 0x01, // call __zenon_charge
 				0x42, 0x00, // i64.const 0
 				0x0B,       // end (wrapper block)
+				0x41, 0x03, // i32.const 3 (frame)
 				0x10, 0x03, // call __zenon_exit
 				0x0B, // end (function)
 			},
@@ -493,6 +505,7 @@ func TestInstrumentBodyShape(t *testing.T) {
 			// (none of the interior opcodes terminate it), cost 1+5+1+2+1+1=11.
 			want: []byte{
 				0x00,       // locals
+				0x41, 0x03, // i32.const 3 (frame)
 				0x10, 0x02, // call __zenon_enter
 				0x02, 0x7E, // block i64
 				0x42, 0x0B, // i64.const 11
@@ -503,6 +516,7 @@ func TestInstrumentBodyShape(t *testing.T) {
 				0x3F, 0x00, // memory.size
 				0xAD,       // i64.extend_i32_u
 				0x0B,       // end (wrapper block)
+				0x41, 0x03, // i32.const 3 (frame)
 				0x10, 0x03, // call __zenon_exit
 				0x0B, // end (function)
 			},
@@ -514,6 +528,7 @@ func TestInstrumentBodyShape(t *testing.T) {
 			// S2=[end] (the final end, itself a leader) cost 1.
 			want: []byte{
 				0x00,       // locals
+				0x41, 0x03, // i32.const 3 (frame)
 				0x10, 0x02, // call __zenon_enter
 				0x02, 0x7E, // block i64
 				0x42, 0x04, // i64.const 4
@@ -525,6 +540,30 @@ func TestInstrumentBodyShape(t *testing.T) {
 				0x42, 0x01, // i64.const 1
 				0x10, 0x01, // call __zenon_charge (the final end's own segment)
 				0x0B,       // end (wrapper block)
+				0x41, 0x03, // i32.const 3 (frame)
+				0x10, 0x03, // call __zenon_exit
+				0x0B, // end (function)
+			},
+		},
+		{
+			name: "return",
+			wasm: fixtureReturn(),
+			// i64.const 1; return; end: S1=[i64.const, return] cost 1+2=3, S2=[end] cost 1.
+			want: []byte{
+				0x00,       // locals
+				0x41, 0x03, // i32.const 3 (frame)
+				0x10, 0x02, // call __zenon_enter
+				0x02, 0x7E, // block i64
+				0x42, 0x03, // i64.const 3
+				0x10, 0x01, // call __zenon_charge
+				0x42, 0x01, // i64.const 1
+				0x41, 0x03, // i32.const 3 (frame)
+				0x10, 0x03, // call __zenon_exit (before the return)
+				0x0F,       // return
+				0x42, 0x01, // i64.const 1
+				0x10, 0x01, // call __zenon_charge (the final end's own segment)
+				0x0B,       // end (wrapper block)
+				0x41, 0x03, // i32.const 3 (frame)
 				0x10, 0x03, // call __zenon_exit
 				0x0B, // end (function)
 			},
@@ -577,6 +616,11 @@ func TestInstrumentTotality(t *testing.T) {
 	trailing := newBuilder()
 	trailing.bodies = []body{{code: []byte{0x42, 0x00, 0x0B, 0xFF}}} // end followed by a trailing byte
 	assertTotal(t, "trailing byte after final end", trailing.bytes())
+
+	// A drop at operand height 0 in reachable code is an underflow, not a panic.
+	underflow := newBuilder()
+	underflow.bodies = []body{{code: []byte{0x1A, 0x42, 0x00, 0x0B}}}
+	assertTotal(t, "operand underflow", underflow.bytes())
 
 	// An opcode outside the accepted profile (0xFD, SIMD) inside a body must be rejected via
 	// classifyOpcode, not desynchronize the decoder into a slice panic.
@@ -780,5 +824,160 @@ func TestShapeOf(t *testing.T) {
 	}
 	if _, err := ShapeOf(shapeFixture(true)); !errors.Is(err, ErrNotValidated) {
 		t.Errorf("ShapeOf(uninstrumented module) error = %v, want ErrNotValidated", err)
+	}
+}
+
+// frameCapModule returns newBuilder()'s module plus a () -> () function
+// with 8,192 i64 locals and a body of lead, n i64.const 0 and br 0.
+func frameCapModule(lead []byte, n int) []byte {
+	code := append([]byte(nil), lead...)
+	for i := 0; i < n; i++ {
+		code = append(code, 0x42, 0x00)
+	}
+	code = append(code, 0x0C, 0x00, 0x0B)
+	b := newBuilder()
+	b.types = append(b.types, funcType{form: 0x60})
+	b.funcs = append(b.funcs, 1)
+	b.bodies = append(b.bodies, body{locals: []localDecl{{count: 8192, valType: 0x7E}}, code: code})
+	return b.bytes()
+}
+
+func TestInstrumentFrameCap(t *testing.T) {
+	at := frameCapModule(nil, 24576)
+	requireValidFixture(t, "frame at the cap", at)
+	if _, err := Instrument(at, instrumentLimits); err != nil {
+		t.Errorf("frame of %d slots: Instrument = %v, want nil", maxFrameSlots, err)
+	}
+
+	for _, c := range []struct {
+		name string
+		wasm []byte
+	}{
+		{"reachable pushes", frameCapModule(nil, 24577)},
+		{"pushes after unreachable", frameCapModule([]byte{0x00}, 24577)},
+	} {
+		requireValidFixture(t, c.name, c.wasm)
+		_, err := Instrument(c.wasm, instrumentLimits)
+		if !errors.Is(err, ErrFrameTooLarge) {
+			t.Errorf("%s: Instrument = %v, want ErrFrameTooLarge", c.name, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "code 1:") {
+			t.Errorf("%s: error %q does not name code 1", c.name, err)
+		}
+	}
+}
+
+// testSLEB encodes v as a signed LEB128.
+func testSLEB(v int64) []byte {
+	var out []byte
+	for {
+		b := byte(v & 0x7F)
+		v >>= 7
+		if (v == 0 && b&0x40 == 0) || (v == -1 && b&0x40 != 0) {
+			return append(out, b)
+		}
+		out = append(out, b|0x80)
+	}
+}
+
+// codeBodies returns every body of wasm's code section, each as its
+// locals vector then its code.
+func codeBodies(t *testing.T, wasm []byte) [][]byte {
+	t.Helper()
+	r := newReader(sectionMap(t, wasm)[10])
+	n, err := r.readVecCount()
+	if err != nil {
+		t.Fatalf("code section: count: %v", err)
+	}
+	var bodies [][]byte
+	for i := uint32(0); i < n; i++ {
+		l, err := r.readVarU32()
+		if err != nil {
+			t.Fatalf("code section: body length: %v", err)
+		}
+		b, err := r.readBytes(int(l))
+		if err != nil {
+			t.Fatalf("code section: body: %v", err)
+		}
+		bodies = append(bodies, b)
+	}
+	return bodies
+}
+
+// TestInstrumentFrameConstantEncoding checks that the frame constant
+// before each __zenon_enter and the final __zenon_exit is the frame
+// as a signed LEB128, across the widths where the signed and unsigned
+// encodings differ.
+func TestInstrumentFrameConstantEncoding(t *testing.T) {
+	for _, n := range []int{1, 61, 62, 8189, 8190, 32766} {
+		frame := int64(2 + n)
+		b := newBuilder()
+		code := bytes.Repeat([]byte{0x42, 0x00}, n)
+		b.bodies = []body{{code: append(code, 0x0C, 0x00, 0x0B)}}
+		wasm := b.bytes()
+		requireValidFixture(t, "wide frame", wasm)
+		inst, err := Instrument(wasm, instrumentLimits)
+		if err != nil {
+			t.Fatalf("n=%d: Instrument = %v", n, err)
+		}
+		body := codeBodies(t, inst)[0]
+		k := append([]byte{0x41}, testSLEB(frame)...)
+		if !bytes.HasPrefix(body[1:], append(append([]byte(nil), k...), 0x10, 0x02)) {
+			t.Errorf("frame %d: body begins % X, want locals then % X 10 02", frame, body[:8], k)
+		}
+		if !bytes.HasSuffix(body, append(append([]byte(nil), k...), 0x10, 0x03, 0x0B)) {
+			t.Errorf("frame %d: body ends % X, want % X 10 03 0B", frame, body[len(body)-8:], k)
+		}
+	}
+}
+
+// TestInstrumentFrameCountsImportsAndLocals checks the type each call
+// resolves to when the function index space starts with imports: a
+// call to an import and a call to a local function.
+func TestInstrumentFrameCountsImportsAndLocals(t *testing.T) {
+	b := &builder{}
+	i32s := func(n int) []byte { return bytes.Repeat([]byte{0x7F}, n) }
+	b.types = []funcType{
+		// storage_len, storage_read, abort, run, f
+		{form: 0x60, params: i32s(2), results: []byte{0x7E}},
+		{form: 0x60, params: i32s(4), results: []byte{0x7E}},
+		{form: 0x60, params: i32s(3)},
+		{form: 0x60, params: i32s(2), results: []byte{0x7E}},
+		{form: 0x60, params: i32s(3), results: []byte{0x7E}},
+	}
+	b.imports = []importEntry{
+		{module: "env", name: "storage_len", desc: 0x00, typeIdx: 0},
+		{module: "env", name: "storage_read", desc: 0x00, typeIdx: 1},
+		{module: "env", name: "abort", desc: 0x00, typeIdx: 2},
+	}
+	b.funcs = []uint32{3, 4}
+	b.memories = []limits{{flags: 0x00, min: 1}}
+	b.exports = []exportEntry{
+		{name: "memory", kind: 0x02, index: 0},
+		{name: "run", kind: 0x00, index: 3},
+	}
+	var run []byte
+	push := func(op byte, n int) { run = append(run, bytes.Repeat([]byte{op, 0x00}, n)...) }
+	push(0x41, 4)
+	run = append(run, 0x10, 0x01, 0x1A) // call storage_read; drop
+	push(0x41, 3)
+	run = append(run, 0x10, 0x04) // call f
+	push(0x42, 5)
+	run = append(run, bytes.Repeat([]byte{0x1A}, 6)...)
+	run = append(run, 0x42, 0x00, 0x0B)
+	b.bodies = []body{{code: run}, {code: []byte{0x42, 0x00, 0x0B}}}
+	wasm := b.bytes()
+	requireValidFixture(t, "imports and locals", wasm)
+
+	inst, err := Instrument(wasm, instrumentLimits)
+	if err != nil {
+		t.Fatalf("Instrument = %v", err)
+	}
+	for i, frame := range []int64{8, 4} {
+		body := codeBodies(t, inst)[i]
+		if want := append([]byte{0x41}, testSLEB(frame)...); !bytes.HasPrefix(body[1:], want) {
+			t.Errorf("function %d: body begins % X, want locals then % X", i, body[:4], want)
+		}
 	}
 }

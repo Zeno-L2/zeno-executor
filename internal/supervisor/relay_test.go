@@ -315,24 +315,48 @@ func TestRelaySkips(t *testing.T) {
 }
 
 func TestRelayBurns(t *testing.T) {
-	msgs := []codec.OutboxMessage{relayBurn(0, 0, 0), relayBurn(1, 0, 5), relayMsg(2, 0, 6, relayRecipient)}
-	h, b := newRelayHarness(t, 1, msgs...)
-	h.step()
-	h.wantPublished(1)
-	if want := packRelay(t, 1, 0, b.Withdrawals[1]); !bytes.Equal(h.lastBlock().Data, want) {
-		t.Fatalf("Data = %x, want the relay of the 5-unit burn %x", h.lastBlock().Data, want)
-	}
-	if got := strings.Count(h.out.String(), "its amount is zero"); got != 1 {
-		t.Fatalf("%d zero-amount lines, want 1", got)
-	}
-	h.receiveSend(h.lastBlock())
-	h.processed[relayIDOf(1, 0, msgs[1])] = true
-	h.step()
-	h.step()
-	h.wantPublished(2)
-	if want := packRelay(t, 1, 0, b.Withdrawals[2]); !bytes.Equal(h.lastBlock().Data, want) {
-		t.Fatalf("Data = %x, want the relay of the withdrawal %x", h.lastBlock().Data, want)
-	}
+	t.Run("a zero-amount burn is skipped and the rest relay in order", func(t *testing.T) {
+		msgs := []codec.OutboxMessage{relayBurn(0, 0, 0), relayBurn(1, 0, 5), relayMsg(2, 0, 6, relayRecipient)}
+		h, b := newRelayHarness(t, 1, msgs...)
+		h.step()
+		h.wantPublished(1)
+		if want := packRelay(t, 1, 0, b.Withdrawals[1]); !bytes.Equal(h.lastBlock().Data, want) {
+			t.Fatalf("Data = %x, want the relay of the 5-unit burn %x", h.lastBlock().Data, want)
+		}
+		if got := strings.Count(h.out.String(), "its amount is zero"); got != 1 {
+			t.Fatalf("%d zero-amount lines, want 1", got)
+		}
+		h.receiveSend(h.lastBlock())
+		h.processed[relayIDOf(1, 0, msgs[1])] = true
+		h.step()
+		h.step()
+		h.wantPublished(2)
+		if want := packRelay(t, 1, 0, b.Withdrawals[2]); !bytes.Equal(h.lastBlock().Data, want) {
+			t.Fatalf("Data = %x, want the relay of the withdrawal %x", h.lastBlock().Data, want)
+		}
+	})
+
+	// The Token contract's refusal of a burn comes after Settlement's receive, which keeps the
+	// outbox id recorded. The relay walk reads only that record.
+	t.Run("a refused burn is not relayed again", func(t *testing.T) {
+		msg := relayBurn(0, 0, 5)
+		h, _ := newRelayHarness(t, 1, msg)
+		h.step()
+		h.wantPublished(1)
+		h.receiveSend(h.lastBlock())
+		h.processed[relayIDOf(1, 0, msg)] = true
+		h.step()
+		if r, _ := h.last(); r.Outcome != OutcomeAccepted || !h.logHas("registered") {
+			t.Fatalf("record = %+v, want accepted and logged registered", r)
+		}
+		for i := 0; i < 3; i++ {
+			h.step()
+		}
+		h.wantPublished(1)
+		if refs := h.st(1).withdrawals.Batches(); len(refs) != 0 {
+			t.Fatalf("stored batches = %v, want the file removed", refs)
+		}
+	})
 }
 
 func TestRelayRootMismatch(t *testing.T) {

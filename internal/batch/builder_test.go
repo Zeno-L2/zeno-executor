@@ -145,8 +145,8 @@ func TestBuilderTwoAssetSummary(t *testing.T) {
 	// Input 0: a deposit in assetA plus a contract withdrawal in assetA (merged into one
 	// entry). Input 1: a deposit in assetB alone.
 	dom := &fakeDomain{steps: []fakeStep{
-		{effects: withdrawalEffects(contractID, 0, assetA, u256N(5))},
-		{effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contractID}},
+		{effects: claiming(withdrawalEffects(contractID, 0, assetA, u256N(5)), u256N(50))},
+		{effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contractID, ClaimedDeposit: u256N(30)}},
 	}}
 	cfg := testConfig(t, dom, &fakeInputSource{inputs: inputs}, newFakeBundleStore())
 	d, err := New(cfg)

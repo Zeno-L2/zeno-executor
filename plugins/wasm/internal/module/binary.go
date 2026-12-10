@@ -380,6 +380,11 @@ type bodyCtx struct {
 	numLocals   uint32
 }
 
+// maxAlignExponent is log2 of the access width in bytes of each load
+// and store, opcodes 0x28 to 0x3E in order. Core 1.0 rejects an
+// alignment exponent above it.
+var maxAlignExponent = [23]uint32{2, 3, 2, 3, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 2, 3, 2, 3, 0, 1, 0, 1, 2}
+
 // validateBody decodes body one instruction at a time with a control stack seeded with one
 // frame for the implicit function block: block/loop/if push, end pops, else is neutral. It
 // requires the body to end with the end that pops the last frame exactly at the declared
@@ -480,7 +485,8 @@ func validateBody(body []byte, ctx bodyCtx) error {
 				return fmt.Errorf("global index %d: %w", gi, ErrGlobalIndexOutOfBounds)
 			}
 		case op >= 0x28 && op <= 0x3E: // memarg loads/stores
-			if _, err := r.readVarU32(); err != nil { // align
+			align, err := r.readVarU32()
+			if err != nil {
 				return err
 			}
 			if _, err := r.readVarU32(); err != nil { // offset
@@ -488,6 +494,9 @@ func validateBody(body []byte, ctx bodyCtx) error {
 			}
 			if ctx.numMemories == 0 {
 				return fmt.Errorf("memarg: %w", ErrMemoryIndexOutOfBounds)
+			}
+			if align > maxAlignExponent[op-0x28] {
+				return fmt.Errorf("memarg alignment exponent %d exceeds %d for opcode 0x%02X: %w", align, maxAlignExponent[op-0x28], op, ErrAlignmentTooLarge)
 			}
 		case op == 0x3F || op == 0x40: // memory.size, memory.grow
 			reserved, err := r.readByte()

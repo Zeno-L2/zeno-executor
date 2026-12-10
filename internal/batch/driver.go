@@ -46,8 +46,9 @@ const MaxBatchCheckBytes = 256 << 20
 // max_outbox_per_execution + 1 messages.
 const MaxBatchHandOff = MaxBatchInputs * codec.MaxOutboxPerResult
 
-// DAMode is the DA mode ordinal; the driver always uses 0.
-const DAMode uint8 = 0
+// DAMode is the DA mode of every batch: best effort, the only mode
+// Settlement approves.
+const DAMode = codec.DAModeBestEffort
 
 // InputSource is the ordered per-domain input stream. *ledger.Follower satisfies it; ok ==
 // false with a nil error means the source has nothing further right now.
@@ -109,14 +110,13 @@ var (
 	ErrStore = errors.New("batch: bundle or receipt store failed")
 	// ErrUnbatchable reports that the first input of a batch alone
 	// exceeds a per-batch cap. plugins/wasm's step 5a bounds a lone
-	// input's footprint, holds its contract withdrawals per asset
-	// within the cap its own capLimit covers, and faults it when its
-	// withdrawals plus deposit refund in the deposit asset exceed
+	// input's footprint, holds its contract withdrawals and burns per
+	// asset within the cap its own capLimit covers, and faults it when
+	// those plus its deposit refund in the deposit asset exceed
 	// 2^256 - 1. A failed input's only message is a refund of at most
-	// its deposit. It emits no L1Burn. So a lone input's
-	// withdrawalDebit and depositCredit both fit a codec.U256, and
-	// this is unreachable for the WASM plugin. Kept as a structural,
-	// fail-closed guard for any domain.
+	// its deposit. So a lone input's withdrawalDebit and depositCredit
+	// both fit a codec.U256, and this is unreachable for the WASM
+	// plugin. Kept as a structural, fail-closed guard for any domain.
 	ErrUnbatchable = errors.New("batch: first input of a batch alone exceeds a per-batch cap")
 	// ErrEffectsInvariant reports that an input's Effects carried
 	// content that violates a committed invariant: a non-SUCCESS status
@@ -502,10 +502,12 @@ func (d *Driver) computeRecord(in ledger.Input) (applied, error) {
 	rec.inputData = inputData
 	rec.inputHash = hashOf(crypto.Hash(inputData))
 
+	var args codec.InputArgs
 	ci, err := codec.DecodeInput(inputData, in.Ctx.RuntimeConfig)
 	switch {
 	case err == nil:
-		rec.depositAsset, rec.depositAmount = depositOf(ci.Args)
+		args = ci.Args
+		rec.depositAsset, rec.depositAmount = depositOf(args)
 	case errors.Is(err, codec.ErrInvalidKind):
 		// An unsupported-kind input carries no deposit; not a halt.
 	default:
@@ -526,7 +528,7 @@ func (d *Driver) computeRecord(in ledger.Input) (applied, error) {
 	}
 	rec.eff = eff
 
-	if err := CheckEffects(eff, rec.depositAmount); err != nil {
+	if err := CheckEffects(eff, in.Ctx, args); err != nil {
 		return applied{}, err
 	}
 
@@ -658,20 +660,88 @@ func (d *Driver) finishApply(rec applied) (applied, error) {
 }
 
 // CheckEffects returns an error wrapping ErrEffectsInvariant when eff
-// holds content the executor never commits for an input whose deposit
-// is depositAmount. A non-SUCCESS eff must hold no StateDiff, Events
-// or ClaimedDeposit, no ReturnData or AbortCode outside REVERT, and at
-// most one L1Withdrawal at outbox index 0 with a zero SourceContract.
-// A SUCCESS eff must claim no more than depositAmount. The batch
-// driver halts on the error, and a simulator answers it as a failed
-// simulation. Because a refund is at most its own input's deposit, any
-// subset of an admitted batch's inputs also passes the per-batch refund
-// check, which the runtime's re-cut relies on.
-func CheckEffects(eff domain.Effects, depositAmount codec.U256) error {
+// holds content the executor never commits for the input of ctx whose
+// decoded arguments are args, nil for an input of no defined kind. A
+// non-SUCCESS eff must hold no StateDiff, Events or ClaimedDeposit,
+// and no ReturnData or AbortCode outside REVERT. A SUCCESS eff must
+// claim no more than the input's deposit_amount. On every status the
+// messages with a zero SourceContract must be exactly the refund
+// checkRefund describes. The batch driver halts on the error, and a
+// simulator answers it as a failed simulation. Because a refund is at
+// most its own input's deposit, any subset of an admitted batch's
+// inputs also passes the per-batch refund check, which the runtime's
+// re-cut relies on.
+func CheckEffects(eff domain.Effects, ctx domain.InputContext, args codec.InputArgs) error {
+	asset, amount := depositOf(args)
 	if eff.Status != codec.StatusSuccess {
-		return checkNonSuccessInvariant(eff)
+		if err := checkNonSuccessInvariant(eff); err != nil {
+			return err
+		}
+		return checkRefund(eff, ctx, asset, amount)
 	}
-	return checkClaimedDeposit(eff.ClaimedDeposit, depositAmount)
+	if err := checkClaimedDeposit(eff.ClaimedDeposit, amount); err != nil {
+		return err
+	}
+	remainder := new(big.Int).Sub(new(big.Int).SetBytes(amount[:]), new(big.Int).SetBytes(eff.ClaimedDeposit[:]))
+	var rest codec.U256
+	remainder.FillBytes(rest[:])
+	return checkRefund(eff, ctx, asset, rest)
+}
+
+// checkRefund requires that the messages of eff with a zero
+// SourceContract are exactly the deposit refund the input owes: none
+// when remainder is zero; otherwise one, the last message, an
+// L1Withdrawal at OutboxIndex equal to its position, with InputIndex
+// ctx.GlobalInputIndex, RecipientL1 ctx.L1Sender, Asset asset, Amount
+// remainder and an empty Payload.
+func checkRefund(eff domain.Effects, ctx domain.InputContext, asset codec.AssetID, remainder codec.U256) error {
+	last := len(eff.OutboxMessages) - 1
+	refunds := 0
+	refundAt := -1
+	for i, m := range eff.OutboxMessages {
+		if m.SourceContract != (types.Hash{}) {
+			continue
+		}
+		refunds++
+		refundAt = i
+	}
+	if remainder == (codec.U256{}) {
+		if refunds != 0 {
+			return fmt.Errorf("%w: refund for a zero remainder", ErrEffectsInvariant)
+		}
+		return nil
+	}
+	if refunds == 0 {
+		return fmt.Errorf("%w: no refund for a deposit remainder", ErrEffectsInvariant)
+	}
+	if refunds != 1 || refundAt != last {
+		return fmt.Errorf("%w: refund is not the last outbox message", ErrEffectsInvariant)
+	}
+
+	m := eff.OutboxMessages[last]
+	w, ok := m.Target.(codec.L1Withdrawal)
+	if !ok {
+		return fmt.Errorf("%w: refund is not an L1Withdrawal", ErrEffectsInvariant)
+	}
+	if m.OutboxIndex != uint32(last) {
+		return fmt.Errorf("%w: refund OutboxIndex %d, want %d", ErrEffectsInvariant, m.OutboxIndex, last)
+	}
+	if m.InputIndex != ctx.GlobalInputIndex {
+		return fmt.Errorf("%w: refund InputIndex %d, want %d", ErrEffectsInvariant, m.InputIndex, ctx.GlobalInputIndex)
+	}
+	if w.RecipientL1 != ctx.L1Sender {
+		return fmt.Errorf("%w: refund recipient %s, want %s", ErrEffectsInvariant, w.RecipientL1, ctx.L1Sender)
+	}
+	if w.Asset != asset {
+		return fmt.Errorf("%w: refund asset %x, want %x", ErrEffectsInvariant, w.Asset, asset)
+	}
+	if w.Amount != remainder {
+		return fmt.Errorf("%w: refund amount %x, want %x", ErrEffectsInvariant, w.Amount, remainder)
+	}
+	if len(m.Payload) != 0 {
+		return fmt.Errorf("%w: refund payload of %d bytes", ErrEffectsInvariant, len(m.Payload))
+	}
+	return nil
 }
 
 // checkNonSuccessInvariant enforces that a non-SUCCESS input's Effects

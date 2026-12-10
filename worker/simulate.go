@@ -117,7 +117,7 @@ func runSimulation(plugin domain.Domain, ch *simChannel, sim simipc.Simulate, rc
 	if k := in.Args.Kind(); k != codec.CallL2 && k != codec.Deposit {
 		return simipc.Failed{Message: "simulate mode runs only CallL2 and Deposit inputs"}
 	}
-	decoded, err := plugin.DecodeInput(domain.InputContext{
+	ctx := domain.InputContext{
 		GlobalInputIndex: sim.GlobalInputIndex,
 		MomentumHeight:   sim.MomentumHeight,
 		MomentumTime:     sim.MomentumTime,
@@ -125,7 +125,8 @@ func runSimulation(plugin domain.Domain, ch *simChannel, sim simipc.Simulate, rc
 		L1Sender:         sim.L1Sender,
 		Caps:             simCaps{ch},
 		RuntimeConfig:    rc,
-	}, sim.InputData)
+	}
+	decoded, err := plugin.DecodeInput(ctx, sim.InputData)
 	if err != nil {
 		return simipc.Failed{Message: err.Error()}
 	}
@@ -136,14 +137,7 @@ func runSimulation(plugin domain.Domain, ch *simChannel, sim simipc.Simulate, rc
 
 	// The batch driver halts on effects CheckEffects refuses, so a
 	// simulation never answers them as a result.
-	var deposit codec.U256
-	switch a := in.Args.(type) {
-	case codec.CallL2Args:
-		deposit = a.DepositAmount
-	case codec.DepositArgs:
-		deposit = a.DepositAmount
-	}
-	if err := batch.CheckEffects(eff, deposit); err != nil {
+	if err := batch.CheckEffects(eff, ctx, in.Args); err != nil {
 		return simipc.Failed{Message: "the executor refuses the plugin's effects: " + err.Error()}
 	}
 

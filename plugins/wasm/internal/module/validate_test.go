@@ -1,7 +1,9 @@
 package module
 
 import (
+	"bytes"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +21,8 @@ var testLimits = Limits{
 	MaxFunctions:           4,
 	MaxTotalElementEntries: 24,
 	MaxTypeCount:           8,
+	MaxTypeParams:          6,
+	MaxExportNameLength:    8,
 }
 
 // constI32 returns a literal i32.const v; end const-expr, the shape every offset and every
@@ -581,10 +585,10 @@ var rejectionCases = []struct {
 		want: ErrReservedExport,
 	},
 	{
-		name: "export named __zenon_gas",
+		name: "export named __zenon_",
 		wasm: func() []byte {
 			b := newBuilder()
-			b.exports = append(b.exports, exportEntry{name: "__zenon_gas", kind: 0x00, index: 0})
+			b.exports = append(b.exports, exportEntry{name: "__zenon_", kind: 0x00, index: 0})
 			return b.bytes()
 		}(),
 		want: ErrReservedExport,
@@ -722,10 +726,10 @@ var rejectionCases = []struct {
 		// A used type's params over the per-type cap is rejected by parseTypes, before the
 		// function or code sections that would otherwise hit parseLocalsAndCheck's
 		// MaxLocalsPerFunction check are even parsed.
-		name: "type params exceed MaxLocalsPerFunction",
+		name: "type params exceed MaxTypeParams",
 		wasm: func() []byte {
 			b := newBuilder()
-			b.types = append(b.types, funcType{form: 0x60, params: make([]byte, testLimits.MaxLocalsPerFunction+1)})
+			b.types = append(b.types, funcType{form: 0x60, params: make([]byte, testLimits.MaxTypeParams+1)})
 			for i := range b.types[1].params {
 				b.types[1].params[i] = 0x7F
 			}
@@ -738,10 +742,10 @@ var rejectionCases = []struct {
 	{
 		// An unused type's params over the per-type cap is rejected the same way: nothing in
 		// parseTypes depends on whether any function references the type.
-		name: "unused type params exceed MaxLocalsPerFunction",
+		name: "unused type params exceed MaxTypeParams",
 		wasm: func() []byte {
 			b := newBuilder()
-			params := make([]byte, testLimits.MaxLocalsPerFunction+1)
+			params := make([]byte, testLimits.MaxTypeParams+1)
 			for i := range params {
 				params[i] = 0x7F
 			}
@@ -754,21 +758,40 @@ var rejectionCases = []struct {
 		name: "type section total params one over MaxTotalParams",
 		wasm: func() []byte {
 			b := newBuilder() // base type: 2 params
-			eightParams := func() []byte {
-				p := make([]byte, testLimits.MaxLocalsPerFunction)
+			maxParams := func() []byte {
+				p := make([]byte, testLimits.MaxTypeParams)
 				for i := range p {
 					p[i] = 0x7F
 				}
 				return p
 			}
 			b.types = append(b.types,
-				funcType{form: 0x60, params: eightParams()},
-				funcType{form: 0x60, params: eightParams()},
-				funcType{form: 0x60, params: []byte{0x7F, 0x7F, 0x7F}},
-			) // 2 + 8 + 8 + 3 = 21
+				funcType{form: 0x60, params: maxParams()},
+				funcType{form: 0x60, params: maxParams()},
+				funcType{form: 0x60, params: maxParams()},
+				funcType{form: 0x60, params: []byte{0x7F}},
+			) // 2 + 6 + 6 + 6 + 1 = 21
 			return b.bytes()
 		}(),
 		want: ErrTotalParamsExceeded,
+	},
+	{
+		name: "i32.load alignment exponent 3",
+		wasm: func() []byte {
+			b := newBuilder()
+			b.bodies = []body{{code: []byte{0x41, 0x00, 0x28, 0x03, 0x00, 0x1A, 0x42, 0x00, 0x0B}}}
+			return b.bytes()
+		}(),
+		want: ErrAlignmentTooLarge,
+	},
+	{
+		name: "export name one byte over MaxExportNameLength",
+		wasm: func() []byte {
+			b := newBuilder()
+			b.exports = append(b.exports, exportEntry{name: strings.Repeat("a", int(testLimits.MaxExportNameLength)+1), kind: 0x00, index: 0})
+			return b.bytes()
+		}(),
+		want: ErrExportNameTooLong,
 	},
 	{
 		name: "total locals across functions exceed MaxTotalLocals",
@@ -1033,11 +1056,11 @@ func TestAcceptanceCases(t *testing.T) {
 			name: "unused type at exactly the per-type params cap",
 			wasm: func() []byte {
 				b := newBuilder() // base type: 2 params
-				params := make([]byte, testLimits.MaxLocalsPerFunction)
+				params := make([]byte, testLimits.MaxTypeParams)
 				for i := range params {
 					params[i] = 0x7F
 				}
-				b.types = append(b.types, funcType{form: 0x60, params: params}) // 2 + 8 = 10
+				b.types = append(b.types, funcType{form: 0x60, params: params}) // 2 + 6 = 8
 				return b.bytes()
 			}(),
 		},
@@ -1045,18 +1068,18 @@ func TestAcceptanceCases(t *testing.T) {
 			name: "type section total params exactly at MaxTotalParams",
 			wasm: func() []byte {
 				b := newBuilder() // base type: 2 params
-				eightParams := func() []byte {
-					p := make([]byte, testLimits.MaxLocalsPerFunction)
+				maxParams := func() []byte {
+					p := make([]byte, testLimits.MaxTypeParams)
 					for i := range p {
 						p[i] = 0x7F
 					}
 					return p
 				}
 				b.types = append(b.types,
-					funcType{form: 0x60, params: eightParams()},
-					funcType{form: 0x60, params: eightParams()},
-					funcType{form: 0x60, params: []byte{0x7F, 0x7F}},
-				) // 2 + 8 + 8 + 2 = 20
+					funcType{form: 0x60, params: maxParams()},
+					funcType{form: 0x60, params: maxParams()},
+					funcType{form: 0x60, params: maxParams()},
+				) // 2 + 6 + 6 + 6 = 20
 				return b.bytes()
 			}(),
 		},
@@ -1164,5 +1187,112 @@ func TestAcceptanceCases(t *testing.T) {
 				t.Errorf("Validate(%s) = %v, want nil", c.name, err)
 			}
 		})
+	}
+}
+
+func alignedAccessBody(op byte, align uint32, store64 bool) []byte {
+	var b []byte
+	switch {
+	case op >= 0x28 && op <= 0x35:
+		b = append(b, 0x41, 0x00, op)
+		b = appendVarU32(b, align)
+		b = append(b, 0x00, 0x1A)
+	default:
+		b = append(b, 0x41, 0x00)
+		if store64 {
+			b = append(b, 0x42, 0x00)
+		} else {
+			b = append(b, 0x41, 0x00)
+		}
+		b = append(b, op)
+		b = appendVarU32(b, align)
+		b = append(b, 0x00)
+	}
+	return append(b, 0x42, 0x00, 0x0B)
+}
+
+func TestValidateAlignment(t *testing.T) {
+	ops := []struct {
+		name    string
+		op      byte
+		max     uint32
+		store64 bool
+	}{
+		{"i32.load", 0x28, 2, false}, {"i64.load", 0x29, 3, false},
+		{"i32.load8_s", 0x2C, 0, false}, {"i32.load8_u", 0x2D, 0, false},
+		{"i32.load16_s", 0x2E, 1, false}, {"i32.load16_u", 0x2F, 1, false},
+		{"i64.load8_s", 0x30, 0, false}, {"i64.load8_u", 0x31, 0, false},
+		{"i64.load16_s", 0x32, 1, false}, {"i64.load16_u", 0x33, 1, false},
+		{"i64.load32_s", 0x34, 2, false}, {"i64.load32_u", 0x35, 2, false},
+		{"i32.store", 0x36, 2, false}, {"i64.store", 0x37, 3, true},
+		{"i32.store8", 0x3A, 0, false}, {"i32.store16", 0x3B, 1, false},
+		{"i64.store8", 0x3C, 0, true}, {"i64.store16", 0x3D, 1, true},
+		{"i64.store32", 0x3E, 2, true},
+	}
+	validate := func(op byte, align uint32, store64 bool) error {
+		b := newBuilder()
+		b.bodies = []body{{code: alignedAccessBody(op, align, store64)}}
+		return Validate(b.bytes(), testLimits)
+	}
+	for _, o := range ops {
+		t.Run(o.name, func(t *testing.T) {
+			if err := validate(o.op, o.max, o.store64); err != nil {
+				t.Fatalf("exponent %d: %v, want nil", o.max, err)
+			}
+			if err := validate(o.op, o.max+1, o.store64); !errors.Is(err, ErrAlignmentTooLarge) {
+				t.Fatalf("exponent %d: %v, want ErrAlignmentTooLarge", o.max+1, err)
+			}
+		})
+	}
+	for _, a := range []uint32{3, 63, 64, 66, 1<<32 - 1} {
+		if err := validate(0x28, a, false); !errors.Is(err, ErrAlignmentTooLarge) {
+			t.Errorf("i32.load at %d: %v, want ErrAlignmentTooLarge", a, err)
+		}
+	}
+	t.Run("unreachable code", func(t *testing.T) {
+		b := newBuilder()
+		code := []byte{0x00, 0x41, 0x00, 0x28, 0x03, 0x00, 0x1A, 0x42, 0x00, 0x0B}
+		b.bodies = []body{{code: code}}
+		if err := Validate(b.bytes(), testLimits); !errors.Is(err, ErrAlignmentTooLarge) {
+			t.Fatalf("got %v, want ErrAlignmentTooLarge", err)
+		}
+	})
+}
+
+func TestValidateExportNameLength(t *testing.T) {
+	with := func(n int) error {
+		b := newBuilder()
+		b.exports = append(b.exports, exportEntry{name: strings.Repeat("a", n), kind: 0x00, index: 0})
+		return Validate(b.bytes(), testLimits)
+	}
+	if err := with(int(testLimits.MaxExportNameLength)); err != nil {
+		t.Fatalf("name of MaxExportNameLength bytes: %v, want nil", err)
+	}
+	if err := with(int(testLimits.MaxExportNameLength) + 1); !errors.Is(err, ErrExportNameTooLong) {
+		t.Fatalf("name of MaxExportNameLength+1 bytes: %v, want ErrExportNameTooLong", err)
+	}
+}
+
+func TestValidateTypeParamsSeparateFromLocals(t *testing.T) {
+	build := func(params, locals int) []byte {
+		p := bytes.Repeat([]byte{0x7F}, params)
+		b := newBuilder()
+		b.types = append(b.types, funcType{form: 0x60, params: p})
+		b.funcs = append(b.funcs, 1)
+		bd := body{code: []byte{0x0B}}
+		if locals > 0 {
+			bd.locals = []localDecl{{count: uint32(locals), valType: 0x7F}}
+		}
+		b.bodies = append(b.bodies, bd)
+		return b.bytes()
+	}
+	if err := Validate(build(7, 0), testLimits); !errors.Is(err, ErrTooManyParams) {
+		t.Fatalf("7 params: %v, want ErrTooManyParams", err)
+	}
+	if err := Validate(build(6, 2), testLimits); err != nil {
+		t.Fatalf("6 params and 2 locals: %v, want nil", err)
+	}
+	if err := Validate(build(6, 3), testLimits); !errors.Is(err, ErrTooManyLocals) {
+		t.Fatalf("6 params and 3 locals: %v, want ErrTooManyLocals", err)
 	}
 }

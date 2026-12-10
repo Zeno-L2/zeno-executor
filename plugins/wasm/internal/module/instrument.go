@@ -5,26 +5,37 @@ import (
 	"fmt"
 )
 
-// This file implements Instrument, the deterministic, append-only rewriter that turns a
-// module module.Validate has already accepted into a metered one: gas accounting, a
-// stack-depth limiter and a memory-growth limiter, injected as new globals, new helper
-// functions and a per-function-body wrapper, with every existing section's payload bytes
-// (beyond a grown count prefix) copied through unmodified. Instrument does not call Validate
-// itself -- a validated input is the caller's contract -- but it never panics on any input: it
-// decodes with the same classifyOpcode discipline binary.go's validateBody uses and returns an
-// error instead of desynchronizing or slicing blindly.
+// This file implements Instrument, the deterministic, append-only
+// rewriter that turns a module module.Validate has already accepted
+// into a metered one: gas accounting, a stack-depth limiter, an
+// operand-stack limiter and a memory-growth limiter, injected as new
+// globals, new helper functions and a per-function-body wrapper, with
+// every existing section's payload bytes (beyond a grown count prefix)
+// copied through unmodified. Instrument does not call Validate itself
+// -- a validated input is the caller's contract -- but it never panics
+// on any input: it decodes with the same classifyOpcode discipline
+// binary.go's validateBody uses and returns an error instead of
+// desynchronizing or slicing blindly.
 
 // maxStackDepth mirrors plugins/wasm.MaxStackDepth, which this package cannot import.
 const maxStackDepth = 512
+
+// maxFrameSlots mirrors plugins/wasm.MaxFrameSlots, which this package cannot import.
+const maxFrameSlots = 32768
+
+// maxOperandStackValues mirrors plugins/wasm.MaxOperandStackValues, which this package cannot
+// import.
+const maxOperandStackValues = 1 << 20
 
 // maxInstrumentedCodeSize mirrors plugins/wasm.MaxInstrumentedCodeSize, which this package
 // cannot import.
 const maxInstrumentedCodeSize = 1 << 20
 
 // appendedGlobalCount and appendedFuncCount are the globals and functions Instrument always
-// appends to a module: __zenon_gas and __zenon_depth, and the six helper functions.
+// appends to a module: __zenon_gas, __zenon_depth and __zenon_slots, and the six helper
+// functions.
 const (
-	appendedGlobalCount = 2
+	appendedGlobalCount = 3
 	appendedFuncCount   = 6
 )
 
@@ -41,11 +52,14 @@ var ErrInstrumentedTooLarge = errors.New("module: instrumented module too large"
 // Validate's full rule set.
 var ErrNotValidated = errors.New("module: input is not a validated module")
 
-// Instrument rewrites a validated module into its instrumented form: gas metering, a
-// stack-depth limiter and a memory-growth limiter, injected as new types, globals, functions
-// and exports, plus a rewritten body per original function. It is pure and byte-deterministic:
-// the same (original, lim) always produces byte-identical output, the input slice is never
-// modified, and the output never aliases the input's backing array.
+// Instrument rewrites a validated module into its instrumented form:
+// gas metering, a stack-depth limiter, an operand-stack limiter and a
+// memory-growth limiter, injected as new types, globals, functions and
+// exports, plus a rewritten body per original function. It is pure and
+// byte-deterministic: the same (original, lim) always produces
+// byte-identical output, the input slice is never modified, and the
+// output never aliases the input's backing array. A function whose
+// frame size exceeds maxFrameSlots is ErrFrameTooLarge.
 func Instrument(original []byte, lim Limits) ([]byte, error) {
 	rest, err := parsePreamble(original)
 	if err != nil {
@@ -63,6 +77,7 @@ func Instrument(original []byte, lim Limits) ([]byte, error) {
 		haveImports    bool
 		importsPayload []byte
 		importCount    uint32
+		importTypes    []uint32
 
 		funcsPayload []byte
 		funcs        []uint32
@@ -111,9 +126,11 @@ func Instrument(original []byte, lim Limits) ([]byte, error) {
 			if err != nil {
 				return nil, fmt.Errorf("import section: count: %w", err)
 			}
-			if err := checkImportsAllFunctions(s.payload); err != nil {
+			its, err := checkImportsAllFunctions(s.payload)
+			if err != nil {
 				return nil, fmt.Errorf("import section: %w", err)
 			}
+			importTypes = its
 			importCount = n
 		case 3:
 			idxs, err := parseFuncsLoose(s.payload)
@@ -185,6 +202,8 @@ func Instrument(original []byte, lim Limits) ([]byte, error) {
 	I := importCount
 	F := uint32(len(funcs))
 	base := I + F
+
+	funcTypes := append(append([]uint32(nil), importTypes...), funcs...)
 
 	out := make([]byte, 0, len(original)+4096)
 	out = append(out, 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00)
@@ -303,7 +322,7 @@ func Instrument(original []byte, lim Limits) ([]byte, error) {
 					return nil, fmt.Errorf("code %d: type index %d: %w", i, funcs[i], ErrNotValidated)
 				}
 				sig := types[funcs[i]]
-				rewritten, err := rewriteBody(bodyBytes, sig, base)
+				rewritten, err := rewriteBody(bodyBytes, sig, base, types, funcTypes)
 				if err != nil {
 					return nil, fmt.Errorf("code %d: %w", i, err)
 				}
@@ -314,7 +333,7 @@ func Instrument(original []byte, lim Limits) ([]byte, error) {
 				return nil, fmt.Errorf("code section: %w", ErrSectionSizeMismatch)
 			}
 		}
-		for _, h := range buildHelperBodies(base, G+0, G+1, memLimit) {
+		for _, h := range buildHelperBodies(base, G+0, G+1, G+2, memLimit) {
 			codeBodies = appendVarU32(codeBodies, uint32(len(h)))
 			codeBodies = append(codeBodies, h...)
 		}
@@ -361,35 +380,39 @@ func splitVecCount(payload []byte) (count uint32, rest []byte, err error) {
 // imported table, memory or global shifts a different index space out from under that
 // arithmetic). A validated module already guarantees this, but Instrument checks it itself
 // instead of trusting that guarantee silently, so a mis-indexed ledger fails closed rather than
-// compiling and running against the wrong global.
-func checkImportsAllFunctions(payload []byte) error {
+// compiling and running against the wrong global. It returns each import's type index, in order,
+// as the first entries of the function index space.
+func checkImportsAllFunctions(payload []byte) ([]uint32, error) {
 	r := newReader(payload)
 	count, err := r.readVecCount()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var typeIdxs []uint32
 	for i := uint32(0); i < count; i++ {
 		if _, err := r.readName(); err != nil { // module name
-			return err
+			return nil, err
 		}
 		if _, err := r.readName(); err != nil { // import name
-			return err
+			return nil, err
 		}
 		desc, err := r.readByte()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if desc != 0x00 {
-			return fmt.Errorf("import %d: kind 0x%02X is not a function import: %w", i, desc, ErrNotValidated)
+			return nil, fmt.Errorf("import %d: kind 0x%02X is not a function import: %w", i, desc, ErrNotValidated)
 		}
-		if _, err := r.readVarU32(); err != nil { // type index
-			return err
+		ti, err := r.readVarU32() // type index
+		if err != nil {
+			return nil, err
 		}
+		typeIdxs = append(typeIdxs, ti)
 	}
 	if r.remaining() != 0 {
-		return ErrSectionSizeMismatch
+		return nil, ErrSectionSizeMismatch
 	}
-	return nil
+	return typeIdxs, nil
 }
 
 // parseTypesLoose decodes a type section payload into per-type
@@ -501,7 +524,7 @@ type Shape struct {
 
 // ShapeOf reads s from an instrumented module: its length, and each section count with
 // Instrument's appended globals and functions subtracted. A module Instrument did not
-// produce (fewer than 2 globals or 6 functions, a malformed section) is ErrNotValidated.
+// produce (fewer than 3 globals or 6 functions, a malformed section) is ErrNotValidated.
 func ShapeOf(instrumented []byte) (Shape, error) {
 	rest, err := parsePreamble(instrumented)
 	if err != nil {
@@ -636,10 +659,11 @@ func encodeFuncType(dst []byte, params, results []byte) []byte {
 }
 
 // appendedTypesBytes returns the 4 types this pass always appends, in the fixed order T+0..T+3.
+// T+1 carries the frame-size parameter of __zenon_enter and __zenon_exit.
 func appendedTypesBytes() []byte {
 	var b []byte
 	b = encodeFuncType(b, []byte{0x7E}, nil)          // T+0: (i64) -> ()
-	b = encodeFuncType(b, nil, nil)                   // T+1: () -> ()
+	b = encodeFuncType(b, []byte{0x7F}, nil)          // T+1: (i32) -> ()
 	b = encodeFuncType(b, []byte{0x7F}, []byte{0x7F}) // T+2: (i32) -> (i32)
 	b = encodeFuncType(b, nil, []byte{0x7E})          // T+3: () -> (i64)
 	return b
@@ -658,11 +682,12 @@ func appendedFuncsBytes(T uint32) []byte {
 	return b
 }
 
-// appendedGlobalsBytes returns the 2 appended globals: __zenon_gas (mut i64, init 0) and
-// __zenon_depth (mut i32, init 0). Neither is exported.
+// appendedGlobalsBytes returns the 3 appended globals: __zenon_gas (mut i64, init 0),
+// __zenon_depth (mut i32, init 0) and __zenon_slots (mut i32, init 0). None is exported.
 func appendedGlobalsBytes() []byte {
 	b := []byte{0x7E, 0x01, 0x42, 0x00, 0x0B}   // __zenon_gas: mut i64, init i64.const 0; end
 	b = append(b, 0x7F, 0x01, 0x41, 0x00, 0x0B) // __zenon_depth: mut i32, init i32.const 0; end
+	b = append(b, 0x7F, 0x01, 0x41, 0x00, 0x0B) // __zenon_slots: mut i32, init i32.const 0; end
 	return b
 }
 
@@ -853,17 +878,29 @@ func segmentLeaderTotals(instrBytes []byte, instrs []instrRecord) ([]uint64, err
 	return totals, nil
 }
 
-// rewriteBody rewrites one original function body into its instrumented form: a call to
-// __zenon_enter, a wrapper block (whose type mirrors sig's result, or void), the original
-// instructions with segment charges, memory.grow and return rewritten in place, the final
-// end's own segment charge if it is itself a leader with a non-zero total (load-bearing: see the
-// emission site below for why), the wrapper's end, a call to __zenon_exit, and the function's own
-// end. The entry segment's charge includes LocalsEntryCost of the declared-locals sum
-// decodeBody returns. base is I+F, the index of the first entity this pass appends.
-func rewriteBody(body []byte, sig funcSig, base uint32) ([]byte, error) {
+// rewriteBody rewrites one original function body into its instrumented
+// form: the frame size and a call to __zenon_enter, a wrapper block
+// (whose type mirrors sig's result, or void), the original instructions
+// with segment charges, memory.grow and return rewritten in place, the
+// final end's own segment charge if it is itself a leader with a
+// non-zero total (load-bearing: see the emission site below for why),
+// the wrapper's end, the frame size and a call to __zenon_exit, and the
+// function's own end. Every call to __zenon_enter or __zenon_exit is
+// preceded by an i32.const of the function's frame size. The entry
+// segment's charge includes LocalsEntryCost of the declared-locals sum
+// decodeBody returns. base is I+F, the index of the first entity this
+// pass appends.
+func rewriteBody(body []byte, sig funcSig, base uint32, types []funcSig, funcTypes []uint32) ([]byte, error) {
 	localsBytes, instrBytes, instrs, finalEnd, declared, err := decodeBody(body)
 	if err != nil {
 		return nil, err
+	}
+	frame, err := frameSlots(instrBytes, instrs, sig, declared, types, funcTypes)
+	if err != nil {
+		return nil, err
+	}
+	if frame > maxFrameSlots {
+		return nil, fmt.Errorf("frame of %d slots exceeds MaxFrameSlots %d: %w", frame, maxFrameSlots, ErrFrameTooLarge)
 	}
 	segTotal, err := segmentLeaderTotals(instrBytes, instrs)
 	if err != nil {
@@ -874,6 +911,8 @@ func rewriteBody(body []byte, sig funcSig, base uint32) ([]byte, error) {
 	out := make([]byte, 0, len(body)+32)
 	out = append(out, localsBytes...)
 
+	out = append(out, 0x41)
+	out = appendVarS32(out, int32(frame)) // i32.const <frame>
 	out = append(out, 0x10)
 	out = appendVarU32(out, base+1) // call __zenon_enter
 
@@ -897,6 +936,8 @@ func rewriteBody(body []byte, sig funcSig, base uint32) ([]byte, error) {
 			out = append(out, 0x10)
 			out = appendVarU32(out, base+3)
 		case 0x0F: // return: call __zenon_exit before the byte itself
+			out = append(out, 0x41)
+			out = appendVarS32(out, int32(frame))
 			out = append(out, 0x10)
 			out = appendVarU32(out, base+2)
 			out = append(out, instrBytes[rec.start:rec.end]...)
@@ -917,6 +958,8 @@ func rewriteBody(body []byte, sig funcSig, base uint32) ([]byte, error) {
 	}
 
 	out = append(out, 0x0B) // end (closes the wrapper block)
+	out = append(out, 0x41)
+	out = appendVarS32(out, int32(frame)) // i32.const <frame>
 	out = append(out, 0x10)
 	out = appendVarU32(out, base+2) // call __zenon_exit
 	out = append(out, 0x0B)         // end (closes the function)
@@ -926,11 +969,11 @@ func rewriteBody(body []byte, sig funcSig, base uint32) ([]byte, error) {
 
 // buildHelperBodies returns the 6 injected functions' bodies, each preceded by its own empty
 // (0x00) locals vector, in the fixed order base+0..base+5.
-func buildHelperBodies(base, gasGlobal, depthGlobal, memLimit uint32) [][]byte {
+func buildHelperBodies(base, gasGlobal, depthGlobal, slotsGlobal, memLimit uint32) [][]byte {
 	return [][]byte{
 		buildCharge(gasGlobal),
-		buildEnter(depthGlobal),
-		buildExit(depthGlobal),
+		buildEnter(depthGlobal, slotsGlobal),
+		buildExit(depthGlobal, slotsGlobal),
 		buildGrow(base, memLimit),
 		buildGasGet(gasGlobal),
 		buildGasSet(gasGlobal),
@@ -961,9 +1004,10 @@ func buildCharge(gasGlobal uint32) []byte {
 	return b
 }
 
-// buildEnter builds __zenon_enter()'s body: admits maxStackDepth frames and traps on the next
-// one.
-func buildEnter(depthGlobal uint32) []byte {
+// buildEnter builds __zenon_enter(param i32 frame)'s body: it admits maxStackDepth frames and
+// maxOperandStackValues slots across the live frames, and traps on the frame that exceeds
+// either.
+func buildEnter(depthGlobal, slotsGlobal uint32) []byte {
 	b := []byte{0x00}
 	b = append(b, 0x23)
 	b = appendVarU32(b, depthGlobal) // global.get <depth>
@@ -979,12 +1023,27 @@ func buildEnter(depthGlobal uint32) []byte {
 	b = append(b, 0x04, 0x40)          // if
 	b = append(b, 0x00)                //   unreachable
 	b = append(b, 0x0B)                // end
-	b = append(b, 0x0B)                // end
+	b = append(b, 0x23)
+	b = appendVarU32(b, slotsGlobal) // global.get <slots>
+	b = append(b, 0x20, 0x00)        // local.get 0
+	b = append(b, 0x6A)              // i32.add
+	b = append(b, 0x24)
+	b = appendVarU32(b, slotsGlobal) // global.set <slots>
+	b = append(b, 0x23)
+	b = appendVarU32(b, slotsGlobal) // global.get <slots>
+	b = append(b, 0x41)
+	b = appendVarS32(b, maxOperandStackValues) // i32.const <maxOperandStackValues>
+	b = append(b, 0x4B)                        // i32.gt_u
+	b = append(b, 0x04, 0x40)                  // if
+	b = append(b, 0x00)                        //   unreachable
+	b = append(b, 0x0B)                        // end
+	b = append(b, 0x0B)                        // end
 	return b
 }
 
-// buildExit builds __zenon_exit()'s body.
-func buildExit(depthGlobal uint32) []byte {
+// buildExit builds __zenon_exit(param i32 frame)'s body: it removes the frame that
+// __zenon_enter added.
+func buildExit(depthGlobal, slotsGlobal uint32) []byte {
 	b := []byte{0x00}
 	b = append(b, 0x23)
 	b = appendVarU32(b, depthGlobal) // global.get <depth>
@@ -992,6 +1051,12 @@ func buildExit(depthGlobal uint32) []byte {
 	b = append(b, 0x6B)              // i32.sub
 	b = append(b, 0x24)
 	b = appendVarU32(b, depthGlobal) // global.set <depth>
+	b = append(b, 0x23)
+	b = appendVarU32(b, slotsGlobal) // global.get <slots>
+	b = append(b, 0x20, 0x00)        // local.get 0
+	b = append(b, 0x6B)              // i32.sub
+	b = append(b, 0x24)
+	b = appendVarU32(b, slotsGlobal) // global.set <slots>
 	b = append(b, 0x0B)              // end
 	return b
 }

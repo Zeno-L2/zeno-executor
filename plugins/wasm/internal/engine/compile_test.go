@@ -172,6 +172,8 @@ var testLimits = module.Limits{
 	MaxFunctions:           8,
 	MaxTotalElementEntries: 16,
 	MaxTypeCount:           8,
+	MaxTypeParams:          1000,
+	MaxExportNameLength:    256,
 }
 
 func TestCompileAcceptsValidatorAcceptedModule(t *testing.T) {

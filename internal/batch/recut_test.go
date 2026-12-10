@@ -246,7 +246,7 @@ func TestRecordsRebuildAMixedBatch(t *testing.T) {
 	}
 	inputs[1].Fee = u256N(4)
 	dom := &fakeDomain{steps: []fakeStep{
-		{effects: withdrawalEffects(contractID, 0, assetA, u256N(11))},
+		{effects: claiming(withdrawalEffects(contractID, 0, assetA, u256N(11)), u256N(30))},
 		{effects: refundEffects(1, assetB, u256N(7))},
 		{effects: domain.Effects{
 			Status:     codec.StatusSuccess,

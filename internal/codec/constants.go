@@ -16,6 +16,10 @@ const (
 	RuntimeConfigVersion   uint16 = 1
 )
 
+// DAModeBestEffort is the only DA mode Settlement approves for a
+// domain.
+const DAModeBestEffort uint8 = 0
+
 // Limits enforced by the codec. Beyond these, the codec enforces only
 // the RuntimeConfig its encoders and decoders take.
 const (
@@ -39,11 +43,13 @@ const (
 	// RuntimeReadValueBytes is the most value bytes the WASM runtime
 	// reads itself in one input: the code hash, pre code hash and
 	// owner leaves of 32 bytes each, the 1-byte upgrade policy leaf
-	// and the 16-byte quota leaf.
+	// and the 16-byte quota leaf. It counts the fixed leaves only, not
+	// the custody-balance leaves.
 	RuntimeReadValueBytes = 32 + 32 + 32 + 1 + 16
 	// RuntimeReadKeys is the most distinct state keys the WASM runtime
 	// reads itself in one input: the keys of the leaves counted in
-	// RuntimeReadValueBytes.
+	// RuntimeReadValueBytes. It counts the fixed leaves only, not the
+	// custody-balance leaves.
 	RuntimeReadKeys = 5
 	// WitnessKeyGas is the gas the WASM runtime charges for each
 	// distinct state key an input proves (the gas table's

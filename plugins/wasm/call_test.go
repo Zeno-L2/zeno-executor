@@ -736,6 +736,55 @@ func TestPreloadChargeShortBudgetSkipsModuleLoad(t *testing.T) {
 	}
 }
 
+func TestApplyCacheHitSkipsModuleLoad(t *testing.T) {
+	f := buildSuccessFixture(t)
+	p := newTestPlugin(t)
+	seedPreload(t, p, f, true)
+
+	cold, err := p.Apply(f.state(), f.input("CallL2"))
+	if err != nil {
+		t.Fatalf("Apply (first): %v", err)
+	}
+
+	tier := &countingTier{codeTier: p.store, gets: map[entryKind]int{}}
+	p.store = tier
+	warm, err := p.Apply(f.state(), f.input("CallL2"))
+	if err != nil {
+		t.Fatalf("Apply (cache hit): %v", err)
+	}
+	if n := tier.gets[entryInstrumentedModule] + tier.gets[entryAssembledModule]; n != 0 {
+		t.Fatalf("cache-hit module tier reads = %d, want 0", n)
+	}
+	if n := tier.gets[entryModuleShape]; n != 1 {
+		t.Fatalf("cache-hit shape reads = %d, want 1", n)
+	}
+	if !reflect.DeepEqual(cold, warm) {
+		t.Fatalf("cache-hit Effects differ from the first:\nfirst=%+v\nhit=%+v", cold, warm)
+	}
+
+	// A new engine holds no compiled module, so the same input loads
+	// the instrumented module once.
+	if err := p.engine.Close(); err != nil {
+		t.Fatalf("engine Close: %v", err)
+	}
+	fresh, err := engine.New()
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	p.engine = fresh
+	tier.gets = map[entryKind]int{}
+	reloaded, err := p.Apply(f.state(), f.input("CallL2"))
+	if err != nil {
+		t.Fatalf("Apply (new engine): %v", err)
+	}
+	if n := tier.gets[entryInstrumentedModule]; n != 1 {
+		t.Fatalf("new-engine instrumented reads = %d, want 1", n)
+	}
+	if !reflect.DeepEqual(cold, reloaded) {
+		t.Fatalf("new-engine Effects differ from the first:\nfirst=%+v\nnew=%+v", cold, reloaded)
+	}
+}
+
 func TestPreloadChargeWithoutModuleTiers(t *testing.T) {
 	f := buildSuccessFixture(t)
 	p := newTestPlugin(t)
@@ -875,13 +924,24 @@ func chunkedFixture(t *testing.T) (*Plugin, successFixture) {
 	return p, f
 }
 
+// piecesHash is SHA3-256 over the SHA3-256 of each piece, in order:
+// the chunks_hash Settlement computes from the chunks it accepted.
+func piecesHash(pieces ...[]byte) types.Hash {
+	var all []byte
+	for _, piece := range pieces {
+		h := crypto.Hash(piece)
+		all = append(all, h...)
+	}
+	return types.NewHash(all)
+}
+
 func TestApplyChunkedFinalize(t *testing.T) {
 	const plasma = 10_000_000
 	ctxWith := func(data []byte) domain.InputContext {
 		return domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 3, MomentumHeight: 5, MomentumTime: 6, L1Sender: types.Address{1, 2, 3}, SourceData: data}
 	}
 	finalize := func(f successFixture, payload []byte, totalSize uint64, hash types.Hash) Input {
-		return Input{Ctx: ctxWith(payload), Args: codec.ChunkedInputFinalizeArgs{TargetContract: f.contractID, PlasmaLimit: plasma, PayloadHash: hash, TotalSize: totalSize}}
+		return Input{Ctx: ctxWith(payload), Args: codec.ChunkedInputFinalizeArgs{TargetContract: f.contractID, PlasmaLimit: plasma, PayloadHash: hash, TotalSize: totalSize, ChunksHash: codec.PayloadChunksHash(payload)}}
 	}
 	payloadOf := func(n int) []byte {
 		b := make([]byte, n)
@@ -964,6 +1024,9 @@ func TestApplyChunkedFinalize(t *testing.T) {
 			return b
 		}},
 	}
+	// The accepted chunks are the supplied bytes, which do not hash to
+	// payload_hash or are not total_size long: the sender's mismatch,
+	// VALIDATION_FAILED.
 	for _, row := range mismatches {
 		t.Run(row.name+" is VALIDATION_FAILED", func(t *testing.T) {
 			p, f := chunkedFixture(t)
@@ -995,11 +1058,100 @@ func TestApplyChunkedFinalize(t *testing.T) {
 		})
 	}
 
+	const piece = 15 * 1024
+
+	runsOnPieces := func(name string, size int, split func(p []byte) [][]byte) {
+		t.Run(name, func(t *testing.T) {
+			p, f := chunkedFixture(t)
+			payload := payloadOf(size)
+			in := finalize(f, payload, uint64(len(payload)), hashOf(crypto.Hash(payload)))
+			args := in.Args.(codec.ChunkedInputFinalizeArgs)
+			args.ChunksHash = piecesHash(split(payload)...)
+			in.Args = args
+			eff, err := p.Apply(f.state(), in)
+			if err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			if eff.Status != codec.StatusSuccess {
+				t.Fatalf("Status = %d, want SUCCESS", eff.Status)
+			}
+		})
+	}
+	runsOnPieces("three pieces that hash to chunks_hash run", 2*piece+1, func(p []byte) [][]byte {
+		return [][]byte{p[:piece], p[piece : 2*piece], p[2*piece:]}
+	})
+	runsOnPieces("two full pieces that hash to chunks_hash run", 2*piece, func(p []byte) [][]byte {
+		return [][]byte{p[:piece], p[piece:]}
+	})
+
+	accepted := payloadOf(2*piece + 1)
+	acceptedChunks := piecesHash(accepted[:piece], accepted[piece:2*piece], accepted[2*piece:])
+	changed := func(i int) []byte {
+		b := append([]byte(nil), accepted...)
+		b[i] ^= 1
+		return b
+	}
+	notAccepted := []struct {
+		name   string
+		source []byte
+	}{
+		{"a byte changed in the first piece", changed(17)},
+		{"a byte changed in the last piece", changed(2 * piece)},
+		{"the last byte removed", append([]byte(nil), accepted[:2*piece]...)},
+		{"a byte appended", append(append([]byte(nil), accepted...), 0)},
+	}
+	// Each row's bytes also fail payload_hash or total_size, so these
+	// rows pin that the chunks_hash check is not skipped when the
+	// payload check fails.
+	for _, row := range notAccepted {
+		t.Run("bytes that are not the accepted chunks halt before any read: "+row.name, func(t *testing.T) {
+			p, f := chunkedFixture(t)
+			in := finalize(f, row.source, uint64(len(accepted)), hashOf(crypto.Hash(accepted)))
+			args := in.Args.(codec.ChunkedInputFinalizeArgs)
+			args.ChunksHash = acceptedChunks
+			in.Args = args
+			state := f.state()
+			eff, err := p.Apply(state, in)
+			if !errors.Is(err, ErrChunksHashMismatch) {
+				t.Fatalf("Apply error = %v, want ErrChunksHashMismatch", err)
+			}
+			if !reflect.DeepEqual(eff, domain.Effects{}) {
+				t.Fatalf("Effects = %+v, want none", eff)
+			}
+			if len(state.reads) != 0 {
+				t.Fatalf("state reads = %v, want none", state.reads)
+			}
+		})
+	}
+
+	// The supplied bytes pass payload_hash and total_size and fail only
+	// chunks_hash: a payload substituted for the one Settlement
+	// accepted.
+	t.Run("substituted bytes that pass the payload check halt before any read", func(t *testing.T) {
+		p, f := chunkedFixture(t)
+		supplied := changed(17)
+		in := finalize(f, supplied, uint64(len(supplied)), hashOf(crypto.Hash(supplied)))
+		args := in.Args.(codec.ChunkedInputFinalizeArgs)
+		args.ChunksHash = acceptedChunks
+		in.Args = args
+		state := f.state()
+		eff, err := p.Apply(state, in)
+		if !errors.Is(err, ErrChunksHashMismatch) {
+			t.Fatalf("Apply error = %v, want ErrChunksHashMismatch", err)
+		}
+		if !reflect.DeepEqual(eff, domain.Effects{}) {
+			t.Fatalf("Effects = %+v, want none", eff)
+		}
+		if len(state.reads) != 0 {
+			t.Fatalf("state reads = %v, want none", state.reads)
+		}
+	})
+
 	t.Run("mismatch against an undeployed target has a zero code hash", func(t *testing.T) {
 		p, f := chunkedFixture(t)
 		good := payloadOf(300)
 		undeployed := types.Hash{9, 9, 9}
-		in := Input{Ctx: ctxWith(good[:len(good)-1]), Args: codec.ChunkedInputFinalizeArgs{TargetContract: undeployed, PlasmaLimit: plasma, PayloadHash: hashOf(crypto.Hash(good)), TotalSize: uint64(len(good))}}
+		in := Input{Ctx: ctxWith(good[:len(good)-1]), Args: codec.ChunkedInputFinalizeArgs{TargetContract: undeployed, PlasmaLimit: plasma, PayloadHash: hashOf(crypto.Hash(good)), TotalSize: uint64(len(good)), ChunksHash: codec.PayloadChunksHash(good[:len(good)-1])}}
 		state := f.state()
 		eff, err := p.Apply(state, in)
 		if err != nil {

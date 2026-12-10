@@ -44,6 +44,9 @@ type BatchCommitment struct {
 // ErrNonEmptyProofData. Each of the three Versions fields must equal
 // its package constant, checked in wire order, first mismatch wins,
 // so Encode never emits bytes DecodeBatchCommitment would reject.
+// DAMode must be DAModeBestEffort and SubmittedAtHeight 0, the only
+// values Settlement accepts (ErrInvalidDAMode,
+// ErrNonZeroSubmittedAtHeight otherwise).
 func (c BatchCommitment) Encode() ([]byte, error) {
 	versionFields := []struct {
 		want uint16
@@ -57,6 +60,13 @@ func (c BatchCommitment) Encode() ([]byte, error) {
 		if field.got != field.want {
 			return nil, fmt.Errorf("codec: encode batch commitment: %w", ErrUnknownVersion)
 		}
+	}
+
+	if c.DAMode != DAModeBestEffort {
+		return nil, fmt.Errorf("codec: encode batch commitment: DAMode %d: %w", c.DAMode, ErrInvalidDAMode)
+	}
+	if c.SubmittedAtHeight != 0 {
+		return nil, fmt.Errorf("codec: encode batch commitment: SubmittedAtHeight %d: %w", c.SubmittedAtHeight, ErrNonZeroSubmittedAtHeight)
 	}
 
 	if len(c.ProofData) != 0 {
@@ -93,7 +103,9 @@ func (c BatchCommitment) Encode() ([]byte, error) {
 // turn, rejecting a mismatch with ErrUnknownVersion before the body is
 // read. feeTotal is any 256-bit value.
 // proofData must be the zero-length encoding (ErrNonEmptyProofData
-// otherwise), and trailing bytes after it are rejected.
+// otherwise), and trailing bytes after it are rejected. DAMode must be
+// DAModeBestEffort and SubmittedAtHeight 0, the only values Settlement
+// accepts (ErrInvalidDAMode, ErrNonZeroSubmittedAtHeight otherwise).
 func DecodeBatchCommitment(b []byte) (BatchCommitment, error) {
 	r := newReader(b)
 	var c BatchCommitment
@@ -148,11 +160,17 @@ func DecodeBatchCommitment(b []byte) (BatchCommitment, error) {
 	if c.DAMode, err = r.u8(); err != nil {
 		return c, fmt.Errorf("codec: decode batch commitment: %w", err)
 	}
+	if c.DAMode != DAModeBestEffort {
+		return c, fmt.Errorf("codec: decode batch commitment: DAMode %d: %w", c.DAMode, ErrInvalidDAMode)
+	}
 	if c.ExecutorID, err = r.address(); err != nil {
 		return c, fmt.Errorf("codec: decode batch commitment: %w", err)
 	}
 	if c.SubmittedAtHeight, err = r.u64(); err != nil {
 		return c, fmt.Errorf("codec: decode batch commitment: %w", err)
+	}
+	if c.SubmittedAtHeight != 0 {
+		return c, fmt.Errorf("codec: decode batch commitment: SubmittedAtHeight %d: %w", c.SubmittedAtHeight, ErrNonZeroSubmittedAtHeight)
 	}
 
 	afs, err := decodeAssetFlowSummaryBody(r)

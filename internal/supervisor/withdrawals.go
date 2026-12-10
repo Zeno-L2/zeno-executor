@@ -1,9 +1,11 @@
 package supervisor
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -61,6 +63,104 @@ type BatchRef struct {
 type storedFile struct {
 	Version uint32 `json:"version"`
 	StoredBatch
+}
+
+// decodeStoredFile decodes one store file a token at a time. It
+// refuses a withdrawals array longer than ipc.MaxHandOffWithdrawals
+// before it decodes the element past that count, so the memory it
+// holds is bounded by the count and not by the file. An unknown key,
+// a repeated key, a value of the wrong JSON type or bytes after the
+// object are errors.
+func decodeStoredFile(data []byte) (storedFile, error) {
+	var f storedFile
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := expectDelim(dec, '{'); err != nil {
+		return storedFile{}, err
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return storedFile{}, err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return storedFile{}, fmt.Errorf("unexpected token %v, want a key", tok)
+		}
+		if seen[key] {
+			return storedFile{}, fmt.Errorf("repeated key %q", key)
+		}
+		seen[key] = true
+
+		switch key {
+		case "version":
+			err = dec.Decode(&f.Version)
+		case "domainId":
+			err = dec.Decode(&f.DomainID)
+		case "batchId":
+			err = dec.Decode(&f.BatchID)
+		case "verified":
+			err = dec.Decode(&f.Verified)
+		case "outboxRoot":
+			err = dec.Decode(&f.OutboxRoot)
+		case "withdrawals":
+			f.Withdrawals, err = decodeStoredWithdrawals(dec)
+		default:
+			err = fmt.Errorf("unknown key %q", key)
+		}
+		if err != nil {
+			return storedFile{}, err
+		}
+	}
+	if err := expectDelim(dec, '}'); err != nil {
+		return storedFile{}, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return storedFile{}, errors.New("bytes after the object")
+	}
+	return f, nil
+}
+
+// decodeStoredWithdrawals decodes the withdrawals value: null, or an
+// array of at most ipc.MaxHandOffWithdrawals entries.
+func decodeStoredWithdrawals(dec *json.Decoder) ([]StoredWithdrawal, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok == nil {
+		return nil, nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return nil, fmt.Errorf("withdrawals: unexpected token %v, want an array", tok)
+	}
+	var list []StoredWithdrawal
+	for dec.More() {
+		if len(list) >= ipc.MaxHandOffWithdrawals {
+			return nil, fmt.Errorf("withdrawals: more than %d entries", ipc.MaxHandOffWithdrawals)
+		}
+		var w StoredWithdrawal
+		if err := dec.Decode(&w); err != nil {
+			return nil, err
+		}
+		list = append(list, w)
+	}
+	if err := expectDelim(dec, ']'); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// expectDelim reads the next token and requires it to be want.
+func expectDelim(dec *json.Decoder, want json.Delim) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != want {
+		return fmt.Errorf("unexpected token %v, want %q", tok, rune(want))
+	}
+	return nil
 }
 
 // withdrawalStore is one domain's hand-offs, one file per batch. Safe
@@ -151,8 +251,8 @@ func (s *withdrawalStore) read(batchID uint64) (StoredBatch, error) {
 		if err != nil {
 			return StoredBatch{}, err
 		}
-		var f storedFile
-		if err := json.Unmarshal(data, &f); err != nil {
+		f, err := decodeStoredFile(data)
+		if err != nil {
 			return StoredBatch{}, err
 		}
 		if f.Version != withdrawalStoreVersion {

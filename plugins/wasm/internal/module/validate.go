@@ -22,6 +22,8 @@ type Limits struct {
 	MaxFunctions           uint32 // locally defined functions
 	MaxTotalElementEntries uint64 // function-index entries summed across the element section
 	MaxTypeCount           uint32 // declared function types
+	MaxTypeParams          uint32 // a declared function type's params
+	MaxExportNameLength    uint32 // bytes of one export name
 }
 
 // funcSig is one type section entry's parameter and result valtypes.
@@ -115,7 +117,7 @@ func Validate(wasm []byte, lim Limits) error {
 		case 6:
 			perr = parseGlobals(s.payload, &m, lim)
 		case 7:
-			perr = parseExports(s.payload, &m)
+			perr = parseExports(s.payload, &m, lim)
 		case 8:
 			perr = fmt.Errorf("start section present: %w", ErrStartSection)
 		case 9:
@@ -155,7 +157,7 @@ func requireCoreExports(m *moduleInfo) error {
 }
 
 // parseTypes validates the type section. It also caps a declared type's
-// parameter count against lim.MaxLocalsPerFunction and accumulates the
+// parameter count against lim.MaxTypeParams and accumulates the
 // running total across the whole type section against
 // lim.MaxTotalParams, in the same early-exit shape as parseCode's
 // MaxTotalLocals accumulator: wazero's decode-time cache key for a
@@ -186,8 +188,8 @@ func parseTypes(payload []byte, m *moduleInfo, lim Limits) error {
 		if err != nil {
 			return fmt.Errorf("type %d: params: %w", i, err)
 		}
-		if uint64(len(params)) > uint64(lim.MaxLocalsPerFunction) {
-			return fmt.Errorf("type %d: %d params exceeds MaxLocalsPerFunction %d: %w", i, len(params), lim.MaxLocalsPerFunction, ErrTooManyParams)
+		if uint64(len(params)) > uint64(lim.MaxTypeParams) {
+			return fmt.Errorf("type %d: %d params exceeds MaxTypeParams %d: %w", i, len(params), lim.MaxTypeParams, ErrTooManyParams)
 		}
 		totalParams += uint64(len(params))
 		if totalParams > lim.MaxTotalParams {
@@ -425,7 +427,7 @@ func parseGlobals(payload []byte, m *moduleInfo, lim Limits) error {
 
 // parseExports validates the export section; requireCoreExports checks
 // the required run and memory exports.
-func parseExports(payload []byte, m *moduleInfo) error {
+func parseExports(payload []byte, m *moduleInfo, lim Limits) error {
 	r := newReader(payload)
 	count, err := r.readVecCount()
 	if err != nil {
@@ -435,6 +437,9 @@ func parseExports(payload []byte, m *moduleInfo) error {
 		name, err := r.readName()
 		if err != nil {
 			return fmt.Errorf("export %d: name: %w", i, err)
+		}
+		if uint64(len(name)) > uint64(lim.MaxExportNameLength) {
+			return fmt.Errorf("export %d: name of %d bytes exceeds MaxExportNameLength %d: %w", i, len(name), lim.MaxExportNameLength, ErrExportNameTooLong)
 		}
 		kind, err := r.readByte()
 		if err != nil {

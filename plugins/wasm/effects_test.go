@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -503,38 +504,6 @@ func TestSettleAttribution(t *testing.T) {
 			t.Fatalf("Status = %v, want StatusRuntimeFault (2a precedes step 3)", got.Status)
 		}
 	})
-
-	burn := func(eff codec.ContractEffects) codec.ContractEffects {
-		eff.Outbox = append(eff.Outbox, codec.OutboxMessage{
-			SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 1,
-			Target: codec.L1Burn{Asset: codec.AssetIDFromZTS(types.ZnnTokenStandard), Amount: u256(5)},
-		})
-		return eff
-	}
-
-	t.Run("OutboxBurn", func(t *testing.T) {
-		eff := burn(validEffects(s, 500))
-		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
-		if err != nil {
-			t.Fatalf("settle: %v", err)
-		}
-		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
-			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
-		}
-		assertRefundOnlyShape(t, s, got)
-	})
-
-	t.Run("OutboxBurnPrecedesReservedKeyCheck", func(t *testing.T) {
-		eff := burn(validEffects(s, 500))
-		eff.StateDiff = []codec.LocalStateDiffEntry{{LocalKey: keyCodeHash, Value: []byte{1}}}
-		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
-		if err != nil {
-			t.Fatalf("settle: %v", err)
-		}
-		if got.Status != codec.StatusRuntimeFault {
-			t.Fatalf("Status = %v, want StatusRuntimeFault (step 2 precedes step 3)", got.Status)
-		}
-	})
 }
 
 func TestSettleDuplicateDerivedKeys(t *testing.T) {
@@ -847,9 +816,9 @@ func TestSettleSuccessStateDiffSortedAndDeletionsPreserved(t *testing.T) {
 	if got.Status != codec.StatusSuccess {
 		t.Fatalf("Status = %v, want StatusSuccess", got.Status)
 	}
-	// The two contract entries plus the runtime's quota entry.
-	if len(got.StateDiff) != 3 {
-		t.Fatalf("len(StateDiff) = %d, want 3", len(got.StateDiff))
+	// The two contract entries plus the runtime's quota and custody entries.
+	if len(got.StateDiff) != 4 {
+		t.Fatalf("len(StateDiff) = %d, want 4", len(got.StateDiff))
 	}
 	for i := 1; i < len(got.StateDiff); i++ {
 		if string(got.StateDiff[i-1].Path[:]) > string(got.StateDiff[i].Path[:]) {
@@ -867,6 +836,31 @@ func TestSettleSuccessStateDiffSortedAndDeletionsPreserved(t *testing.T) {
 	}
 	if !foundDeletion {
 		t.Fatal("deletion entry not found in StateDiff")
+	}
+}
+
+// custodyLeaf is the 32-byte custody-balance leaf holding v.
+func custodyLeaf(t *testing.T, v *big.Int) []byte {
+	t.Helper()
+	u := u256FromBig(t, v)
+	return u[:]
+}
+
+// seedBalance puts a custody-balance leaf of v for asset into s's state, which must be a
+// *mapState.
+func seedBalance(t *testing.T, s settlement, asset codec.AssetID, v *big.Int) {
+	t.Helper()
+	s.State.(*mapState).values[custodyPath(s.ContractID, asset)] = custodyLeaf(t, v)
+}
+
+// seedCovering seeds s's custody balances so every debit of eff's contract withdrawals and
+// burns passes step 4a, as coverBalances does for a vector.
+func seedCovering(t *testing.T, s settlement, eff codec.ContractEffects) {
+	t.Helper()
+	for asset, balance := range coverBalances(t, encodeEffects(t, eff), s.DepositAsset) {
+		if balance.Sign() > 0 {
+			seedBalance(t, s, asset, balance)
+		}
 	}
 }
 
@@ -915,10 +909,11 @@ func TestSettleStep5aCaps(t *testing.T) {
 		for i, w := range ws {
 			eff.Outbox = append(eff.Outbox, codec.OutboxMessage{
 				SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: uint32(i),
-				Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: w.asset, Amount: u256(w.amount)},
+				Target: codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: w.asset, Amount: u256(w.amount)},
 			})
 		}
 		lastEff = eff
+		seedCovering(t, s, eff)
 		return s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
 	}
 	table := func(m capTable) capFunc {
@@ -952,15 +947,6 @@ func TestSettleStep5aCaps(t *testing.T) {
 		got, err := settle(t, s, withdrawal{assetC, 1})
 		if err != nil || got.Status != codec.StatusRuntimeFault {
 			t.Fatalf("settle = %v, %v; want RUNTIME_FAULT", got.Status, err)
-		}
-	})
-
-	t.Run("UnconfiguredZero", func(t *testing.T) {
-		s := baseSettlement()
-		s.Caps = table(capTable{assetA: u256(10)})
-		got, err := settle(t, s, withdrawal{assetC, 0})
-		if err != nil || got.Status != codec.StatusSuccess {
-			t.Fatalf("settle = %v, %v; want StatusSuccess", got.Status, err)
 		}
 	})
 
@@ -1009,6 +995,7 @@ func TestSettleStep5aRejects(t *testing.T) {
 
 	assertRejected := func(t *testing.T, s settlement, eff codec.ContractEffects) {
 		t.Helper()
+		seedCovering(t, s, eff)
 		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
 		if err != nil {
 			t.Fatalf("settle: %v", err)
@@ -1025,7 +1012,7 @@ func TestSettleStep5aRejects(t *testing.T) {
 			Version:          codec.ExecutionResultVersion,
 			GlobalInputIndex: s.GlobalInputIndex,
 			Outbox: []codec.OutboxMessage{
-				{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 0, Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: withdrawalAsset(1), Amount: u256FromBig(t, over)}},
+				{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 0, Target: codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: withdrawalAsset(1), Amount: u256FromBig(t, over)}},
 			},
 			ClaimedDeposit: codec.U256{},
 		}
@@ -1037,7 +1024,7 @@ func TestSettleStep5aRejects(t *testing.T) {
 		s.DepositAmount = codec.U256{} // isolate the footprint check to the withdrawal messages alone
 		outbox := make([]codec.OutboxMessage, codec.MaxAssetsPerBatch+1)
 		for i := range outbox {
-			outbox[i] = codec.OutboxMessage{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: uint32(i), Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: withdrawalAsset(byte(i + 1)), Amount: u256(1)}}
+			outbox[i] = codec.OutboxMessage{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: uint32(i), Target: codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: withdrawalAsset(byte(i + 1)), Amount: u256(1)}}
 		}
 		eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: s.GlobalInputIndex, Outbox: outbox, ClaimedDeposit: codec.U256{}}
 		assertRejected(t, s, eff)
@@ -1048,7 +1035,7 @@ func TestSettleStep5aRejects(t *testing.T) {
 		s.DepositAsset = withdrawalAsset(200) // distinct from every withdrawal asset below
 		outbox := make([]codec.OutboxMessage, codec.MaxAssetsPerBatch)
 		for i := range outbox {
-			outbox[i] = codec.OutboxMessage{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: uint32(i), Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: withdrawalAsset(byte(i + 1)), Amount: u256(1)}}
+			outbox[i] = codec.OutboxMessage{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: uint32(i), Target: codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: withdrawalAsset(byte(i + 1)), Amount: u256(1)}}
 		}
 		eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: s.GlobalInputIndex, Outbox: outbox, ClaimedDeposit: codec.U256{}}
 		assertRejected(t, s, eff)
@@ -1065,8 +1052,9 @@ func TestSettleStep5aAdmits(t *testing.T) {
 		s := baseSettlement() // DepositAsset is the zero AssetID, DepositAmount 1000
 		eff := validEffects(s, 0)
 		eff.Outbox = []codec.OutboxMessage{
-			{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 0, Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: withdrawalAsset(1), Amount: u256FromBig(t, twoPow255())}},
+			{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 0, Target: codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: withdrawalAsset(1), Amount: u256FromBig(t, twoPow255())}},
 		}
+		seedCovering(t, s, eff)
 		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: 1000, ResultBlob: encodeEffects(t, eff)})
 		if err != nil {
 			t.Fatalf("settle: %v", err)
@@ -1082,8 +1070,9 @@ func TestSettleStep5aAdmits(t *testing.T) {
 		s.DepositAmount = u256FromBig(t, new(big.Int).Sub(twoPow255(), big.NewInt(1)))
 		eff := validEffects(s, 0)
 		eff.Outbox = []codec.OutboxMessage{
-			{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 0, Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: withdrawalAsset(1), Amount: u256FromBig(t, twoPow255())}},
+			{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 0, Target: codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: withdrawalAsset(1), Amount: u256FromBig(t, twoPow255())}},
 		}
+		seedCovering(t, s, eff)
 		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: 1000, ResultBlob: encodeEffects(t, eff)})
 		if err != nil {
 			t.Fatalf("settle: %v", err)
@@ -1443,9 +1432,10 @@ func TestSettleStep5aDebitBound(t *testing.T) {
 		eff := validEffects(s, 0)
 		eff.Outbox = []codec.OutboxMessage{{
 			SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 0,
-			Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: asset, Amount: u256FromBig(t, withdrawn)},
+			Target: codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: asset, Amount: u256FromBig(t, withdrawn)},
 		}}
 		eff.ClaimedDeposit = u256(claimed)
+		seedCovering(t, s, eff)
 		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
 		if err != nil {
 			t.Fatalf("settle: %v", err)
@@ -1487,6 +1477,420 @@ func TestSettleStep5aDebitBound(t *testing.T) {
 		}
 		if want := s.refund(u256(1), 1)[0]; !reflect.DeepEqual(got.OutboxMessages[1], want) {
 			t.Fatalf("last message = %+v, want the refund %+v", got.OutboxMessages[1], want)
+		}
+	})
+}
+
+// TestSettleBurn covers a contract's L1Burn: step 4a debits it from the custody balance with
+// the contract's withdrawals, step 5a counts it toward the cap and the asset footprint, and a
+// burn of amount 0 is not relayable.
+func TestSettleBurn(t *testing.T) {
+	const metered = uint64(1000)
+	a := withdrawalAsset(1)
+	message := func(s settlement, i uint32, target codec.OutboxTarget) codec.OutboxMessage {
+		return codec.OutboxMessage{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: i, Target: target}
+	}
+	burn := func(s settlement, i uint32, asset codec.AssetID, amount uint64) codec.OutboxMessage {
+		return message(s, i, codec.L1Burn{Asset: asset, Amount: u256(amount)})
+	}
+	withdraw := func(s settlement, i uint32, asset codec.AssetID, amount uint64) codec.OutboxMessage {
+		return message(s, i, codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: asset, Amount: u256(amount)})
+	}
+	effects := func(s settlement, ms ...codec.OutboxMessage) codec.ContractEffects {
+		return codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: s.GlobalInputIndex, Outbox: ms}
+	}
+	settle := func(t *testing.T, s settlement, eff codec.ContractEffects) domain.Effects {
+		t.Helper()
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
+		if err != nil {
+			t.Fatalf("settle: %v", err)
+		}
+		return got
+	}
+	assertFault := func(t *testing.T, s settlement, eff codec.ContractEffects, got domain.Effects) {
+		t.Helper()
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
+		}
+		assertRefundOnlyShape(t, s, got)
+	}
+
+	t.Run("DebitsTheBalance", func(t *testing.T) {
+		s := baseSettlement()
+		s.DepositAsset = a
+		seedBalance(t, s, a, big.NewInt(1000))
+		eff := effects(s, burn(s, 0, a, 300))
+		got := settle(t, s, eff)
+		if got.Status != codec.StatusSuccess {
+			t.Fatalf("Status = %v, want StatusSuccess", got.Status)
+		}
+		if len(got.OutboxMessages) < 1 || got.OutboxMessages[0].Target != eff.Outbox[0].Target || got.OutboxMessages[0].OutboxIndex != 0 {
+			t.Fatalf("OutboxMessages = %+v, want the burn first, unchanged", got.OutboxMessages)
+		}
+		if len(got.StateDiff) != 1 || got.StateDiff[0].Path != custodyPath(s.ContractID, a) || !bytes.Equal(got.StateDiff[0].Value, custodyLeaf(t, big.NewInt(700))) {
+			t.Fatalf("StateDiff = %+v, want the custody balance 700", got.StateDiff)
+		}
+	})
+
+	t.Run("ZeroAmount", func(t *testing.T) {
+		s := baseSettlement()
+		eff := effects(s, burn(s, 0, a, 0))
+		assertFault(t, s, eff, settle(t, s, eff))
+	})
+
+	t.Run("ZeroAmountPrecedesReservedKeyCheck", func(t *testing.T) {
+		s := baseSettlement()
+		eff := effects(s, burn(s, 0, a, 0))
+		eff.StateDiff = []codec.LocalStateDiffEntry{{LocalKey: keyCodeHash, Value: []byte{1}}}
+		if got := settle(t, s, eff); got.Status != codec.StatusRuntimeFault {
+			t.Fatalf("Status = %v, want StatusRuntimeFault (step 2 precedes step 3)", got.Status)
+		}
+	})
+
+	t.Run("WithdrawalAndBurnShareTheBalance", func(t *testing.T) {
+		s := baseSettlement()
+		seedBalance(t, s, a, big.NewInt(1000))
+		eff := effects(s, withdraw(s, 0, a, 600), burn(s, 1, a, 401))
+		assertFault(t, s, eff, settle(t, s, eff))
+	})
+
+	t.Run("WithdrawalAndBurnShareTheCap", func(t *testing.T) {
+		s := baseSettlement()
+		rec := &capRecorder{v: u256(1000)}
+		s.Caps = rec
+		seedBalance(t, s, a, big.NewInt(2000))
+		eff := effects(s, withdraw(s, 0, a, 600), burn(s, 1, a, 401))
+		assertFault(t, s, eff, settle(t, s, eff))
+		if want := [][]codec.AssetID{{a}}; !reflect.DeepEqual(rec.calls, want) {
+			t.Fatalf("cap lookups = %x, want one call with %x", rec.calls, want)
+		}
+	})
+
+	t.Run("BurnCountsTowardTheFootprint", func(t *testing.T) {
+		s := baseSettlement()
+		s.DepositAmount = codec.U256{}
+		rec := &capRecorder{v: u256(1000)}
+		s.Caps = rec
+		var ms []codec.OutboxMessage
+		for i := 0; i < codec.MaxAssetsPerBatch; i++ {
+			ms = append(ms, withdraw(s, uint32(i), withdrawalAsset(byte(i+1)), 1))
+		}
+		ms = append(ms, burn(s, uint32(codec.MaxAssetsPerBatch), withdrawalAsset(byte(codec.MaxAssetsPerBatch+1)), 1))
+		eff := effects(s, ms...)
+		seedCovering(t, s, eff)
+		assertFault(t, s, eff, settle(t, s, eff))
+		if len(rec.calls) != 0 {
+			t.Fatalf("cap lookups = %x, want none (the footprint check precedes the lookup)", rec.calls)
+		}
+	})
+}
+
+// TestSettleRelayability covers step 2's relayability fault: a contract
+// withdrawal or burn of amount 0, and a withdrawal to an embedded
+// contract address, are RUNTIME_FAULT. The runtime-emitted refund is
+// not checked.
+func TestSettleRelayability(t *testing.T) {
+	const metered = uint64(1000)
+	s := baseSettlement()
+	withdrawTo := func(eff codec.ContractEffects, to types.Address, amount uint64) codec.ContractEffects {
+		eff.Outbox = append(eff.Outbox, codec.OutboxMessage{
+			SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: uint32(len(eff.Outbox)),
+			Target: codec.L1Withdrawal{RecipientL1: to, Asset: withdrawalAsset(1), Amount: u256(amount)},
+		})
+		return eff
+	}
+	settle := func(t *testing.T, s settlement, eff codec.ContractEffects) domain.Effects {
+		t.Helper()
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
+		if err != nil {
+			t.Fatalf("settle: %v", err)
+		}
+		return got
+	}
+	assertFault := func(t *testing.T, got domain.Effects, eff codec.ContractEffects) {
+		t.Helper()
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
+		}
+		assertRefundOnlyShape(t, s, got)
+	}
+
+	t.Run("ZeroAmountWithdrawal", func(t *testing.T) {
+		eff := withdrawTo(validEffects(s, 0), types.Address{0, 1}, 0)
+		assertFault(t, settle(t, s, eff), eff)
+	})
+
+	t.Run("EmbeddedRecipient", func(t *testing.T) {
+		covered := baseSettlement()
+		eff := withdrawTo(validEffects(covered, 0), types.Address{1}, 1)
+		seedCovering(t, covered, eff)
+		assertFault(t, settle(t, covered, eff), eff)
+	})
+
+	t.Run("RelayableWithdrawal", func(t *testing.T) {
+		fresh := baseSettlement()
+		eff := withdrawTo(validEffects(fresh, 0), types.Address{0, 1}, 1)
+		seedCovering(t, fresh, eff)
+		if got := settle(t, fresh, eff); got.Status != codec.StatusSuccess {
+			t.Fatalf("Status = %v, want StatusSuccess", got.Status)
+		}
+	})
+
+	t.Run("PrecedesReservedKeyCheck", func(t *testing.T) {
+		eff := withdrawTo(validEffects(s, 0), types.Address{0, 1}, 0)
+		eff.StateDiff = []codec.LocalStateDiffEntry{{LocalKey: keyCodeHash, Value: []byte{1}}}
+		if got := settle(t, s, eff); got.Status != codec.StatusRuntimeFault {
+			t.Fatalf("Status = %v, want StatusRuntimeFault (step 2 precedes step 3)", got.Status)
+		}
+	})
+
+	t.Run("RefundToEmbeddedSenderIsKept", func(t *testing.T) {
+		embedded := baseSettlement()
+		embedded.L1Sender = types.Address{1}
+		got := settle(t, embedded, validEffects(embedded, 0))
+		if got.Status != codec.StatusSuccess {
+			t.Fatalf("Status = %v, want StatusSuccess", got.Status)
+		}
+		if want := embedded.refund(codec.U256{}, 1); len(got.OutboxMessages) != 2 || !reflect.DeepEqual(got.OutboxMessages[1:], want) {
+			t.Fatalf("OutboxMessages = %+v, want the refund %+v after the contract's message", got.OutboxMessages, want)
+		}
+	})
+}
+
+// TestCustodyPath pins the custody leaf's key: SHA3-256(contract_id || 0x0006 || asset_id).
+func TestCustodyPath(t *testing.T) {
+	a := withdrawalAsset(1)
+	want := domain.Path(crypto.Hash(testContractID[:], []byte{0x00, 0x06}, a[:]))
+	if got := custodyPath(testContractID, a); got != want {
+		t.Fatalf("custodyPath = %x, want %x", got, want)
+	}
+	if custodyPath(testContractID, a) == derive(testContractID, keyQuota) {
+		t.Fatal("the custody path equals the quota path")
+	}
+	if custodyPath(testContractID, a) == custodyPath(testOtherHash, a) {
+		t.Fatal("the custody path does not depend on the contract")
+	}
+	if custodyPath(testContractID, a) == custodyPath(testContractID, withdrawalAsset(2)) {
+		t.Fatal("the custody path does not depend on the asset")
+	}
+}
+
+// custodyCase is one TestSettleCustody case. Asset A is the deposit asset and sorts before B.
+type custodyCase struct {
+	name      string
+	pre       map[string]*big.Int // seeded balances of the executing contract, by "A" or "B"
+	preLeaf   map[string][]byte   // raw leaves that replace pre's, by "A" or "B"
+	other     map[string]*big.Int // seeded balances of another contract
+	claim     uint64
+	withdraw  [][2]uint64 // {asset 1 or 2, amount}
+	delivery  bool        // an L2 delivery instead of any withdrawal
+	want      codec.Status
+	entries   map[string]*big.Int // custody entries on SUCCESS: a nil value is a deletion
+	reads     []string            // custody leaves of the executing contract that must be read
+	noReads   bool                // no custody leaf of the executing contract is read
+	noCapCall bool
+	wantErr   bool
+}
+
+func TestSettleCustody(t *testing.T) {
+	const metered = uint64(1000)
+	assets := map[string]codec.AssetID{"A": withdrawalAsset(1), "B": withdrawalAsset(2)}
+	big1000 := big.NewInt(1000)
+	maxU256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	b := big.NewInt
+
+	rows := []custodyCase{
+		{name: "WithdrawFromBalance", pre: map[string]*big.Int{"A": big1000}, withdraw: [][2]uint64{{1, 400}},
+			want: codec.StatusSuccess, entries: map[string]*big.Int{"A": b(600)}, reads: []string{"A"}},
+		{name: "WithdrawWholeBalance", pre: map[string]*big.Int{"A": big1000}, withdraw: [][2]uint64{{1, 1000}},
+			want: codec.StatusSuccess, entries: map[string]*big.Int{"A": nil}, reads: []string{"A"}},
+		{name: "WithdrawOneOverBalance", pre: map[string]*big.Int{"A": big1000}, withdraw: [][2]uint64{{1, 1001}},
+			want: codec.StatusRuntimeFault, reads: []string{"A"}, noCapCall: true},
+		{name: "ClaimCoversWithdrawal", pre: map[string]*big.Int{"A": b(100)}, claim: 600, withdraw: [][2]uint64{{1, 700}},
+			want: codec.StatusSuccess, entries: map[string]*big.Int{"A": nil}, reads: []string{"A"}},
+		{name: "ClaimOnly", pre: map[string]*big.Int{"A": b(100)}, claim: 600,
+			want: codec.StatusSuccess, entries: map[string]*big.Int{"A": b(700)}, reads: []string{"A"}},
+		{name: "NoChangeNoEntry", claim: 400, withdraw: [][2]uint64{{1, 400}},
+			want: codec.StatusSuccess, entries: map[string]*big.Int{}, reads: []string{"A"}},
+		{name: "DeliveryReadsNothing", delivery: true,
+			want: codec.StatusSuccess, entries: map[string]*big.Int{}, noReads: true},
+		{name: "ClaimDoesNotCoverOtherAsset", claim: 600, withdraw: [][2]uint64{{2, 1}},
+			want: codec.StatusRuntimeFault, reads: []string{"A", "B"}},
+		{name: "SecondAssetShort", pre: map[string]*big.Int{"A": b(10), "B": b(10)}, withdraw: [][2]uint64{{1, 11}, {2, 1}},
+			want: codec.StatusRuntimeFault, reads: []string{"A", "B"}},
+		{name: "FirstAssetShortReadsSecond", pre: map[string]*big.Int{"A": b(10), "B": b(10)}, withdraw: [][2]uint64{{1, 1}, {2, 11}},
+			want: codec.StatusRuntimeFault, reads: []string{"A", "B"}},
+		{name: "OtherContractsBalanceDoesNotCover", other: map[string]*big.Int{"A": big1000}, withdraw: [][2]uint64{{1, 400}},
+			want: codec.StatusRuntimeFault, reads: []string{"A"}},
+		{name: "BalanceLeafWidthHalts", preLeaf: map[string][]byte{"A": make([]byte, 31)}, withdraw: [][2]uint64{{1, 1}},
+			wantErr: true},
+		{name: "ClaimOverflowHalts", pre: map[string]*big.Int{"A": maxU256}, claim: 1,
+			wantErr: true},
+		{name: "ClaimOverflowWithDebitHalts", pre: map[string]*big.Int{"A": maxU256}, claim: 1, withdraw: [][2]uint64{{1, 1}},
+			wantErr: true},
+	}
+
+	run := func(t *testing.T, row custodyCase, maxResult uint32) (settlement, codec.ContractEffects, domain.Effects, error, *mapState, *capRecorder) {
+		t.Helper()
+		s := baseSettlement()
+		s.DepositAsset = assets["A"]
+		s.DepositAmount = u256(1000)
+		rec := &capRecorder{v: u256(1 << 40)}
+		s.Caps = rec
+		if maxResult != 0 {
+			s.RuntimeConfig.MaxExecutionResult = maxResult
+		}
+		st := &mapState{values: map[domain.Path][]byte{derive(s.ContractID, keyQuota): encodeQuota(1<<20, 0)}}
+		s.State = st
+		for k, v := range row.pre {
+			st.values[custodyPath(s.ContractID, assets[k])] = custodyLeaf(t, v)
+		}
+		for k, v := range row.preLeaf {
+			st.values[custodyPath(s.ContractID, assets[k])] = v
+		}
+		for k, v := range row.other {
+			st.values[custodyPath(testOtherHash, assets[k])] = custodyLeaf(t, v)
+		}
+		eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: s.GlobalInputIndex, ClaimedDeposit: u256(row.claim)}
+		add := func(target codec.OutboxTarget) {
+			eff.Outbox = append(eff.Outbox, codec.OutboxMessage{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: uint32(len(eff.Outbox)), Target: target})
+		}
+		if row.delivery {
+			add(codec.L2Delivery{TargetContract: testOtherHash})
+		}
+		for _, w := range row.withdraw {
+			add(codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: assets[map[uint64]string{1: "A", 2: "B"}[w[0]]], Amount: u256(w[1])})
+		}
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
+		return s, eff, got, err, st, rec
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			s, eff, got, err, st, rec := run(t, row, 0)
+			if row.wantErr {
+				if err == nil {
+					t.Fatalf("settle = %v, nil; want an error", got.Status)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			if got.Status != row.want {
+				t.Fatalf("Status = %v, want %v", got.Status, row.want)
+			}
+			if row.want == codec.StatusRuntimeFault {
+				if got.GasUsed != blobMetered(t, metered, eff) {
+					t.Fatalf("GasUsed = %d, want %d", got.GasUsed, blobMetered(t, metered, eff))
+				}
+				assertRefundOnlyShape(t, s, got)
+			}
+			if row.noCapCall && len(rec.calls) != 0 {
+				t.Fatalf("cap lookups = %x, want none", rec.calls)
+			}
+			read := map[domain.Path]bool{}
+			for _, p := range st.reads {
+				read[p] = true
+			}
+			for _, k := range row.reads {
+				if !read[custodyPath(s.ContractID, assets[k])] {
+					t.Errorf("custody leaf %s was not read", k)
+				}
+			}
+			for k, a := range assets {
+				if row.noReads && read[custodyPath(s.ContractID, a)] {
+					t.Errorf("custody leaf %s was read, want no custody read", k)
+				}
+				if read[custodyPath(testOtherHash, a)] {
+					t.Errorf("another contract's custody leaf %s was read", k)
+				}
+			}
+			if row.want != codec.StatusSuccess {
+				return
+			}
+			want := map[domain.Path][]byte{}
+			for k, v := range row.entries {
+				if v == nil {
+					want[custodyPath(s.ContractID, assets[k])] = nil
+				} else {
+					want[custodyPath(s.ContractID, assets[k])] = custodyLeaf(t, v)
+				}
+			}
+			gotEntries := map[domain.Path][]byte{}
+			for _, e := range got.StateDiff {
+				gotEntries[e.Path] = e.Value
+			}
+			if len(gotEntries) != len(want) {
+				t.Fatalf("StateDiff = %v, want exactly the custody entries %v", got.StateDiff, want)
+			}
+			for p, v := range want {
+				gv, ok := gotEntries[p]
+				if !ok || (v == nil) != (gv == nil) || !bytes.Equal(v, gv) {
+					t.Errorf("custody entry %x = %x (present %v), want %x", p, gv, ok, v)
+				}
+			}
+		})
+	}
+
+	t.Run("ResultSizeCountsCustodyEntries", func(t *testing.T) {
+		row := custodyCase{pre: map[string]*big.Int{"A": big1000}, withdraw: [][2]uint64{{1, 400}}}
+		s, eff, _, _, _, _ := run(t, row, 0)
+		outbox := append(append([]codec.OutboxMessage(nil), eff.Outbox...), s.refund(eff.ClaimedDeposit, uint32(len(eff.Outbox)))...)
+		without, err := codec.ExecutionResult{Version: codec.ExecutionResultVersion, GlobalInputIndex: s.GlobalInputIndex, Outbox: outbox, ClaimedDeposit: eff.ClaimedDeposit}.Encode(s.RuntimeConfig)
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		// One custody entry encodes to key 32 + length 4 + value 32.
+		for _, c := range []struct {
+			extra uint32
+			want  codec.Status
+		}{{67, codec.StatusResultTooLarge}, {68, codec.StatusSuccess}} {
+			_, _, got, err, _, _ := run(t, row, uint32(len(without))+c.extra)
+			if err != nil || got.Status != c.want {
+				t.Errorf("MaxExecutionResult = size without the entry + %d: settle = %v, %v; want %v", c.extra, got.Status, err, c.want)
+			}
+		}
+	})
+}
+
+func TestSettleCustodyCharges(t *testing.T) {
+	const metered = uint64(1000)
+	a := withdrawalAsset(1)
+	build := func(t *testing.T, claim uint64, withdraw uint64) (settlement, codec.ContractEffects) {
+		t.Helper()
+		s := baseSettlement()
+		s.DepositAsset = a
+		s.State = &mapState{values: map[domain.Path][]byte{}}
+		eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: s.GlobalInputIndex, ClaimedDeposit: u256(claim)}
+		if withdraw != 0 {
+			eff.Outbox = []codec.OutboxMessage{{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, Target: codec.L1Withdrawal{RecipientL1: types.Address{0, 1}, Asset: a, Amount: u256(withdraw)}}}
+		}
+		return s, eff
+	}
+
+	t.Run("ClaimIsNotChargedAndNotQuotaCounted", func(t *testing.T) {
+		s, eff := build(t, 600, 0)
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
+		if err != nil || got.Status != codec.StatusSuccess {
+			t.Fatalf("settle = %v, %v; want StatusSuccess", got.Status, err)
+		}
+		if len(got.StateDiff) != 1 || got.StateDiff[0].Path != custodyPath(s.ContractID, a) {
+			t.Fatalf("StateDiff = %v, want only the custody entry", got.StateDiff)
+		}
+		if want := blobMetered(t, metered, eff) + effectCharge(eff); got.GasUsed != want {
+			t.Fatalf("GasUsed = %d, want %d (no witness charge for the custody leaf)", got.GasUsed, want)
+		}
+	})
+
+	t.Run("ShortfallPrecedesEffectCharge", func(t *testing.T) {
+		s, eff := build(t, 0, 1001)
+		st := s.State.(*mapState)
+		st.values[custodyPath(s.ContractID, a)] = custodyLeaf(t, big.NewInt(1000))
+		s.GasBudget = blobMetered(t, metered, eff)
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
+		if err != nil || got.Status != codec.StatusRuntimeFault {
+			t.Fatalf("settle = %v, %v; want RUNTIME_FAULT, not OUT_OF_GAS", got.Status, err)
 		}
 	})
 }

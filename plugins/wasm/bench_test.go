@@ -597,7 +597,8 @@ func BenchmarkInstantiateAtCaps(b *testing.B) {
 
 // BenchmarkCodeStoreReloadAtBound times loadInstrumented's disk-tier read of a
 // MaxInstrumentedCodeSize module already resident in the engine's compiled-module cache, i.e.
-// the reload path a warm page cache serves.
+// the reload path a warm page cache serves. The cache-hit child times the call a warm cache
+// serves, which skips the reload the warm-page-cache child times.
 func BenchmarkCodeStoreReloadAtBound(b *testing.B) {
 	p, err := New(Config{NetworkName: "testnet", CodeStorePath: b.TempDir()})
 	if err != nil {
@@ -624,6 +625,14 @@ func BenchmarkCodeStoreReloadAtBound(b *testing.B) {
 	}
 	gas := out.GasUsed
 
+	hit, err := p.engine.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, State: &mapState{}}, m.hash, nil, frame, callPlasmaLimit)
+	if err != nil {
+		b.Fatalf("cache-hit Run: %v", err)
+	}
+	if hit.Kind != engine.Trapped || hit.GasUsed != gas {
+		b.Fatalf("cache-hit Run: Kind = %v, GasUsed = %d, want Trapped, %d", hit.Kind, hit.GasUsed, gas)
+	}
+
 	loaded, err := p.loadInstrumented(m.hash, types.Hash{}, false)
 	if err != nil {
 		b.Fatalf("loadInstrumented: %v", err)
@@ -636,6 +645,16 @@ func BenchmarkCodeStoreReloadAtBound(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			if _, err := p.loadInstrumented(m.hash, types.Hash{}, false); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(gas), "gas/op")
+	})
+
+	b.Run("cache-hit", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := p.engine.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, State: &mapState{}}, m.hash, nil, frame, callPlasmaLimit); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -704,15 +723,18 @@ func BenchmarkLocalsZeroing(b *testing.B) {
 	}
 	children = append(children, child{"wide-i64-8192", wideCalls, 32, []wasmFuncType{{}}, wideCallees, 127 * 32})
 
+	// 127 frames of 8,194 slots are the deepest this callee goes under
+	// MaxOperandStackValues; the slot bound, not MaxStackDepth, caps
+	// depth x frame here.
 	deepCalls := []byte{0x41}
-	deepCalls = appendVarS64(deepCalls, 510)
+	deepCalls = appendVarS64(deepCalls, 126)
 	deepCalls = append(deepCalls, 0x10, 0x01)
 	deepCallee := wasmFunc{
 		TypeIdx: 1,
 		Locals:  localsDecl(8191, 0x7E),
 		Body:    []byte{0x20, 0x00, 0x04, 0x40, 0x20, 0x00, 0x41, 0x01, 0x6B, 0x10, 0x01, 0x0B, 0x0B},
 	}
-	children = append(children, child{"deep-i64-8191", deepCalls, 8, []wasmFuncType{{Params: []byte{0x7F}}}, []wasmFunc{deepCallee}, 511 * 8})
+	children = append(children, child{"deep-i64-8191", deepCalls, 8, []wasmFuncType{{Params: []byte{0x7F}}}, []wasmFunc{deepCallee}, 127 * 8})
 
 	eng := newBenchEngine(b)
 	frame := benchFrame(b)

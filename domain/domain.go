@@ -117,17 +117,17 @@ type InputContext struct {
 }
 
 // CapLookup answers the per-asset withdrawal caps plugins/wasm's
-// step 5a applies to one input: for each asset, the MaxBatchWithdrawal
-// in Settlement state at the end of the momentum confirming the input's
-// receive, for the input's domain. An asset with no AssetConfig has a
-// cap of zero. The answers are L1 state proven at that fixed momentum,
-// so Apply stays a function of state and its input. An error means the
-// caps could not be read; Apply returns it wrapped with %w and never
-// turns it into a status.
+// step 5a applies to the withdrawals and burns of one input: for each
+// asset, the MaxBatchWithdrawal in Settlement state at the end of the
+// momentum confirming the input's receive, for the input's domain. An
+// asset with no AssetConfig has a cap of zero. The answers are L1 state
+// proven at that fixed momentum, so Apply stays a function of state and
+// its input. An error means the caps could not be read; Apply returns
+// it wrapped with %w and never turns it into a status.
 type CapLookup interface {
 	// MaxBatchWithdrawals returns one cap per asset, in assets order.
 	// plugins/wasm's step 5a asks once per input, with every asset the
-	// input withdraws.
+	// input withdraws or burns.
 	MaxBatchWithdrawals(assets []codec.AssetID) ([]codec.U256, error)
 }
 

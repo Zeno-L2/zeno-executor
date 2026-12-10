@@ -253,7 +253,7 @@ func allCaps(v codec.U256) capFunc {
 
 // ledgerInput's cap is 2^255 for every asset, the cap the driver tests were written against.
 func ledgerInput(idx uint64, payload []byte) ledger.Input {
-	return ledger.Input{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: idx, Caps: allCaps(codec.U256{0x80})}, Payload: payload}
+	return ledger.Input{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: idx, L1Sender: types.Address{1}, Caps: allCaps(codec.U256{0x80})}, Payload: payload}
 }
 
 // withdrawalEffects is a SUCCESS Effects carrying one contract-emitted L1Withdrawal.
@@ -275,6 +275,13 @@ func manyWithdrawalsEffects(contractID types.Hash, idx uint64, assets []codec.As
 		msgs[i] = codec.OutboxMessage{SourceContract: contractID, InputIndex: idx, OutboxIndex: uint32(i), Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: a, Amount: amount}}
 	}
 	return domain.Effects{Status: codec.StatusSuccess, ContractID: contractID, OutboxMessages: msgs}
+}
+
+// claiming returns eff with its ClaimedDeposit set to claimed, so the
+// input owes no refund when claimed is its whole deposit.
+func claiming(eff domain.Effects, claimed codec.U256) domain.Effects {
+	eff.ClaimedDeposit = claimed
+	return eff
 }
 
 // refundEffects is the failure shape: no contract content, one runtime-emitted refund (edge
@@ -1232,11 +1239,33 @@ func TestCheckEffects(t *testing.T) {
 	revertWithRefund.AbortCode = 7
 	revertWithRefund.ReturnData = []byte("r")
 	contractContent := withdrawalEffects(hashN(2), 0, assetN(1), u256N(5))
+	contractContent.ClaimedDeposit = u256N(100)
 	contractContent.StateDiff = []domain.StateDiffEntry{{Path: pathN(1), Value: []byte("v")}}
 	contractContent.Events = []codec.Event{{ContractID: hashN(2)}}
 	contractContent.ReturnData = []byte("r")
 	twoRefunds := refundEffects(0, assetN(1), u256N(100))
 	twoRefunds.OutboxMessages = append(twoRefunds.OutboxMessages, twoRefunds.OutboxMessages[0])
+	twoRefunds.OutboxMessages[1].OutboxIndex = 1
+
+	// successRefund is a SUCCESS that claims 40 of a 100 deposit and
+	// owes the remaining 60, after one contract message.
+	successRefund := func(mut func(*domain.Effects)) domain.Effects {
+		eff := withdrawalEffects(hashN(2), 0, assetN(1), u256N(5))
+		eff.ClaimedDeposit = u256N(40)
+		eff.OutboxMessages = append(eff.OutboxMessages, codec.OutboxMessage{
+			InputIndex:  0,
+			OutboxIndex: 1,
+			Target:      codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: assetN(1), Amount: u256N(60)},
+		})
+		if mut != nil {
+			mut(&eff)
+		}
+		return eff
+	}
+	refundFirst := successRefund(func(e *domain.Effects) {
+		e.OutboxMessages[0], e.OutboxMessages[1] = e.OutboxMessages[1], e.OutboxMessages[0]
+	})
+	refundFirst.OutboxMessages[0].OutboxIndex, refundFirst.OutboxMessages[1].OutboxIndex = 0, 1
 
 	for _, tc := range []struct {
 		name    string
@@ -1257,13 +1286,89 @@ func TestCheckEffects(t *testing.T) {
 		{"success claims with no deposit", domain.Effects{Status: codec.StatusSuccess, ClaimedDeposit: u256N(1)}, codec.U256{}, "ClaimedDeposit exceeds the input's deposit_amount"},
 		{"runtime fault with refund", refundEffects(0, assetN(1), u256N(100)), u256N(100), ""},
 		{"revert with refund, abort code and return data", revertWithRefund, u256N(100), ""},
-		{"bare revert", domain.Effects{Status: codec.StatusRevert}, u256N(100), ""},
 		{"success with contract content", contractContent, u256N(100), ""},
-		{"success claims below deposit", domain.Effects{Status: codec.StatusSuccess, ClaimedDeposit: u256N(40)}, u256N(100), ""},
 		{"success claims the deposit", domain.Effects{Status: codec.StatusSuccess, ClaimedDeposit: u256N(100)}, u256N(100), ""},
+		{"success with a refund after a contract message", successRefund(nil), u256N(100), ""},
+		{"success claiming 40 with the refund of 60 alone", successRefund(func(e *domain.Effects) { e.OutboxMessages = e.OutboxMessages[1:]; e.OutboxMessages[0].OutboxIndex = 0 }), u256N(100), ""},
+		{"deployer-shaped success claiming 0 with the full refund", successRefund(func(e *domain.Effects) {
+			e.ClaimedDeposit = codec.U256{}
+			e.OutboxMessages = e.OutboxMessages[1:]
+			e.OutboxMessages[0].OutboxIndex = 0
+			e.OutboxMessages[0].Target = codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: assetN(1), Amount: u256N(100)}
+		}), u256N(100), ""},
+
+		{"bare revert owes the deposit", domain.Effects{Status: codec.StatusRevert}, u256N(100), "no refund for a deposit remainder"},
+		{"bare revert with no deposit", domain.Effects{Status: codec.StatusRevert}, codec.U256{}, ""},
+		{"revert refunds a zero deposit", refundEffects(0, assetN(1), u256N(1)), codec.U256{}, "refund for a zero remainder"},
+		{"success claims below deposit with no refund", domain.Effects{Status: codec.StatusSuccess, ClaimedDeposit: u256N(40)}, u256N(100), "no refund for a deposit remainder"},
+		{"success claims all and refunds", successRefund(func(e *domain.Effects) { e.ClaimedDeposit = u256N(100) }), u256N(100), "refund for a zero remainder"},
+		{"refund is not last", refundFirst, u256N(100), "refund is not the last outbox message"},
+		{"success refund outbox index", successRefund(func(e *domain.Effects) { e.OutboxMessages[1].OutboxIndex = 0 }), u256N(100), "refund OutboxIndex 0, want 1"},
+		{"refund input index", refund(func(m *codec.OutboxMessage) { m.InputIndex = 9 }), u256N(100), "refund InputIndex 9, want 0"},
+		{"refund recipient", refund(func(m *codec.OutboxMessage) {
+			m.Target = codec.L1Withdrawal{RecipientL1: types.Address{2}, Asset: assetN(1), Amount: u256N(100)}
+		}), u256N(100), "refund recipient"},
+		{"refund asset", refund(func(m *codec.OutboxMessage) {
+			m.Target = codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: assetN(2), Amount: u256N(100)}
+		}), u256N(100), "refund asset"},
+		{"refund amount", refund(func(m *codec.OutboxMessage) {
+			m.Target = codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: assetN(1), Amount: u256N(99)}
+		}), u256N(100), "refund amount"},
+		{"refund payload", refund(func(m *codec.OutboxMessage) { m.Payload = []byte{1} }), u256N(100), "refund payload of 1 bytes"},
+		{"success refund is not a withdrawal", successRefund(func(e *domain.Effects) { e.OutboxMessages[1].Target = codec.L2Delivery{TargetContract: hashN(2)} }), u256N(100), "refund is not an L1Withdrawal"},
+		{"success ends with a zero-source burn", successRefund(func(e *domain.Effects) {
+			e.OutboxMessages[1].Target = codec.L1Burn{Asset: assetN(1), Amount: u256N(60)}
+		}), u256N(100), "refund is not an L1Withdrawal"},
+		{"two success refunds", successRefund(func(e *domain.Effects) { e.OutboxMessages = append(e.OutboxMessages, e.OutboxMessages[1]) }), u256N(100), "refund is not the last outbox message"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := CheckEffects(tc.eff, tc.deposit)
+			ctx := domain.InputContext{GlobalInputIndex: 0, L1Sender: types.Address{1}}
+			args := codec.CallL2Args{DepositAsset: assetN(1), DepositAmount: tc.deposit}
+			err := CheckEffects(tc.eff, ctx, args)
+			if tc.reason == "" {
+				if err != nil {
+					t.Fatalf("CheckEffects = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrEffectsInvariant) || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("CheckEffects = %v, want ErrEffectsInvariant containing %q", err, tc.reason)
+			}
+		})
+	}
+
+	t.Run("an input of no defined kind owes no refund", func(t *testing.T) {
+		ctx := domain.InputContext{L1Sender: types.Address{1}}
+		if err := CheckEffects(domain.Effects{Status: codec.StatusRevert}, ctx, nil); err != nil {
+			t.Fatalf("CheckEffects = %v, want nil", err)
+		}
+	})
+}
+
+// TestCheckEffectsByInputKind holds the refund rule to each kind's own
+// deposit: a Deposit owes its deposit, and a BuyStorage or chunked
+// finalize carries none.
+func TestCheckEffectsByInputKind(t *testing.T) {
+	ctx := domain.InputContext{GlobalInputIndex: 0, L1Sender: types.Address{1}}
+	fullRefund := refundEffects(0, assetN(1), u256N(100))
+	for _, tc := range []struct {
+		name   string
+		eff    domain.Effects
+		args   codec.InputArgs
+		reason string
+	}{
+		{"deposit refunded in full", fullRefund, codec.DepositArgs{DepositAsset: assetN(1), DepositAmount: u256N(100)}, ""},
+		{"deposit bare success", domain.Effects{Status: codec.StatusSuccess}, codec.DepositArgs{DepositAsset: assetN(1), DepositAmount: u256N(100)}, "no refund for a deposit remainder"},
+		{"deposit refunded to the wrong asset", fullRefund, codec.DepositArgs{DepositAsset: assetN(2), DepositAmount: u256N(100)}, "refund asset"},
+		{"deposit bare revert", domain.Effects{Status: codec.StatusRevert}, codec.DepositArgs{DepositAsset: assetN(1), DepositAmount: u256N(100)}, "no refund for a deposit remainder"},
+		{"buy storage bare revert", domain.Effects{Status: codec.StatusRevert}, codec.BuyStorageArgs{ContractID: hashN(2), Bytes: 1}, ""},
+		{"buy storage with a refund", fullRefund, codec.BuyStorageArgs{ContractID: hashN(2), Bytes: 1}, "refund for a zero remainder"},
+		{"chunked finalize bare success", domain.Effects{Status: codec.StatusSuccess}, codec.ChunkedInputFinalizeArgs{TargetContract: hashN(2)}, ""},
+		{"chunked finalize with a refund", fullRefund, codec.ChunkedInputFinalizeArgs{TargetContract: hashN(2)}, "refund for a zero remainder"},
+		{"undefined kind with a refund", fullRefund, nil, "refund for a zero remainder"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckEffects(tc.eff, ctx, tc.args)
 			if tc.reason == "" {
 				if err != nil {
 					t.Fatalf("CheckEffects = %v, want nil", err)
@@ -1712,9 +1817,9 @@ func TestDriverCapLookup(t *testing.T) {
 	src := hashN(1)
 	errCap := errors.New("cap source down")
 
-	next := func(t *testing.T, caps domain.CapLookup, eff domain.Effects) (Batch, bool, error) {
+	next := func(t *testing.T, caps domain.CapLookup, eff domain.Effects, deposit codec.U256) (Batch, bool, error) {
 		t.Helper()
-		in := ledgerInput(0, callPayload(t, src, contractID, codec.AssetID{}, codec.U256{}))
+		in := ledgerInput(0, callPayload(t, src, contractID, assetN(1), deposit))
 		in.Ctx.Caps = caps
 		cfg := testConfig(t, &fakeDomain{steps: []fakeStep{{effects: eff}}}, &fakeInputSource{inputs: []ledger.Input{in}}, newFakeBundleStore())
 		d, err := New(cfg)
@@ -1726,21 +1831,21 @@ func TestDriverCapLookup(t *testing.T) {
 
 	t.Run("LookupError", func(t *testing.T) {
 		_, ok, err := next(t, capFunc(func(codec.AssetID) (codec.U256, error) { return codec.U256{}, errCap }),
-			withdrawalEffects(contractID, 0, assetN(1), u256N(1)))
+			withdrawalEffects(contractID, 0, assetN(1), u256N(1)), codec.U256{})
 		if ok || !errors.Is(err, errCap) {
 			t.Fatalf("ok=%v err=%v, want false and errCap", ok, err)
 		}
 	})
 
 	t.Run("NilCapsWithContractWithdrawal", func(t *testing.T) {
-		_, ok, err := next(t, nil, withdrawalEffects(contractID, 0, assetN(1), u256N(1)))
+		_, ok, err := next(t, nil, withdrawalEffects(contractID, 0, assetN(1), u256N(1)), codec.U256{})
 		if ok || err == nil {
 			t.Fatalf("ok=%v err=%v, want false and an error", ok, err)
 		}
 	})
 
 	t.Run("RefundNeedsNoCap", func(t *testing.T) {
-		b, ok, err := next(t, nil, refundEffects(0, assetN(1), u256N(1)))
+		b, ok, err := next(t, nil, refundEffects(0, assetN(1), u256N(1)), u256N(1))
 		if err != nil || !ok || len(b.Receipts) != 1 {
 			t.Fatalf("ok=%v err=%v receipts=%d, want a batch of 1", ok, err, len(b.Receipts))
 		}
@@ -2021,15 +2126,12 @@ func TestDriverCountsBurns(t *testing.T) {
 		}
 	})
 
-	t.Run("a zero-source burn counts against the cap", func(t *testing.T) {
+	t.Run("a zero-source burn is refused as a refund", func(t *testing.T) {
 		d := burnDriver(t, allCaps(u256N(10)),
-			burnEffects(contractID, burnMsg(types.Hash{}, 0, 0, asset, u256N(6))),
-			burnEffects(contractID, burnMsg(types.Hash{}, 1, 0, asset, u256N(6))))
-		for i := 0; i < 2; i++ {
-			b, ok, err := d.NextBatch()
-			if err != nil || !ok || len(b.Receipts) != 1 {
-				t.Fatalf("batch %d: ok=%v err=%v receipts=%d, want one input", i+1, ok, err, len(b.Receipts))
-			}
+			burnEffects(contractID, burnMsg(types.Hash{}, 0, 0, asset, u256N(6))))
+		_, ok, err := d.NextBatch()
+		if ok || !errors.Is(err, ErrEffectsInvariant) || !strings.Contains(err.Error(), "refund for a zero remainder") {
+			t.Fatalf("NextBatch: ok=%v err=%v, want false and ErrEffectsInvariant for a zero remainder", ok, err)
 		}
 	})
 

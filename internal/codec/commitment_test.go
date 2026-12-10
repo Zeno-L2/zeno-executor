@@ -232,7 +232,7 @@ func sampleCommitment() BatchCommitment {
 		DAHash:            fillHash(0x16),
 		DAMode:            0,
 		ExecutorID:        types.Address{1, 2, 3, 4},
-		SubmittedAtHeight: 500,
+		SubmittedAtHeight: 0,
 		AssetFlowSummary:  sampleAssetFlowSummary(),
 		FeeTotal:          U256{30: 0x01, 31: 0x2c},
 		ProofData:         nil,
@@ -267,6 +267,62 @@ func TestBatchCommitmentRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBatchCommitmentFieldValues(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(c *BatchCommitment)
+		offset int
+		value  []byte
+		want   error
+	}{
+		{"DAMode 1", func(c *BatchCommitment) { c.DAMode = 1 }, 194, []byte{0x01}, ErrInvalidDAMode},
+		{"DAMode 255", func(c *BatchCommitment) { c.DAMode = 255 }, 194, []byte{0xff}, ErrInvalidDAMode},
+		{"SubmittedAtHeight 1", func(c *BatchCommitment) { c.SubmittedAtHeight = 1 }, 215, []byte{0, 0, 0, 0, 0, 0, 0, 1}, ErrNonZeroSubmittedAtHeight},
+		{"SubmittedAtHeight max", func(c *BatchCommitment) { c.SubmittedAtHeight = ^uint64(0) }, 215, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, ErrNonZeroSubmittedAtHeight},
+	}
+	valid, err := sampleCommitment().Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := sampleCommitment()
+			tc.mutate(&c)
+			if _, err := c.Encode(); !errors.Is(err, tc.want) {
+				t.Errorf("Encode: got %v, want %v", err, tc.want)
+			}
+
+			b := append([]byte(nil), valid...)
+			copy(b[tc.offset:], tc.value)
+			if _, err := DecodeBatchCommitment(b); !errors.Is(err, tc.want) {
+				t.Errorf("Decode: got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestBatchCommitmentBothFieldsInvalid holds the DAMode refusal ahead
+// of the submittedAtHeight refusal in both directions.
+func TestBatchCommitmentBothFieldsInvalid(t *testing.T) {
+	c := sampleCommitment()
+	c.DAMode = 1
+	c.SubmittedAtHeight = 1
+	if _, err := c.Encode(); !errors.Is(err, ErrInvalidDAMode) || errors.Is(err, ErrNonZeroSubmittedAtHeight) {
+		t.Errorf("Encode: got %v, want ErrInvalidDAMode alone", err)
+	}
+
+	valid, err := sampleCommitment().Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	b := append([]byte(nil), valid...)
+	b[194] = 1
+	b[222] = 1
+	if _, err := DecodeBatchCommitment(b); !errors.Is(err, ErrInvalidDAMode) || errors.Is(err, ErrNonZeroSubmittedAtHeight) {
+		t.Errorf("Decode: got %v, want ErrInvalidDAMode alone", err)
+	}
+}
+
 // settlementAssetFlowHex is the asset flow summary of the Settlement
 // commitment vector.
 const settlementAssetFlowHex = "000000020000000000000000000000000000000000000000000004066318c6318c6318c6" +
@@ -277,13 +333,13 @@ const settlementAssetFlowHex = "000000020000000000000000000000000000000000000000
 	"0000000000000000000000000000000000000000000000000000000000000002"
 
 // settlementV2Hex is the protocol_version 2 commitment the Settlement
-// decoder's own test pins: versions 2, 1, 1, feeTotal 300, an empty
-// proofData.
+// decoder's own test pins: versions 2, 1, 1, submittedAtHeight 0,
+// feeTotal 300, an empty proofData.
 var settlementV2Hex = "0002" + "0001" + "0001" + "00000001" + "0000000000000064" +
 	"0000000000000000" + "0000000000000005" +
 	strings.Repeat("01", 32) + strings.Repeat("02", 32) +
 	strings.Repeat("04", 32) + strings.Repeat("06", 32) + strings.Repeat("07", 32) +
-	"00" + "eeee" + strings.Repeat("00", 18) + "0000000000003039" +
+	"00" + "eeee" + strings.Repeat("00", 18) + "0000000000000000" +
 	settlementAssetFlowHex + strings.Repeat("00", 30) + "012c" + "00000000"
 
 // settlementCommitment is the commitment settlementV2Hex encodes.
@@ -303,7 +359,7 @@ func settlementCommitment() BatchCommitment {
 		DAHash:            fillHash(0x07),
 		DAMode:            0,
 		ExecutorID:        executor,
-		SubmittedAtHeight: 12345,
+		SubmittedAtHeight: 0,
 		AssetFlowSummary:  sampleAssetFlowSummary(),
 		FeeTotal:          U256{30: 0x01, 31: 0x2c},
 	}

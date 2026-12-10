@@ -533,9 +533,15 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 	// derivedPaths and growth describe the decoded blob's StateDiff against the pre-state; they
 	// are only meaningful once the blob decodes.
 	var derivedPaths []domain.Path
+	// custodyPaths are the custody leaves step 4a can read for the decoded blob: one per debited
+	// asset and the deposit asset. They are proven but never charged.
+	custodyPaths := map[domain.Path]bool{custodyPath(spec.ContractID, args.DepositAsset): true}
 	growth := false
 	if haveBlob && len(out.ResultBlob) <= MaxResultBlob {
 		if decodedBlob, err := codec.DecodeContractEffects(out.ResultBlob, cfg); err == nil {
+			for asset := range coverBalances(t, out.ResultBlob, codec.AssetID{}) {
+				custodyPaths[custodyPath(spec.ContractID, asset)] = true
+			}
 			var delta int64
 			for _, e := range decodedBlob.StateDiff {
 				path := derive(spec.ContractID, e.LocalKey)
@@ -608,6 +614,9 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 	proven := make(map[domain.Path]bool, len(ref.WitnessKeys))
 	for _, path := range ref.WitnessKeys {
 		proven[path] = true
+	}
+	for path := range custodyPaths {
+		delete(proven, path)
 	}
 	charged := map[domain.Path]bool{
 		derive(spec.ContractID, keyCodeHash):    true,
@@ -1184,7 +1193,7 @@ func assertChainedRoots(t *testing.T, vectors []vectorJSON, pairs [][2]string) {
 // module bytes, is what stops a hand-edited gas_used or receipt_hex being laundered through a
 // regeneration. Stdlib SHA-256, not the protocol's SHA3-256: this is a repository integrity
 // check, not a consensus value.
-const vectorFileDigest = "6c71282e41279f65fb290fa3858f8af42881e7f751a7b4ddcc8fcee17f60c058"
+const vectorFileDigest = "ac1a35d76a7c5912d97b3a5a21697661e6faa3cd3f8e6284f08bdf82acf58593"
 
 // TestVectorFileDigest fails loudly if the artifact's bytes changed.
 func TestVectorFileDigest(t *testing.T) {

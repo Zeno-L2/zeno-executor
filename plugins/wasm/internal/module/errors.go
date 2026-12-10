@@ -128,6 +128,10 @@ var ErrRunSignature = errors.New("module: run export signature mismatch")
 // ErrReservedExport is returned for an export named _start or beginning __zenon_.
 var ErrReservedExport = errors.New("module: reserved export name")
 
+// ErrExportNameTooLong is returned for an export name longer than
+// Limits.MaxExportNameLength bytes.
+var ErrExportNameTooLong = errors.New("module: export name too long")
+
 // ErrMutableGlobalExport is returned when an exported global is mutable.
 var ErrMutableGlobalExport = errors.New("module: mutable global export")
 
@@ -167,10 +171,12 @@ var ErrTooManyLocals = errors.New("module: too many locals")
 // function in the module exceeds Limits.MaxTotalLocals.
 var ErrTotalLocalsExceeded = errors.New("module: total locals exceeded")
 
-// ErrTooManyParams is returned when a function type's parameter count exceeds
-// Limits.MaxLocalsPerFunction. wazero's FunctionType.key() builds a decode-time cache key with
-// O(n^2) string concatenation over a type's params for every declared type, whether or not any
-// function references it, so an unused huge-param type must be capped independently of the
+// ErrTooManyParams is returned when a function type's parameter count
+// exceeds Limits.MaxTypeParams. wasmparser rejects a type above 1,000
+// parameters. wazero's FunctionType.key() builds a decode-time cache
+// key with O(n^2) string concatenation over a type's params for every
+// declared type, whether or not any function references it, so an
+// unused huge-param type must be capped independently of the
 // per-function locals check.
 var ErrTooManyParams = errors.New("module: too many params")
 
@@ -183,6 +189,10 @@ var ErrTotalParamsExceeded = errors.New("module: total params exceeded")
 // ErrMalformedFunctionBody is returned when a function body's instruction stream does not
 // end with the end that pops its implicit block exactly at the declared body length.
 var ErrMalformedFunctionBody = errors.New("module: malformed function body")
+
+// ErrAlignmentTooLarge is returned for a load or store whose alignment
+// exponent a gives 2^a above its access width in bytes.
+var ErrAlignmentTooLarge = errors.New("module: alignment exceeds access width")
 
 // ErrExceptionHandling is returned for an exception-handling instruction (0x06-0x08).
 var ErrExceptionHandling = errors.New("module: exception handling")
