@@ -145,38 +145,6 @@ func encodeEvents(t *testing.T, events []codec.Event) [][]byte {
 	return out
 }
 
-// The batch eventRoot covers all batch events ordered by
-// (input_index, event_index), with inputs that emit nothing adding no
-// leaf.
-func TestBatchEventRootOrder(t *testing.T) {
-	b, effs := rootsBatch(t)
-
-	var events []codec.Event
-	for i := len(effs) - 1; i >= 0; i-- {
-		events = append(events, effs[i].Events...)
-	}
-	sort.Slice(events, func(i, j int) bool {
-		if events[i].InputIndex != events[j].InputIndex {
-			return events[i].InputIndex < events[j].InputIndex
-		}
-		return events[i].EventIndex < events[j].EventIndex
-	})
-	if len(events) != 4 {
-		t.Fatalf("len(events) = %d, want 4", len(events))
-	}
-	if events[0].InputIndex != 0 || events[0].EventIndex != 0 {
-		t.Fatalf("sorted[0] = (%d, %d), want (0, 0)", events[0].InputIndex, events[0].EventIndex)
-	}
-	if events[2].InputIndex != 3 || events[2].EventIndex != 0 {
-		t.Fatalf("sorted[2] = (%d, %d), want (3, 0)", events[2].InputIndex, events[2].EventIndex)
-	}
-
-	want := specRoot(t, encodeEvents(t, events))
-	if got := b.Commitment.EventRoot; got != want {
-		t.Errorf("EventRoot = %x, want %x", got[:], want[:])
-	}
-}
-
 // The batch outboxRoot covers all batch messages ordered by
 // (input_index, outbox_index), with each refund after its input's
 // contract messages.

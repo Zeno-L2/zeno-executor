@@ -30,6 +30,9 @@ var (
 	// ErrZeroStorageBytes is returned when a BuyStorage input's bytes
 	// is zero.
 	ErrZeroStorageBytes = errors.New("codec: BuyStorage bytes is zero")
+	// ErrChunkDataSize is returned when a kind-8 bundle record's chunk
+	// data is not exactly its input's total_size bytes.
+	ErrChunkDataSize = errors.New("codec: chunk data length is not the input's total_size")
 	// ErrNonEmptyWithdrawalPayload is returned when an L1Withdrawal outbox message carries a
 	// non-empty payload.
 	ErrNonEmptyWithdrawalPayload = errors.New("codec: non-empty withdrawal payload")
@@ -63,6 +66,9 @@ var (
 	// ErrInvalidOwner is returned when a ContractMetadata's owner is
 	// inconsistent with its upgrade_policy.
 	ErrInvalidOwner = errors.New("codec: owner inconsistent with upgrade policy")
+	// ErrDeployerRow is returned when a DeployerCall field breaks its
+	// op's row.
+	ErrDeployerRow = errors.New("codec: deployer call field breaks its op's row")
 	// ErrInvalidProofSide is returned when a MerkleProof step's side is
 	// not 0 or 1.
 	ErrInvalidProofSide = errors.New("codec: invalid merkle proof side")

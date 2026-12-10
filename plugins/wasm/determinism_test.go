@@ -109,16 +109,8 @@ func seedCodeStore(t *testing.T, p *Plugin, vec vectorJSON, warmInstrumented boo
 	raw := mustHex(t, vec.ModuleWasmHex)
 
 	switch {
-	case vec.InputKind == 4 || vec.InputKind == 5:
-		// The pending record and the chunks prepareModule assembles from. A kind-4 finalize halts
-		// when the record's deployer differs from its sender, so the row's own l1_sender is seeded.
-		// The record is staged under the input's own code hash, which differs from sha3(module) on
-		// an assembly-hash rejection.
-		stagedHash := vec.Input.CodeHash
-		if vec.InputKind == 5 {
-			stagedHash = vec.Input.NewCodeHash
-		}
-		stageDeployment(t, p, raw, mustHash(t, stagedHash), mustAddress(t, vec.L1Sender), mustHex(t, *vec.PendingMetadataHex))
+	case vec.DeployerCall != nil:
+		// the module travels in the call's payload; nothing to stage
 	case vec.Shape == "call":
 		// The key loadInstrumented looks the assembled tier up by: the row's pre_state carries
 		// pre_code_hash as this same value.
@@ -126,8 +118,6 @@ func seedCodeStore(t *testing.T, p *Plugin, vec vectorJSON, warmInstrumented boo
 		if err := p.store.put(entryAssembledModule, codeHash[:], raw); err != nil {
 			t.Fatalf("seedCodeStore: %s: put assembled: %v", vec.ID, err)
 		}
-	case vec.InputKind == 2 || vec.InputKind == 3:
-		// DecodeInput is what writes their entries; that happens inside runVector.
 	default:
 		t.Fatalf("seedCodeStore: %s: unhandled shape %q / input_kind %d: add its seeding rule with its first vector", vec.ID, vec.Shape, vec.InputKind)
 	}
@@ -152,11 +142,11 @@ func seedCodeStore(t *testing.T, p *Plugin, vec vectorJSON, warmInstrumented boo
 			t.Fatalf("seedCodeStore: %s: put shape: %v", vec.ID, err)
 		}
 	} else {
-		if err := p.store.delete(entryInstrumentedModule, key); err != nil {
-			t.Fatalf("seedCodeStore: %s: delete instrumented: %v", vec.ID, err)
-		}
-		if err := p.store.delete(entryModuleShape, key); err != nil {
-			t.Fatalf("seedCodeStore: %s: delete shape: %v", vec.ID, err)
+		disk := p.store.(*codeStore)
+		for _, kind := range []entryKind{entryInstrumentedModule, entryModuleShape} {
+			if err := os.Remove(disk.path(kind, key)); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("seedCodeStore: %s: remove kind %d: %v", vec.ID, kind, err)
+			}
 		}
 	}
 	for _, kind := range []entryKind{entryInstrumentedModule, entryModuleShape} {

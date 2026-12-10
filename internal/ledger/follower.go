@@ -8,6 +8,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -16,6 +17,11 @@ import (
 // rpcMaxCountSize mirrors upstream's RpcMaxCountSize (rpc/api/utils.go:14), the largest
 // window DetailedMomentumsByHeight is asked to serve in one call.
 const rpcMaxCountSize = 1024
+
+// linkWindow is how many consumed momentum hashes the Follower keeps to
+// link a send's momentum without a walk: a chunked input's whole upload
+// window.
+const linkWindow = constants.ChunkedInputExpiryWindow
 
 // MomentumSource is the confirmed-ledger read surface, derived from znnd's ledger RPC:
 // FrontierHeight is the node's frontier momentum height, and DetailedMomentumsByHeight
@@ -55,6 +61,8 @@ type Config struct {
 	// committed. The Follower does not detect or reconcile that:
 	// dropping them belongs to the caller's checkpoint/resume logic.
 	StartOrdinal uint64
+	// StartTrail is the trail of the inputs before StartOrdinal; zero for a fresh stream.
+	StartTrail InputTrail
 	// MaxBufferedInputs bounds how many inputs one refill buffers. Once the buffer holds at
 	// least this many, refill stops processing the current ranged read at that momentum
 	// boundary and discards the rest of the read; the next refill reads those momenta again.
@@ -80,6 +88,10 @@ type Config struct {
 type Input struct {
 	Ctx     domain.InputContext
 	Payload []byte
+	// Fee is the layer-one fee the input paid at its receive: the send's
+	// attached ZNN for BuyStorage, zero otherwise. The follower folds it
+	// into the input chain; it never reaches the domain.
+	Fee codec.U256
 }
 
 // Follower reads confirmed momenta and emits the configured domain's inputs as Settlement
@@ -95,9 +107,17 @@ type Follower struct {
 	// recent is the trailing window of consumed momenta, at most ConfirmationDepth+1 entries.
 	recent []ConsumedMomentum
 
+	// linkLow and linkHashes hold the hashes of consumed momenta linkLow,
+	// linkLow+1, ..., lastHeight; at least the last linkWindow of them
+	// once that many are consumed.
+	linkLow    uint64
+	linkHashes []types.Hash
+
 	buf []Input
 
 	nextOrdinal uint64
+
+	trail InputTrail // the trail after the last processed momentum
 
 	cursor    uint64
 	cursorSet bool
@@ -156,6 +176,7 @@ func New(cfg Config) (*Follower, error) {
 		cfg:         cfg,
 		nextHeight:  cfg.StartHeight,
 		nextOrdinal: cfg.StartOrdinal,
+		trail:       cfg.StartTrail,
 	}, nil
 }
 
@@ -168,7 +189,8 @@ func New(cfg Config) (*Follower, error) {
 //
 // Errors fall into three classes. A *ReorgError is returned once and then re-derived from a
 // fresh read on the following call. A fault is permanent: validation, the link check, or an
-// assignment fault (matching ErrAssignmentFault) is latched, and every later Next returns that
+// assignment fault (matching ErrAssignmentFault, which includes an input chain value that
+// differs from Settlement's) is latched, and every later Next returns that
 // same error without reading further. A read failure matches ErrSourceRead: it is not latched
 // and nothing is advanced, so the caller may retry by calling Next again. A read failure is
 // returned only with nothing buffered.
@@ -252,13 +274,30 @@ func (f *Follower) RecentMomenta() []ConsumedMomentum {
 	return append([]ConsumedMomentum(nil), f.recent...)
 }
 
-// Checkpoint is a resume point: a Follower built with StartHeight = Height+1 and
-// StartOrdinal = NextOrdinal continues this Follower's stream exactly, re-emitting nothing and
-// skipping nothing.
+// Checkpoint is a resume point: a Follower built with StartHeight = Height+1, StartOrdinal =
+// NextOrdinal and StartTrail = Trail continues this Follower's stream exactly, re-emitting
+// nothing and skipping nothing.
 type Checkpoint struct {
 	Height      uint64
 	Hash        types.Hash
 	NextOrdinal uint64
+	Trail       InputTrail
+}
+
+// InputTrail is what the next input's context and input-chain step need
+// from the domain's inputs before it. Settlement may already have
+// deleted the record of the input before a resume point, and keeps no
+// momentum ordinal, so a resumed Follower takes its trail from the
+// caller.
+type InputTrail struct {
+	// ChainValue is the domain's input chain value after the last input;
+	// the zero hash before the first.
+	ChainValue types.Hash `json:"inputChainValue"`
+	// MomentumHeight is the last input's MomentumHeight; 0 before the
+	// first, since momentum heights start at 1.
+	MomentumHeight uint64 `json:"momentumHeight"`
+	// MomentumOrdinal is the last input's MomentumInputOrdinal.
+	MomentumOrdinal uint32 `json:"momentumInputOrdinal"`
 }
 
 // Checkpoint reports the last momentum boundary this Follower has fully delivered. ok is false
@@ -268,7 +307,7 @@ func (f *Follower) Checkpoint() (Checkpoint, bool) {
 	if !f.haveLast || len(f.buf) != 0 {
 		return Checkpoint{}, false
 	}
-	return Checkpoint{Height: f.lastHeight, Hash: f.lastHash, NextOrdinal: f.nextOrdinal}, true
+	return Checkpoint{Height: f.lastHeight, Hash: f.lastHash, NextOrdinal: f.nextOrdinal, Trail: f.trail}, true
 }
 
 // ErrSourceRead reports that a MomentumSource or AssignmentSource read
@@ -347,11 +386,9 @@ func (f *Follower) refill() error {
 			}
 
 			lk = &linked{}
-			if len(f.recent) > 0 {
-				lk.low = f.recent[0].Height
-				for _, c := range f.recent {
-					lk.hashes = append(lk.hashes, c.Hash)
-				}
+			if len(f.linkHashes) > 0 {
+				lk.low = f.linkLow
+				lk.hashes = append([]types.Hash(nil), f.linkHashes...)
 			}
 		}
 		for i := start; i < len(moms); i++ {
@@ -472,7 +509,7 @@ func (f *Follower) processMomentum(dm *nom.DetailedMomentum, ceiling uint64, rea
 		return true, false, nil
 	}
 
-	inputs, err := f.assigned(dm, read, lk)
+	inputs, trail, err := f.assigned(dm, read, lk)
 	if err != nil {
 		if errors.Is(err, ErrSourceRead) {
 			return true, false, err
@@ -483,6 +520,7 @@ func (f *Follower) processMomentum(dm *nom.DetailedMomentum, ceiling uint64, rea
 
 	f.buf = append(f.buf, inputs...)
 	f.nextOrdinal += uint64(len(inputs))
+	f.trail = trail
 	f.lastHeight = m.Height
 	f.lastHash = m.Hash
 	f.haveLast = true
@@ -491,12 +529,21 @@ func (f *Follower) processMomentum(dm *nom.DetailedMomentum, ceiling uint64, rea
 	if max := f.cfg.ConfirmationDepth + 1; uint64(len(f.recent)) > max {
 		f.recent = append([]ConsumedMomentum(nil), f.recent[uint64(len(f.recent))-max:]...)
 	}
+	if len(f.linkHashes) == 0 {
+		f.linkLow = m.Height
+	}
+	f.linkHashes = append(f.linkHashes, m.Hash)
+	if len(f.linkHashes) > 2*linkWindow {
+		drop := len(f.linkHashes) - linkWindow
+		f.linkHashes = append([]types.Hash(nil), f.linkHashes[drop:]...)
+		f.linkLow += uint64(drop)
+	}
 	return false, false, nil
 }
 
 // assigned returns dm's inputs for the configured domain, in entry order. An error wrapping
 // ErrSourceRead is a read failure; any other error is an assignment fault.
-func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMomentum, lk *linked) ([]Input, error) {
+func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMomentum, lk *linked) ([]Input, InputTrail, error) {
 	m := dm.Momentum
 	settles := false
 	for _, h := range m.Content {
@@ -506,20 +553,25 @@ func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMoment
 		}
 	}
 	if !settles {
-		return nil, nil
+		return nil, f.trail, nil
 	}
 
 	entries, err := f.cfg.Assignments.Assignment(f.cfg.DomainID, m.Height, m.Hash, f.nextOrdinal)
 	if err != nil {
-		return nil, fmt.Errorf("%w: assignment at height %d: %w", ErrSourceRead, m.Height, err)
+		return nil, f.trail, fmt.Errorf("%w: assignment at height %d: %w", ErrSourceRead, m.Height, err)
 	}
 	if len(entries) > 0 && entries[0].Ordinal != f.nextOrdinal {
-		return nil, fmt.Errorf("%w: assignment at height %d starts at ordinal %d, want %d", ErrAssignmentFault, m.Height, entries[0].Ordinal, f.nextOrdinal)
+		return nil, f.trail, fmt.Errorf("%w: assignment at height %d starts at ordinal %d, want %d", ErrAssignmentFault, m.Height, entries[0].Ordinal, f.nextOrdinal)
 	}
 
 	for _, e := range entries {
 		if e.SendMomentumHeight == 0 || e.SendMomentumHeight > m.Height {
-			return nil, fmt.Errorf("%w: send momentum height %d is outside [1, %d]", ErrSourceRead, e.SendMomentumHeight, m.Height)
+			return nil, f.trail, fmt.Errorf("%w: send momentum height %d is outside [1, %d]", ErrSourceRead, e.SendMomentumHeight, m.Height)
+		}
+		for _, ref := range e.Chunked {
+			if ref.Height == 0 || ref.Height > m.Height {
+				return nil, f.trail, fmt.Errorf("%w: chunk send momentum height %d is outside [1, %d]", ErrSourceRead, ref.Height, m.Height)
+			}
 		}
 	}
 
@@ -539,25 +591,66 @@ func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMoment
 				lowest = h
 			}
 		}
+		for _, ref := range e.Chunked {
+			if h := ref.Height; h < top {
+				need[h] = true
+				if lowest == 0 || h < lowest {
+					lowest = h
+				}
+			}
+		}
 	}
 	fetched := map[uint64]*nom.DetailedMomentum{}
 	if len(need) > 0 {
 		fetched, lk.hashes, err = f.walk(lowest, top, topHash, need, lk.hashes)
 		if err != nil {
-			return nil, err
+			return nil, f.trail, err
 		}
 		lk.low = lowest
 	}
 
+	trail := f.trail
 	inputs := make([]Input, 0, len(entries))
-	for _, e := range entries {
+	for i, e := range entries {
 		sdm, err := f.sendMomentum(e.SendMomentumHeight, dm, read, lk, fetched)
 		if err != nil {
-			return nil, err
+			return nil, f.trail, err
 		}
-		in, err := DecodeAssignedInput(f.cfg.DomainID, sdm, e.GlobalInputIndex, e.SourceAccountBlockHash, f.cfg.RuntimeConfig)
+		var chunked []*nom.AccountBlock
+		for _, ref := range e.Chunked {
+			rdm, err := f.sendMomentum(ref.Height, dm, read, lk, fetched)
+			if err != nil {
+				return nil, f.trail, err
+			}
+			b, ok := findSend(rdm, ref.Hash)
+			if !ok {
+				return nil, f.trail, fmt.Errorf("%w: chunk send %s is not in the content of momentum %d", ErrAssignmentFault, ref.Hash, ref.Height)
+			}
+			chunked = append(chunked, b)
+		}
+		in, err := DecodeAssignedInput(f.cfg.DomainID, sdm, e.GlobalInputIndex, e.SourceAccountBlockHash, f.cfg.RuntimeConfig, chunked)
 		if err != nil {
-			return nil, err
+			return nil, f.trail, err
+		}
+		if in.Ctx.MomentumHeight == trail.MomentumHeight {
+			in.Ctx.MomentumInputOrdinal = trail.MomentumOrdinal + 1
+		}
+		trail = InputTrail{
+			ChainValue: codec.NextInputChainValue(trail.ChainValue, codec.InputRecord{
+				InputEncoding:  in.Payload,
+				MomentumHeight: in.Ctx.MomentumHeight,
+				MomentumTime:   in.Ctx.MomentumTime,
+				MomentumHash:   in.Ctx.MomentumHash,
+				L1Sender:       in.Ctx.L1Sender,
+				UsedPlasma:     in.Ctx.UsedPlasma,
+				Fee:            in.Fee,
+			}),
+			MomentumHeight:  in.Ctx.MomentumHeight,
+			MomentumOrdinal: in.Ctx.MomentumInputOrdinal,
+		}
+		last := i == len(entries)-1
+		if (e.InputChainValueAfter == (types.Hash{}) && last) || (e.InputChainValueAfter != (types.Hash{}) && e.InputChainValueAfter != trail.ChainValue) {
+			return nil, f.trail, fmt.Errorf("%w: domain %d ordinal %d (global index %d): input chain value %s, Settlement's is %s", ErrAssignmentFault, f.cfg.DomainID, e.Ordinal, e.GlobalInputIndex, trail.ChainValue, e.InputChainValueAfter)
 		}
 		inputs = append(inputs, in)
 	}
@@ -567,13 +660,13 @@ func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMoment
 			inputs[i].Ctx.Caps = caps
 		}
 	}
-	return inputs, nil
+	return inputs, trail, nil
 }
 
 // linked holds the hashes of the momenta just below one ranged read that this Follower has
 // hash-linked to the read's first momentum: hashes[i] is the hash at height low+i, and the
 // last entry is the parent of the read's first momentum. refill seeds it from the
-// RecentMomenta window when the read starts and drops it when the read ends, or keeps it with
+// link window when the read starts and drops it when the read ends, or keeps it with
 // the held tail of the read; each walk extends it downward.
 type linked struct {
 	low    uint64

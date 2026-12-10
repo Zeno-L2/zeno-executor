@@ -3,6 +3,7 @@ package gateway
 import (
 	"github.com/zenon-network/go-zenon/common/types"
 
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -58,8 +59,17 @@ func TestDumpGatewaySdkFixture(t *testing.T) {
 	record(srv, "getHead", "zeno_getHead", `[1]`)
 	record(srv, "getBatch latest", "zeno_getBatch", `[1]`)
 	record(srv, "getBatch by id", "zeno_getBatch", `[1,0]`)
-	record(srv, "getReceipt success", "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(4)))
-	record(srv, "getReceipt unauthorized", "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(11)))
+	record(srv, "getReceipt success", "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(1)))
+	var wproof receiptProofJSON
+	result(record(srv, "getReceiptProof", "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(1))), &wproof)
+	if wproof.BatchID != 0 {
+		t.Fatalf("getReceiptProof is for batch %d, want 0", wproof.BatchID)
+	}
+	var wunauth receiptRes
+	result(record(srv, "getReceipt unauthorized", "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(5))), &wunauth)
+	if wunauth.Receipt.Status != "UNAUTHORIZED" {
+		t.Fatalf("getReceipt unauthorized has status %s", wunauth.Receipt.Status)
+	}
 	record(srv, "getInputs by contract", "zeno_getInputs", fmt.Sprintf(`[{"domainId":1,"contractId":"%s"}]`, w.c))
 	record(srv, "getEvents", "zeno_getEvents", `[{"domainId":1}]`)
 	record(srv, "getOutbox empty", "zeno_getOutbox", `[{"domainId":1}]`)
@@ -84,11 +94,27 @@ func TestDumpGatewaySdkFixture(t *testing.T) {
 
 	record(srv, "error unknown domain", "zeno_getHead", `[99]`)
 	record(srv, "error receipt not found", "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(200)))
+	record(srv, "error receipt proof not found", "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(200)))
 	record(srv, "error unknown view", "zeno_read", `[1,"nope",{}]`)
 	record(srv, "error invalid params", "zeno_getHead", `[]`)
 	record(srv, "error method not found", "zeno_nope", `[]`)
 	record(srv, "error simulation disabled", "zeno_simulate", `[1,{}]`)
 	record(srv, "error tag unavailable", "zeno_getBatch", `[1,"finalized"]`)
+
+	// History A: input 1 has one event.
+	_, acs, as, ar, asrv, _ := readRig(t)
+	acceptFinal(as, acs, 4)
+	doPoll(t, ar)
+	var ev receiptProofJSON
+	result(record(asrv, "getReceiptProof with event", "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(1))), &ev)
+	if len(ev.Events) != 1 {
+		t.Fatalf("getReceiptProof with event has %d events, want 1", len(ev.Events))
+	}
+	if steps := binary.BigEndian.Uint32(mustHex(t, ev.InclusionProof)); steps == 0 {
+		t.Logf("input 1's batch holds one input: its receipt proof has zero steps")
+	} else {
+		t.Logf("input 1's batch holds several inputs: no recording has a zero-step receipt proof")
+	}
 
 	// A chain whose batches emit outbox messages.
 	_, cs, s, r, osrv, _ := listRig(t, historyO())

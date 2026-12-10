@@ -4,8 +4,11 @@ import (
 	"errors"
 	"math/big"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/zenon-network/go-zenon/chain/nom"
+	"github.com/zenon-network/go-zenon/common/db"
 	"github.com/zenon-network/go-zenon/common/trie"
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
@@ -295,6 +298,47 @@ func TestReleaseQueueMeta(t *testing.T) {
 	mustHalt(t, "ReleaseQueueMeta(garbage)", err)
 }
 
+// TestInputChainHead serves proofs from its own tree, as
+// TestReleaseQueueMeta does.
+func TestInputChainHead(t *testing.T) {
+	fx := znndtest.Load(t)
+	raw := func(domainID uint32) []byte {
+		return append(append(append([]byte{0x03}, types.SettlementContract.Bytes()...), 0x04), definition.InputChainHeadKey(domainID)...)
+	}
+	var want types.Hash
+	for i := range want {
+		want[i] = 0x5A
+	}
+	head, err := definition.ABISettlement.PackVariable(definition.InputChainHeadVariableName, want)
+	if err != nil {
+		t.Fatalf("PackVariable: %v", err)
+	}
+	pathOf := func(d uint32) trie.Path { return trie.Path(types.NewHash(raw(d))) }
+	tree := trie.NewCompactTree()
+	tree.Insert(pathOf(fx.DomainID), head)
+	root := tree.Root()
+
+	synth := *fx
+	synth.Proofs = nil
+	for _, d := range []uint32{fx.DomainID, fx.EmptyDomainID} {
+		_, value, proof := tree.ProveByPath(pathOf(d))
+		synth.Proofs = append(synth.Proofs, znndtest.FixtureProof{
+			Height: fx.ReadHeight,
+			Key:    raw(d),
+			Result: znndtest.Proof{Value: value, Proof: proof, Root: root},
+		})
+	}
+	srv := znndtest.NewServer(t, &synth, fx.ReadHeight+10)
+	v := &View{Height: fx.ReadHeight, c: znnd.NewClient(srv.URL), root: root}
+
+	if got, err := v.InputChainHead(fx.DomainID); err != nil || got != want {
+		t.Fatalf("InputChainHead(domain) = %x, %v; want %x", got, err, want)
+	}
+	if got, err := v.InputChainHead(fx.EmptyDomainID); err != nil || got != (types.Hash{}) {
+		t.Fatalf("InputChainHead(empty domain) = %x, %v; want the zero hash", got, err)
+	}
+}
+
 func TestViewMomentum(t *testing.T) {
 	fx, srv, v := viewAtRead(t, 10)
 	ms, err := znnd.NewClient(srv.URL).DetailedMomentumsByHeight(fx.ReadHeight, 1)
@@ -312,4 +356,270 @@ func TestViewMomentum(t *testing.T) {
 	if hash != ms[0].Momentum.Hash || hash == (types.Hash{}) {
 		t.Fatalf("Momentum() hash = %s; want the non-zero momentum hash %s", hash, ms[0].Momentum.Hash)
 	}
+}
+
+func TestReceivedInputCounterNames(t *testing.T) {
+	mem := db.NewMemDB()
+	if err := (&definition.ReceivedInputCounter{Count: 7}).Save(mem); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	data, err := mem.Get(receivedInputCounterKey)
+	if err != nil || len(data) == 0 {
+		t.Fatalf("Get(receivedInputCounterKey) = %x, %v, want the saved counter", data, err)
+	}
+	c := new(definition.ReceivedInputCounter)
+	if err := definition.ABISettlement.UnpackVariable(c, receivedInputCounterVariableName, data); err != nil {
+		t.Fatalf("UnpackVariable: %v", err)
+	}
+	if c.Count != 7 {
+		t.Fatalf("Count = %d, want 7", c.Count)
+	}
+}
+
+// chunkedState is a record for (domain, caller, payload) and the
+// chunk entries 0 and 1 of its attempt, as go-zenon stores them.
+type chunkedState struct {
+	rec    definition.ChunkedInputRecord
+	chunks []definition.ChunkedInputChunk
+	mem    db.DB
+}
+
+func newChunkedState(t *testing.T, domainID uint32) chunkedState {
+	t.Helper()
+	rk := definition.ChunkedInputRecordKey{DomainId: domainID, Caller: types.Address{0xAA, 0x01}, PayloadHash: types.Hash{0x31}}
+	s := chunkedState{
+		rec: definition.ChunkedInputRecord{
+			ChunkedInputRecordKey: rk,
+			TargetContract:        types.Hash{0x32},
+			PlasmaLimit:           777,
+			TotalSize:             4242,
+			ChunkCount:            2,
+			StartHeight:           91,
+			ReceivedCount:         2,
+		},
+		mem: db.NewMemDB(),
+	}
+	for i := uint32(0); i < 2; i++ {
+		s.chunks = append(s.chunks, definition.ChunkedInputChunk{
+			ChunkedInputChunkKey: definition.ChunkedInputChunkKey{ChunkedInputRecordKey: rk, StartHeight: 91, ChunkIndex: i},
+			ChunkHash:            types.Hash{0x40 + byte(i)},
+		})
+	}
+	if err := s.rec.Save(s.mem); err != nil {
+		t.Fatalf("Save record: %v", err)
+	}
+	for i := range s.chunks {
+		if err := s.chunks[i].Save(s.mem); err != nil {
+			t.Fatalf("Save chunk: %v", err)
+		}
+	}
+	return s
+}
+
+func TestChunkedInputNames(t *testing.T) {
+	s := newChunkedState(t, 1)
+	data, err := s.mem.Get(s.rec.Key())
+	if err != nil || len(data) == 0 {
+		t.Fatalf("Get(record key) = %x, %v; want the saved record", data, err)
+	}
+	var rec definition.ChunkedInputRecord
+	if err := definition.ABISettlement.UnpackVariable(&rec, chunkedInputRecordVariableName, data); err != nil {
+		t.Fatalf("UnpackVariable record: %v", err)
+	}
+	rec.ChunkedInputRecordKey = s.rec.ChunkedInputRecordKey
+	if !reflect.DeepEqual(rec, s.rec) {
+		t.Fatalf("record = %+v, want %+v", rec, s.rec)
+	}
+	for _, want := range s.chunks {
+		data, err := s.mem.Get(want.Key())
+		if err != nil || len(data) == 0 {
+			t.Fatalf("Get(chunk key %d) = %x, %v; want the saved chunk", want.ChunkIndex, data, err)
+		}
+		var c definition.ChunkedInputChunk
+		if err := definition.ABISettlement.UnpackVariable(&c, chunkedInputChunkVariableName, data); err != nil {
+			t.Fatalf("UnpackVariable chunk: %v", err)
+		}
+		if c.ChunkHash != want.ChunkHash {
+			t.Fatalf("chunk %d hash = %s, want %s", want.ChunkIndex, c.ChunkHash, want.ChunkHash)
+		}
+	}
+}
+
+// settlementRaw is the raw storage key of a Settlement storage key.
+func settlementRaw(key []byte) []byte {
+	return append(append(append([]byte{0x03}, types.SettlementContract.Bytes()...), 0x04), key...)
+}
+
+// serveTree serves proofs for every key of values (and absence proofs
+// for the keys of absent) from one synthetic tree, at height, under a
+// fixture that holds no other proof. It returns the tree's root.
+func serveTree(fx *znndtest.Fixture, height uint64, values map[string][]byte, absent [][]byte) (*znndtest.Fixture, types.Hash) {
+	pathOf := func(raw []byte) trie.Path { return trie.Path(types.NewHash(raw)) }
+	tree := trie.NewCompactTree()
+	for k, v := range values {
+		tree.Insert(pathOf([]byte(k)), v)
+	}
+	root := tree.Root()
+	synth := *fx
+	synth.Proofs = nil
+	prove := func(raw []byte) {
+		_, value, proof := tree.ProveByPath(pathOf(raw))
+		synth.Proofs = append(synth.Proofs, znndtest.FixtureProof{Height: height, Key: raw, Result: znndtest.Proof{Value: value, Proof: proof, Root: root}})
+	}
+	for k := range values {
+		prove([]byte(k))
+	}
+	for _, k := range absent {
+		prove(k)
+	}
+	return &synth, root
+}
+
+// chunkedValues returns the raw tree entries for s: its record and chunks.
+func chunkedValues(t *testing.T, s chunkedState) map[string][]byte {
+	t.Helper()
+	values := map[string][]byte{}
+	for _, key := range [][]byte{s.rec.Key(), s.chunks[0].Key(), s.chunks[1].Key()} {
+		v, err := s.mem.Get(key)
+		if err != nil || len(v) == 0 {
+			t.Fatalf("memdb value for %x: %x, %v", key, v, err)
+		}
+		values[string(settlementRaw(key))] = v
+	}
+	return values
+}
+
+func TestChunkedInputReads(t *testing.T) {
+	fx := znndtest.Load(t)
+	rh := fx.Assignment.ReceiveHeight
+	s := newChunkedState(t, fx.DomainID)
+
+	otherRec := definition.ChunkedInputRecordKey{DomainId: s.rec.DomainId, Caller: s.rec.Caller, PayloadHash: types.Hash{0x77}}
+	third := s.chunks[0].ChunkedInputChunkKey
+	third.ChunkIndex = 2
+	synth, root := serveTree(fx, rh, chunkedValues(t, s), [][]byte{settlementRaw(otherRec.Key()), settlementRaw(third.Key())})
+	srv := znndtest.NewServer(t, synth, rh+10)
+	v := &View{Height: rh, c: znnd.NewClient(srv.URL), root: root}
+
+	rec, ok, err := v.ChunkedInputRecord(s.rec.DomainId, s.rec.Caller, s.rec.PayloadHash)
+	if err != nil || !ok || !reflect.DeepEqual(*rec, s.rec) {
+		t.Fatalf("ChunkedInputRecord = %+v, %v, %v; want %+v", rec, ok, err, s.rec)
+	}
+	for _, want := range s.chunks {
+		h, ok, err := v.ChunkedInputChunk(want.ChunkedInputChunkKey)
+		if err != nil || !ok || h != want.ChunkHash {
+			t.Fatalf("ChunkedInputChunk(%d) = %s, %v, %v; want %s", want.ChunkIndex, h, ok, err, want.ChunkHash)
+		}
+	}
+	if h, ok, err := v.ChunkedInputChunk(third); err != nil || ok || h != (types.Hash{}) {
+		t.Fatalf("ChunkedInputChunk(index 2) = %s, %v, %v; want absent", h, ok, err)
+	}
+	if rec, ok, err := v.ChunkedInputRecord(otherRec.DomainId, otherRec.Caller, otherRec.PayloadHash); err != nil || ok || rec != nil {
+		t.Fatalf("ChunkedInputRecord(other payload) = %+v, %v, %v; want absent", rec, ok, err)
+	}
+}
+
+func TestChunkedInputReadsDetectTampering(t *testing.T) {
+	fx := znndtest.Load(t)
+	rh := fx.Assignment.ReceiveHeight
+	s := newChunkedState(t, fx.DomainID)
+	synth, root := serveTree(fx, rh, chunkedValues(t, s), nil)
+	srv := znndtest.NewServer(t, synth, rh+10)
+	v := &View{Height: rh, c: znnd.NewClient(srv.URL), root: root}
+	srv.TamperProof(func(p *znndtest.Proof) { p.Value = append([]byte(nil), p.Value...); p.Value[len(p.Value)-1] ^= 1 })
+
+	_, _, err := v.ChunkedInputRecord(s.rec.DomainId, s.rec.Caller, s.rec.PayloadHash)
+	mustHalt(t, "tampered record value", err)
+	_, _, err = v.ChunkedInputChunk(s.chunks[0].ChunkedInputChunkKey)
+	mustHalt(t, "tampered chunk value", err)
+}
+
+func TestParentView(t *testing.T) {
+	fx := znndtest.Load(t)
+	R := fx.Assignment.ReceiveHeight
+	// Precondition: the fixture holds momentum R-1.
+	if fx.DetailedMomentum(t, R-1) == nil {
+		t.Fatalf("fixture has no momentum at %d", R-1)
+	}
+	s := newChunkedState(t, fx.DomainID)
+	synth, root := serveTree(fx, R-1, chunkedValues(t, s), nil)
+
+	build := func(t *testing.T, mutateAlt func(*nom.DetailedMomentum)) (*znndtest.Server, *Reader, *nom.DetailedMomentum, *nom.Momentum) {
+		t.Helper()
+		alt := fx.DetailedMomentum(t, R-1)
+		alt.Momentum.StateRoot = root
+		if mutateAlt != nil {
+			mutateAlt(alt)
+		}
+		alt.Momentum.Hash = alt.Momentum.ComputeHash()
+		srv := znndtest.NewServer(t, synth, R+10)
+		srv.SetMomentum(alt)
+		m := fx.DetailedMomentum(t, R).Momentum
+		m.PreviousHash = alt.Momentum.Hash
+		return srv, NewReader(znnd.NewClient(srv.URL)), alt, m
+	}
+
+	t.Run("linked momentum gives a view that reads the record", func(t *testing.T) {
+		_, r, alt, m := build(t, nil)
+		v, guard, err := r.parentView(m)
+		if err != nil {
+			t.Fatalf("parentView: %v", err)
+		}
+		if h, _, hash := v.Momentum(); h != R-1 || hash != alt.Momentum.Hash {
+			t.Fatalf("view at %d with hash %s, want %d and %s", h, hash, R-1, alt.Momentum.Hash)
+		}
+		rec, ok, err := v.ChunkedInputRecord(s.rec.DomainId, s.rec.Caller, s.rec.PayloadHash)
+		if err = guard(err); err != nil || !ok || !reflect.DeepEqual(*rec, s.rec) {
+			t.Fatalf("ChunkedInputRecord = %+v, %v, %v; want %+v", rec, ok, err, s.rec)
+		}
+	})
+
+	t.Run("wrong link is a plain error", func(t *testing.T) {
+		_, r, _, m := build(t, nil)
+		m.PreviousHash = types.Hash{0x09}
+		_, _, err := r.parentView(m)
+		mustPlain(t, "wrong link", err)
+		if !strings.Contains(err.Error(), "does not link") {
+			t.Fatalf("error %q lacks %q", err, "does not link")
+		}
+	})
+
+	t.Run("momentum before the state root version halts", func(t *testing.T) {
+		_, r, _, m := build(t, func(alt *nom.DetailedMomentum) { alt.Momentum.Version = nom.StateRootMomentumVersion - 1 })
+		_, _, err := r.parentView(m)
+		mustHalt(t, "pre-StateRoot", err)
+	})
+
+	t.Run("proof halt while R-1 is unchanged stays a halt", func(t *testing.T) {
+		srv, r, _, m := build(t, nil)
+		_, guard, err := r.parentView(m)
+		if err != nil {
+			t.Fatalf("parentView: %v", err)
+		}
+		srv.TamperProof(func(p *znndtest.Proof) { p.Root = types.Hash{0x05} })
+		v, _, _ := r.parentView(m)
+		_, _, rerr := v.ChunkedInputRecord(s.rec.DomainId, s.rec.Caller, s.rec.PayloadHash)
+		mustHalt(t, "tampered root", guard(rerr))
+	})
+
+	t.Run("proof halt while R-1 changed is a plain error", func(t *testing.T) {
+		srv, r, _, m := build(t, nil)
+		other := fx.DetailedMomentum(t, R-1)
+		other.Momentum.StateRoot = types.Hash{0x06}
+		other.Momentum.Hash = other.Momentum.ComputeHash()
+		srv.TamperProof(func(p *znndtest.Proof) {
+			srv.SetMomentum(other)
+			p.Root = other.Momentum.StateRoot
+		})
+		v, guard, err := r.parentView(m)
+		if err != nil {
+			t.Fatalf("parentView: %v", err)
+		}
+		_, _, rerr := v.ChunkedInputRecord(s.rec.DomainId, s.rec.Caller, s.rec.PayloadHash)
+		err = guard(rerr)
+		mustPlain(t, "R-1 changed", err)
+		if !strings.Contains(err.Error(), "changed during the read") {
+			t.Fatalf("error %q lacks %q", err, "changed during the read")
+		}
+	})
 }

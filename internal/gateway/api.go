@@ -35,6 +35,7 @@ func methodTable() map[string]method {
 		"zeno_getHead":           (*Server).getHead,
 		"zeno_getBatch":          (*Server).getBatch,
 		"zeno_getReceipt":        (*Server).getReceipt,
+		"zeno_getReceiptProof":   (*Server).getReceiptProof,
 		"zeno_getStateAt":        (*Server).getStateAt,
 		"zeno_getProof":          (*Server).getProof,
 		"zeno_getInputs":         (*Server).getInputs,
@@ -474,9 +475,7 @@ type batchResult struct {
 	LastInputSeq  uint64      `json:"lastInputSeq"`
 	PreStateRoot  types.Hash  `json:"preStateRoot"`
 	PostStateRoot types.Hash  `json:"postStateRoot"`
-	InputRoot     types.Hash  `json:"inputRoot"`
 	ReceiptRoot   types.Hash  `json:"receiptRoot"`
-	EventRoot     types.Hash  `json:"eventRoot"`
 	OutboxRoot    types.Hash  `json:"outboxRoot"`
 	DAHash        types.Hash  `json:"daHash"`
 	Inputs        []batchItem `json:"inputs"`
@@ -577,9 +576,7 @@ func (s *Server) getBatch(params []json.RawMessage, _ *budget) (any, error) {
 		LastInputSeq:  bv.LastInputSeq,
 		PreStateRoot:  bv.PreStateRoot,
 		PostStateRoot: bv.PostStateRoot,
-		InputRoot:     bv.InputRoot,
 		ReceiptRoot:   bv.ReceiptRoot,
-		EventRoot:     bv.EventRoot,
 		OutboxRoot:    bv.OutboxRoot,
 		DAHash:        bv.DAHash,
 		Inputs:        items,
@@ -687,6 +684,139 @@ func (s *Server) receiptFrom(c *Chain, v *indexView, h types.Hash) (*receiptResu
 		Events:           events,
 		Outbox:           outbox,
 		Input:            describe(s.readerOf(c), cfg, in.InputData),
+	}, nil
+}
+
+// receiptProofResult is zeno_getReceiptProof's result: what proves one
+// input and its events against its batch's receiptRoot.
+type receiptProofResult struct {
+	DomainID         uint32       `json:"domainId"`
+	BatchID          uint64       `json:"batchId"`
+	Verified         bool         `json:"verified"`
+	Tag              string       `json:"tag"`
+	GlobalInputIndex uint64       `json:"globalInputIndex"`
+	ReceiptRoot      types.Hash   `json:"receiptRoot"`
+	InputData        hexBytes     `json:"inputData"`      // canonical input encoding
+	Receipt          hexBytes     `json:"receipt"`        // canonical encoding
+	InclusionProof   hexBytes     `json:"inclusionProof"` // MerkleProof of receipt against receiptRoot
+	Events           []eventProof `json:"events"`
+}
+
+// eventProof is one event of zeno_getReceiptProof.
+type eventProof struct {
+	Event          hexBytes `json:"event"`          // canonical encoding
+	InclusionProof hexBytes `json:"inclusionProof"` // MerkleProof of event against the receipt's eventRoot
+}
+
+func (s *Server) getReceiptProof(params []json.RawMessage, _ *budget) (any, error) {
+	if err := arity(params, 1, 1); err != nil {
+		return nil, err
+	}
+	h, err := hashParam(params[0], "sendHash")
+	if err != nil {
+		return nil, err
+	}
+	var unready error
+	for _, c := range s.order {
+		res, err := s.receiptProofIn(c, h)
+		if notBooted(err) {
+			unready = err
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if res != nil {
+			return res, nil
+		}
+	}
+	if unready != nil {
+		return nil, unready
+	}
+	return nil, &rpcError{codeNotFound, fmt.Sprintf("send %s not found", h)}
+}
+
+// receiptProofIn returns the receipt proof of send h from c, or nil
+// when c's index holds no visible input for it.
+func (s *Server) receiptProofIn(c *Chain, h types.Hash) (*receiptProofResult, error) {
+	v, err := c.indexView()
+	if err != nil {
+		return nil, err
+	}
+	defer v.Release()
+	g, ok, err := v.inputBySendHash(h)
+	if err != nil || !ok {
+		return nil, err
+	}
+	in, ok, err := v.inputAt(g)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, damaged(ikey(pfxInput, be64(g)), errors.New("missing for an indexed send hash"))
+	}
+	r, bv, ok, err := visibleBatch(c, v, in.BatchID)
+	if err != nil || !ok {
+		return nil, err
+	}
+	leaves := make([][]byte, 0, len(bv.Inputs))
+	idx := -1
+	for _, gi := range bv.Inputs {
+		bi, ok, err := v.inputAt(gi)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, damaged(ikey(pfxInput, be64(gi)), errors.New("missing inside an indexed batch"))
+		}
+		if gi == g {
+			idx = len(leaves)
+		}
+		leaves = append(leaves, bi.Receipt)
+	}
+	if idx < 0 {
+		return nil, damaged(ikey(pfxBatch, be64(r.id)), fmt.Errorf("does not list input %d", g))
+	}
+	proof := codec.MerkleProofs(leaves)[idx]
+	if err := codec.VerifyMerkleProof(bv.ReceiptRoot, leaves[idx], proof); err != nil {
+		return nil, damaged(ikey(pfxInput, be64(g)), fmt.Errorf("receipt proof of input %d does not verify against batch %d's receiptRoot: %w", g, r.id, err))
+	}
+	rc, err := codec.DecodeReceipt(leaves[idx])
+	if err != nil {
+		return nil, damaged(ikey(pfxInput, be64(g)), err)
+	}
+	if rc.InputIndex != g || rc.BatchID != r.id {
+		return nil, damaged(ikey(pfxInput, be64(g)), fmt.Errorf("receipt is for input %d of batch %d, want input %d of batch %d", rc.InputIndex, rc.BatchID, g, r.id))
+	}
+	if types.NewHash(in.InputData) != rc.InputHash {
+		return nil, damaged(ikey(pfxInput, be64(g)), fmt.Errorf("input data does not hash to the receipt's inputHash"))
+	}
+	if len(in.InputData) < 33 || !bytes.Equal(in.InputData[1:33], h[:]) {
+		return nil, damaged(ikey(pfxSendHash, h[:]), fmt.Errorf("points at input %d, whose send hash is not %s", g, h))
+	}
+	encs, err := v.eventsOf(g, rc.EventCount)
+	if err != nil {
+		return nil, err
+	}
+	proofs := codec.MerkleProofs(encs)
+	events := make([]eventProof, len(encs))
+	for j, enc := range encs {
+		if err := codec.VerifyMerkleProof(rc.EventRoot, enc, proofs[j]); err != nil {
+			return nil, damaged(ikey(pfxEvent, be64(g), be32(uint32(j))), fmt.Errorf("event proof does not verify against input %d's eventRoot: %w", g, err))
+		}
+		events[j] = eventProof{Event: enc, InclusionProof: proofs[j]}
+	}
+	return &receiptProofResult{
+		DomainID:         c.cfg.DomainID,
+		BatchID:          r.id,
+		Verified:         isVerified(r.head, r.id),
+		Tag:              reached(r.head, r.id),
+		GlobalInputIndex: g,
+		ReceiptRoot:      bv.ReceiptRoot,
+		InputData:        in.InputData,
+		Receipt:          leaves[idx],
+		InclusionProof:   proof,
+		Events:           events,
 	}, nil
 }
 

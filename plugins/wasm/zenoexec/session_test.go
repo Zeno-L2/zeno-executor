@@ -180,10 +180,10 @@ func deployLine(module []byte) string {
 // --- tests.
 
 func TestSessionCallResult(t *testing.T) {
-	// The contract id is SHA3-256(sender || u64be(3) || chainID): the
-	// finalize is input 3.
+	// The contract id is SHA3-256(sender || u64be(1) || chainID): the
+	// deploy is input 1.
 	var idx [8]byte
-	binary.BigEndian.PutUint64(idx[:], 3)
+	binary.BigEndian.PutUint64(idx[:], 1)
 	chain := keys.ChainID("testnet")
 	id := sha3(senderAddr[:], idx[:], chain[:])
 
@@ -191,12 +191,12 @@ func TestSessionCallResult(t *testing.T) {
 	topic := types.Hash{0x11}
 	blob, err := codec.ContractEffects{
 		Version:          codec.ExecutionResultVersion,
-		GlobalInputIndex: 5,
+		GlobalInputIndex: 3,
 		StateDiff:        []codec.LocalStateDiffEntry{{LocalKey: []byte("k")}},
-		Events:           []codec.Event{{ContractID: id, InputIndex: 5, EventIndex: 0, Topics: []types.Hash{topic}, Data: []byte{0xde, 0xad}}},
+		Events:           []codec.Event{{ContractID: id, InputIndex: 3, EventIndex: 0, Topics: []types.Hash{topic}, Data: []byte{0xde, 0xad}}},
 		Outbox: []codec.OutboxMessage{{
 			SourceContract: id,
-			InputIndex:     5,
+			InputIndex:     3,
 			OutboxIndex:    0,
 			Target:         codec.L1Withdrawal{RecipientL1: mustAddr(t, recipientHex), Asset: asset, Amount: u256Of(7)},
 		}},
@@ -247,9 +247,9 @@ func TestSessionCallResult(t *testing.T) {
 		diffJSON = append(diffJSON, fmt.Sprintf(`{"path":"%s","value":%s}`, d.path, d.value))
 	}
 
-	want := fmt.Sprintf(`{"ok":true,"receipt":{"status":"SUCCESS","gasUsed":%d,"abortCode":0,"contractId":"%s","codeHash":"%s","returnData":"","events":[{"contractId":"%s","inputIndex":5,"eventIndex":0,"topics":["%s"],"data":"dead"}],"outbox":[`+
-		`{"sourceContract":"%s","inputIndex":5,"outboxIndex":0,"kind":"L1_WITHDRAWAL","targetContract":null,"recipient":"%s","assetId":"%s","amount":"7","payload":"","outboxId":null},`+
-		`{"sourceContract":"%s","inputIndex":5,"outboxIndex":1,"kind":"L1_WITHDRAWAL","targetContract":null,"recipient":"%s","assetId":"%s","amount":"600","payload":"","outboxId":null}],`+
+	want := fmt.Sprintf(`{"ok":true,"receipt":{"status":"SUCCESS","gasUsed":%d,"abortCode":0,"contractId":"%s","codeHash":"%s","returnData":"","events":[{"contractId":"%s","inputIndex":3,"eventIndex":0,"topics":["%s"],"data":"dead"}],"outbox":[`+
+		`{"sourceContract":"%s","inputIndex":3,"outboxIndex":0,"kind":"L1_WITHDRAWAL","targetContract":null,"recipient":"%s","assetId":"%s","amount":"7","payload":"","outboxId":null},`+
+		`{"sourceContract":"%s","inputIndex":3,"outboxIndex":1,"kind":"L1_WITHDRAWAL","targetContract":null,"recipient":"%s","assetId":"%s","amount":"600","payload":"","outboxId":null}],`+
 		`"stateDiff":[%s],"claimedDeposit":"400"}}`,
 		uint64(gas), id, chk.InstrumentedCodeHash, id, topic,
 		id, mustAddr(t, recipientHex), testAssetHex(),
@@ -410,16 +410,27 @@ func testAsset() codec.AssetID {
 	return a
 }
 
-func TestSessionDeployBoundsReachFinalize(t *testing.T) {
-	for name, module := range map[string][]byte{
-		"Empty":     {},
-		"Oversized": make([]byte, wasm.MaxCodeSize+1),
+func TestSessionDeployBounds(t *testing.T) {
+	s := newSession(t)
+	for name, c := range map[string]struct {
+		module []byte
+		want   string
+	}{
+		"Empty":     {[]byte{}, "VALIDATION_FAILED"},
+		"Largest":   {make([]byte, int(s.cfg.MaxChunkedPayload)-64), "VALIDATION_FAILED"},
+		"Oversized": {make([]byte, wasm.MaxCodeSize+1), "bad_command"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSession(t)
-			res := exec(t, s, deployLine(module))
-			if got := status(t, res); got != "VALIDATION_FAILED" {
-				t.Fatalf("result = %s, want VALIDATION_FAILED", res)
+			res := exec(t, s, deployLine(c.module))
+			got := ""
+			if _, failed := decode(t, res)["error"]; failed {
+				got = errKind(t, res)
+			} else {
+				got = status(t, res)
+			}
+			if got != c.want {
+				t.Fatalf("result = %s, want %s", res, c.want)
 			}
 		})
 	}

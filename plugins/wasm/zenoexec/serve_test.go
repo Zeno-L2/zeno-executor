@@ -221,10 +221,10 @@ func TestServeSemaphore(t *testing.T) {
 }
 
 // firstContractID is the id of the contract a fresh session deploys
-// first: the finalize is input 3.
+// first: the deploy is input 1.
 func firstContractID() types.Hash {
 	var idx [8]byte
-	binary.BigEndian.PutUint64(idx[:], 3)
+	binary.BigEndian.PutUint64(idx[:], 1)
 	chain := keys.ChainID("testnet")
 	return sha3(senderAddr[:], idx[:], chain[:])
 }

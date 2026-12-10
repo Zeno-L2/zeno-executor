@@ -12,14 +12,12 @@ import (
 type InputKind uint8
 
 const (
-	CallL2            InputKind = 0
-	Deposit           InputKind = 1
-	DeployStart       InputKind = 2
-	DeployChunk       InputKind = 3
-	DeployFinalize    InputKind = 4
-	Upgrade           InputKind = 5
-	TransferOwnership InputKind = 6
-	BuyStorage        InputKind = 7
+	CallL2  InputKind = 0
+	Deposit InputKind = 1
+	// Kinds 2 to 6 are reserved: no input decodes to them, and they
+	// are never reused.
+	BuyStorage           InputKind = 7
+	ChunkedInputFinalize InputKind = 8
 )
 
 // InputArgs is the kind-specific tail of a canonical input encoding.
@@ -53,56 +51,6 @@ type DepositArgs struct {
 // Kind returns Deposit.
 func (DepositArgs) Kind() InputKind { return Deposit }
 
-// DeployStartArgs is the input_kind = 2 tail.
-type DeployStartArgs struct {
-	CodeHash     types.Hash
-	MetadataHash types.Hash
-	TotalSize    uint64
-	ChunkCount   uint32
-	Metadata     []byte // ContractMetadata encoding, carried verbatim; validated by the runtime at finalize
-}
-
-// Kind returns DeployStart.
-func (DeployStartArgs) Kind() InputKind { return DeployStart }
-
-// DeployChunkArgs is the input_kind = 3 tail. chunk_data is committed
-// by chunk_hash, not inlined.
-type DeployChunkArgs struct {
-	CodeHash   types.Hash
-	ChunkIndex uint32
-	ChunkHash  types.Hash
-}
-
-// Kind returns DeployChunk.
-func (DeployChunkArgs) Kind() InputKind { return DeployChunk }
-
-// DeployFinalizeArgs is the input_kind = 4 tail.
-type DeployFinalizeArgs struct {
-	CodeHash types.Hash
-}
-
-// Kind returns DeployFinalize.
-func (DeployFinalizeArgs) Kind() InputKind { return DeployFinalize }
-
-// UpgradeArgs is the input_kind = 5 tail. NewCodeHash is the
-// pre-instrumentation code_hash of the replacement bytecode.
-type UpgradeArgs struct {
-	ContractID  types.Hash
-	NewCodeHash types.Hash
-}
-
-// Kind returns Upgrade.
-func (UpgradeArgs) Kind() InputKind { return Upgrade }
-
-// TransferOwnershipArgs is the input_kind = 6 tail.
-type TransferOwnershipArgs struct {
-	ContractID types.Hash
-	NewOwner   types.Address
-}
-
-// Kind returns TransferOwnership.
-func (TransferOwnershipArgs) Kind() InputKind { return TransferOwnership }
-
 // BuyStorageArgs is the input_kind = 7 tail: bytes of additional
 // storage quota purchased for contract_id. bytes is non-zero.
 type BuyStorageArgs struct {
@@ -113,9 +61,22 @@ type BuyStorageArgs struct {
 // Kind returns BuyStorage.
 func (BuyStorageArgs) Kind() InputKind { return BuyStorage }
 
+// ChunkedInputFinalizeArgs is the input_kind = 8 tail, which Settlement
+// copies from the chunked-input record the finalize consumed. The
+// payload is committed by PayloadHash, not inlined.
+type ChunkedInputFinalizeArgs struct {
+	TargetContract types.Hash
+	PlasmaLimit    uint64
+	PayloadHash    types.Hash
+	TotalSize      uint64
+}
+
+// Kind returns ChunkedInputFinalize.
+func (ChunkedInputFinalizeArgs) Kind() InputKind { return ChunkedInputFinalize }
+
 // Input is the canonical input encoding's source: input_kind:u8 ||
 // source_hash:bytes32 || <kind-specific tail>. This is byte-identical
-// to the inputHash preimage and the inputRoot leaf.
+// to the inputHash preimage.
 type Input struct {
 	SourceAccountBlockHash types.Hash
 	Args                   InputArgs
@@ -152,30 +113,20 @@ func (in Input) Encode(cfg RuntimeConfig) ([]byte, error) {
 		w.u64(args.PlasmaLimit)
 		w.raw(args.DepositAsset[:])
 		w.u256(args.DepositAmount)
-	case DeployStartArgs:
-		w.hash(args.CodeHash)
-		w.hash(args.MetadataHash)
-		w.u64(args.TotalSize)
-		w.u32(args.ChunkCount)
-		w.bytes(args.Metadata)
-	case DeployChunkArgs:
-		w.hash(args.CodeHash)
-		w.u32(args.ChunkIndex)
-		w.hash(args.ChunkHash)
-	case DeployFinalizeArgs:
-		w.hash(args.CodeHash)
-	case UpgradeArgs:
-		w.hash(args.ContractID)
-		w.hash(args.NewCodeHash)
-	case TransferOwnershipArgs:
-		w.hash(args.ContractID)
-		w.address(args.NewOwner)
 	case BuyStorageArgs:
 		if args.Bytes == 0 {
 			return nil, fmt.Errorf("codec: encode input: %w", ErrZeroStorageBytes)
 		}
 		w.hash(args.ContractID)
 		w.u64(args.Bytes)
+	case ChunkedInputFinalizeArgs:
+		if args.TotalSize > uint64(cfg.MaxChunkedPayload) {
+			return nil, fmt.Errorf("codec: encode input: %w", ErrLimitExceeded)
+		}
+		w.hash(args.TargetContract)
+		w.u64(args.PlasmaLimit)
+		w.hash(args.PayloadHash)
+		w.u64(args.TotalSize)
 	default:
 		return nil, fmt.Errorf("codec: encode input: %w", ErrInvalidKind)
 	}
@@ -237,68 +188,6 @@ func DecodeInput(b []byte, cfg RuntimeConfig) (Input, error) {
 			return in, fmt.Errorf("codec: decode input: %w", err)
 		}
 		in.Args = DepositArgs{TargetContract: target, PlasmaLimit: plasmaLimit, DepositAsset: asset, DepositAmount: amount}
-	case DeployStart:
-		codeHash, err := r.hash()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		metadataHash, err := r.hash()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		totalSize, err := r.u64()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		chunkCount, err := r.u32()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		metadata, err := r.bytes(^uint32(0))
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		in.Args = DeployStartArgs{CodeHash: codeHash, MetadataHash: metadataHash, TotalSize: totalSize, ChunkCount: chunkCount, Metadata: metadata}
-	case DeployChunk:
-		codeHash, err := r.hash()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		chunkIndex, err := r.u32()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		chunkHash, err := r.hash()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		in.Args = DeployChunkArgs{CodeHash: codeHash, ChunkIndex: chunkIndex, ChunkHash: chunkHash}
-	case DeployFinalize:
-		codeHash, err := r.hash()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		in.Args = DeployFinalizeArgs{CodeHash: codeHash}
-	case Upgrade:
-		contractID, err := r.hash()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		newCodeHash, err := r.hash()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		in.Args = UpgradeArgs{ContractID: contractID, NewCodeHash: newCodeHash}
-	case TransferOwnership:
-		contractID, err := r.hash()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		newOwner, err := r.address()
-		if err != nil {
-			return in, fmt.Errorf("codec: decode input: %w", err)
-		}
-		in.Args = TransferOwnershipArgs{ContractID: contractID, NewOwner: newOwner}
 	case BuyStorage:
 		contractID, err := r.hash()
 		if err != nil {
@@ -312,6 +201,27 @@ func DecodeInput(b []byte, cfg RuntimeConfig) (Input, error) {
 			return in, fmt.Errorf("codec: decode input: %w", ErrZeroStorageBytes)
 		}
 		in.Args = BuyStorageArgs{ContractID: contractID, Bytes: storageBytes}
+	case ChunkedInputFinalize:
+		target, err := r.hash()
+		if err != nil {
+			return in, fmt.Errorf("codec: decode input: %w", err)
+		}
+		plasmaLimit, err := r.u64()
+		if err != nil {
+			return in, fmt.Errorf("codec: decode input: %w", err)
+		}
+		payloadHash, err := r.hash()
+		if err != nil {
+			return in, fmt.Errorf("codec: decode input: %w", err)
+		}
+		totalSize, err := r.u64()
+		if err != nil {
+			return in, fmt.Errorf("codec: decode input: %w", err)
+		}
+		if totalSize > uint64(cfg.MaxChunkedPayload) {
+			return in, fmt.Errorf("codec: decode input: %w", ErrLimitExceeded)
+		}
+		in.Args = ChunkedInputFinalizeArgs{TargetContract: target, PlasmaLimit: plasmaLimit, PayloadHash: payloadHash, TotalSize: totalSize}
 	default:
 		return in, fmt.Errorf("codec: decode input: %w", ErrInvalidKind)
 	}
@@ -323,11 +233,10 @@ func DecodeInput(b []byte, cfg RuntimeConfig) (Input, error) {
 }
 
 // CanonicalInput returns the canonical input encoding for a raw
-// payload: the payload itself when it decodes as one of the eight
-// defined kinds, and the input_kind || source_account_block_hash prefix
+// payload: the payload itself when it decodes as one of the
+// defined kinds (0, 1, 7 and 8), and the input_kind || source_account_block_hash prefix
 // alone for any other kind, which defines no tail. This is the
-// inputHash preimage, the inputRoot leaf, and the bundle record's
-// inputData.
+// inputHash preimage and the bundle record's inputData.
 //
 // CanonicalInput reaches the prefix branch only through errors.Is(err, ErrInvalidKind), which
 // DecodeInput can report only after it has already consumed the 1-byte kind and the 32-byte

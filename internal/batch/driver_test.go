@@ -204,7 +204,7 @@ func callPayload(t *testing.T, src, target types.Hash, asset codec.AssetID, amou
 }
 
 // unsupportedPayload is a raw input_kind || source_account_block_hash prefix for a kind
-// outside 0..7, with no defined tail.
+// outside the defined kinds 0..8, with no defined tail.
 func unsupportedPayload(kind byte, src types.Hash) []byte {
 	b := make([]byte, 33)
 	b[0] = kind
@@ -754,6 +754,63 @@ func TestDriverCapCloseAndCarry(t *testing.T) {
 	})
 }
 
+func TestDriverUncappedWithdrawalAndRefund(t *testing.T) {
+	maxU256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	asset := assetN(7)
+	contractID := hashN(2)
+
+	newDriver := func(t *testing.T, eff domain.Effects) *Driver {
+		t.Helper()
+		in := ledgerInput(0, callPayload(t, hashN(1), contractID, asset, u256N(2)))
+		in.Ctx.Caps = allCaps(u256Big(maxU256))
+		dom := &fakeDomain{steps: []fakeStep{{effects: eff}}}
+		d, err := New(testConfig(t, dom, &fakeInputSource{inputs: []ledger.Input{in}}, newFakeBundleStore()))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return d
+	}
+
+	t.Run("faulted input builds", func(t *testing.T) {
+		got, ok, err := newDriver(t, refundEffects(0, asset, u256N(2))).NextBatch()
+		if err != nil || !ok {
+			t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+		}
+		if len(got.Receipts) != 1 || got.Receipts[0].Status != codec.StatusRuntimeFault {
+			t.Fatalf("Receipts = %+v, want one RUNTIME_FAULT", got.Receipts)
+		}
+		var found bool
+		for _, e := range got.Commitment.AssetFlowSummary {
+			if e.Asset != asset {
+				continue
+			}
+			found = true
+			if e.DepositCredit != u256N(2) || e.WithdrawalDebit != u256N(2) {
+				t.Fatalf("DepositCredit/WithdrawalDebit = %x/%x, want 2/2", e.DepositCredit, e.WithdrawalDebit)
+			}
+		}
+		if !found {
+			t.Fatalf("no AssetFlowSummary entry for asset %x", asset)
+		}
+	})
+
+	t.Run("unbounded shape is unbatchable", func(t *testing.T) {
+		eff := domain.Effects{
+			Status:         codec.StatusSuccess,
+			ContractID:     contractID,
+			ClaimedDeposit: u256N(1),
+			OutboxMessages: []codec.OutboxMessage{
+				{SourceContract: contractID, InputIndex: 0, OutboxIndex: 0, Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: asset, Amount: u256Big(maxU256)}},
+				{SourceContract: types.Hash{}, InputIndex: 0, OutboxIndex: 1, Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: asset, Amount: u256N(1)}},
+			},
+		}
+		_, ok, err := newDriver(t, eff).NextBatch()
+		if ok || !errors.Is(err, ErrUnbatchable) {
+			t.Fatalf("NextBatch: ok=%v err=%v, want ErrUnbatchable", ok, err)
+		}
+	})
+}
+
 // --- test 6: receipt fields ---
 
 func TestDriverReceiptFields(t *testing.T) {
@@ -1035,10 +1092,6 @@ func TestDriverUnknownKind(t *testing.T) {
 	if rec.InputHash != wantHash {
 		t.Fatalf("InputHash = %x, want %x", rec.InputHash, wantHash)
 	}
-	wantRoot := codec.MerkleRoot([][]byte{wantPrefix})
-	if got.Commitment.InputRoot != wantRoot {
-		t.Fatalf("InputRoot = %x, want %x", got.Commitment.InputRoot, wantRoot)
-	}
 
 	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
 	if err != nil {
@@ -1046,6 +1099,37 @@ func TestDriverUnknownKind(t *testing.T) {
 	}
 	if !bytes.Equal(decoded[0].InputData, wantPrefix) {
 		t.Fatalf("bundle inputData = %x, want %x", decoded[0].InputData, wantPrefix)
+	}
+}
+
+// TestDriverBundlesChunkedPayload checks that a kind-8 input's assembled
+// payload, which the input source carries as SourceData, reaches the
+// bundle record's ChunkData.
+func TestDriverBundlesChunkedPayload(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5}, 4096)
+	raw, err := codec.Input{SourceAccountBlockHash: hashN(1), Args: codec.ChunkedInputFinalizeArgs{
+		TargetContract: hashN(2), PlasmaLimit: 100, PayloadHash: hashN(3), TotalSize: uint64(len(payload)),
+	}}.Encode(codec.Phase1RuntimeConfig)
+	if err != nil {
+		t.Fatalf("encode input: %v", err)
+	}
+	in := ledgerInput(0, raw)
+	in.Ctx.SourceData = payload
+	dom := &fakeDomain{steps: []fakeStep{{effects: domain.Effects{Status: codec.StatusSuccess}}}}
+	d, err := New(testConfig(t, dom, &fakeInputSource{inputs: []ledger.Input{in}}, newFakeBundleStore()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, ok, err := d.NextBatch()
+	if err != nil || !ok {
+		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+	}
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+	if err != nil {
+		t.Fatalf("DecodeBundle: %v", err)
+	}
+	if len(decoded) != 1 || !bytes.Equal(decoded[0].ChunkData, payload) {
+		t.Fatalf("bundle ChunkData does not equal the input's SourceData")
 	}
 }
 

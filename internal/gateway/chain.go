@@ -21,7 +21,6 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -1116,12 +1115,6 @@ func (c *Chain) extend(id uint64, rec recovery.BatchRecord, bundle, sidecar []by
 	if err != nil {
 		return checked{}, expect{}, err
 	}
-	if ck.inputRoot != cm.InputRoot {
-		return checked{}, expect{}, fmt.Errorf("inputRoot %s is not the bundle's input root %s", cm.InputRoot, ck.inputRoot)
-	}
-	if ck.eventRoot != cm.EventRoot {
-		return checked{}, expect{}, fmt.Errorf("eventRoot %s is not the bundle's event root %s", cm.EventRoot, ck.eventRoot)
-	}
 	return ck, want, nil
 }
 
@@ -1142,8 +1135,6 @@ func (c *Chain) indexAdd(p *poll, id uint64, want expect, ck checked, accepted b
 		id:           id,
 		want:         want,
 		preStateRoot: c.baseVersion(id).Root(),
-		inputRoot:    ck.inputRoot,
-		eventRoot:    ck.eventRoot,
 		inputs:       ck.inputs,
 		cfg:          *c.pinned,
 	}, accepted)
@@ -1399,9 +1390,6 @@ type checked struct {
 	// inputs holds each record's data for the index, in record order.
 	// Poll hands it to the index and keeps none of it.
 	inputs []batchInput
-	// the bundle's input root and batch event root, which checkBatch
-	// computes and does not compare
-	inputRoot, eventRoot types.Hash
 }
 
 // batchInput is one record's data as the index stores it. Its slices
@@ -1415,17 +1403,13 @@ type batchInput struct {
 	result    codec.ExecutionResult
 	events    [][]byte // each event's canonical encoding
 	outbox    [][]byte // each outbox message's canonical encoding
-	chunk     []byte   // a DeployContractChunk record's chunk bytes
+	chunk     []byte   // a ChunkedInputFinalize record's assembled payload
 }
-
-// maxContractMetadataSize is the longest DeployContractStart metadata.
-const maxContractMetadataSize = 256
 
 // maxInputData returns the longest canonical input encoding of kind:
 // input_kind(1) and source_account_block_hash(32), then the kind's
-// tail, with a CallL2 payload at the domain's max_call_payload and
-// DeployContractStart metadata at maxContractMetadataSize. Any other
-// kind has no tail.
+// tail, with a CallL2 payload at the domain's max_call_payload and a
+// ChunkedInputFinalize tail of fixed size. Any other kind has no tail.
 func maxInputData(kind byte, cfg codec.RuntimeConfig) int {
 	const prefix = 1 + 32
 	switch codec.InputKind(kind) {
@@ -1437,22 +1421,9 @@ func maxInputData(kind byte, cfg codec.RuntimeConfig) int {
 		// target_contract, plasma_limit, deposit_asset,
 		// deposit_amount
 		return prefix + 32 + 8 + 32 + 32
-	case codec.DeployStart:
-		// code_hash, metadata_hash, total_size, chunk_count,
-		// metadata
-		return prefix + 32 + 32 + 8 + 4 + 4 + maxContractMetadataSize
-	case codec.DeployChunk:
-		// code_hash, chunk_index, chunk_hash
-		return prefix + 32 + 4 + 32
-	case codec.DeployFinalize:
-		// code_hash
-		return prefix + 32
-	case codec.Upgrade:
-		// contract_id, new_code_hash
-		return prefix + 32 + 32
-	case codec.TransferOwnership:
-		// contract_id, new_owner
-		return prefix + 32 + 20
+	case codec.ChunkedInputFinalize:
+		// target_contract, plasma_limit, payload_hash, total_size
+		return prefix + 32 + 8 + 32 + 8
 	case codec.BuyStorage:
 		// contract_id, bytes
 		return prefix + 32 + 8
@@ -1462,23 +1433,21 @@ func maxInputData(kind byte, cfg codec.RuntimeConfig) int {
 
 // maxBundleInput returns the longest input data of any kind under cfg.
 func maxBundleInput(cfg codec.RuntimeConfig) int {
-	return max(maxInputData(byte(codec.CallL2), cfg), maxInputData(byte(codec.DeployStart), cfg))
+	return maxInputData(byte(codec.CallL2), cfg)
 }
 
 // checkBatch runs the four batch checks, the receipt-to-record match
 // and the commitment binding over one batch's bundle and sidecar,
 // applying its StateDiffs to base. It bounds each record's input data
-// by maxInputData, its deploy chunk data by MaxChunkData and its
-// execution result by max_execution_result, and the input data and
-// execution result bounds are the domain's. The bundle decode rejects
+// by maxInputData and its execution result by max_execution_result; the
+// input data and execution result bounds are the domain's. A chunked input's payload
+// (kind 8) is bounded by the bundle decode. The bundle decode rejects
 // an input longer than the longest canonical input of any kind, or an
 // execution result above max_execution_result, before it allocates
 // either. Every error it returns is a
 // failed check, except errOverBudget. It returns errOverBudget, after
 // every check but check 3, when the batch costs more than limit. It
-// also returns each record's data for the index. It returns the
-// bundle's input root and batch event root without comparing them to
-// anything.
+// also returns each record's data for the index.
 func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit int64, cfg codec.RuntimeConfig) (checked, error) {
 	if !bytes.Equal(crypto.Hash(bundle), want.daHash[:]) {
 		return checked{}, fmt.Errorf("check 1: bundle does not hash to daHash %s", want.daHash)
@@ -1510,14 +1479,8 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 	if last := records[len(records)-1].GlobalInputIndex; last != want.lastInputSeq {
 		return checked{}, fmt.Errorf("lastInputSeq %d, the bundle's last record is input %d", want.lastInputSeq, last)
 	}
-	inputs := make([][]byte, len(records))
-	for i, rec := range records {
-		inputs[i] = rec.InputData
-	}
-	inputRoot := codec.MerkleRoot(inputs)
-
 	var diff []domain.StateDiffEntry
-	var events, outbox [][]byte
+	var outbox [][]byte
 	var held int64
 	batchInputs := make([]batchInput, 0, len(records))
 	for i, rec := range records {
@@ -1526,9 +1489,6 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 		}
 		if n, most := len(rec.InputData), maxInputData(rec.InputData[0], cfg); n > most {
 			return checked{}, fmt.Errorf("record %d: input data is %d bytes, longer than the %d bytes of the longest canonical input of kind %d", i, n, most, rec.InputData[0])
-		}
-		if n := len(rec.DeployChunkData); n > constants.MaxChunkData {
-			return checked{}, fmt.Errorf("record %d: deploy chunk data is %d bytes, longer than MaxChunkData (%d bytes)", i, n, constants.MaxChunkData)
 		}
 		r := receipts[i]
 		if r.InputIndex != rec.GlobalInputIndex {
@@ -1585,14 +1545,16 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 		if int(r.OutboxCount) != len(outs) {
 			return checked{}, fmt.Errorf("receipt %d: outboxCount %d, the bundle has %d outbox messages", i, r.OutboxCount, len(outs))
 		}
-		batchInputs = append(batchInputs, batchInput{gidx: rec.GlobalInputIndex, inputData: rec.InputData, receipt: r, leaf: leaves[i], result: er, events: evs, outbox: outs, chunk: rec.DeployChunkData})
+		var chunk []byte
+		if rec.InputData[0] == byte(codec.ChunkedInputFinalize) {
+			chunk = rec.ChunkData
+		}
+		batchInputs = append(batchInputs, batchInput{gidx: rec.GlobalInputIndex, inputData: rec.InputData, receipt: r, leaf: leaves[i], result: er, events: evs, outbox: outs, chunk: chunk})
 		held += int64(len(rec.InputData) + len(rec.ExecutionResult) + len(er.StateDiff)*heldEntryCost)
-		events = append(events, evs...)
 		outbox = append(outbox, outs...)
 		diff = append(diff, stateDiff(er.StateDiff)...)
 	}
 
-	eventRoot := codec.MerkleRoot(events)
 	if root := codec.MerkleRoot(outbox); root != want.outboxRoot {
 		return checked{}, fmt.Errorf("outboxRoot %s is not the bundle's outbox root %s", want.outboxRoot, root)
 	}
@@ -1606,7 +1568,7 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 		}
 		return checked{}, fmt.Errorf("check 3: post-state root %s is not postStateRoot %s", root, want.postStateRoot)
 	}
-	return checked{version: v, diff: diff, held: held, inputs: batchInputs, inputRoot: inputRoot, eventRoot: eventRoot}, nil
+	return checked{version: v, diff: diff, held: held, inputs: batchInputs}, nil
 }
 
 // stateDiff returns entries as applier entries. It copies every

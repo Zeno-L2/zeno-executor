@@ -511,7 +511,7 @@ func TestSimulateFailures(t *testing.T) {
 	expectFailed(g.simulate(simipc.Simulate{InputData: []byte{0}}), "the input does not decode")
 
 	before := d.decodeCalls.Load()
-	start, err := codec.Input{Args: codec.DeployStartArgs{CodeHash: types.Hash{2}, MetadataHash: types.Hash{3}, TotalSize: 100, ChunkCount: 1}}.Encode(codec.Phase1RuntimeConfig)
+	start, err := codec.Input{Args: codec.BuyStorageArgs{ContractID: types.Hash{2}, Bytes: 1}}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}

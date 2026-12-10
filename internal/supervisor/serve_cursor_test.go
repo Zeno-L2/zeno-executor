@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/big"
 	"strings"
 	"sync"
 	"testing"
@@ -114,6 +115,7 @@ func entryFor(t *testing.T, cm codec.BatchCommitment) *definition.BatchEntry {
 		DaHash:           cm.DAHash,
 		DaMode:           cm.DAMode,
 		AssetFlowSummary: flow,
+		FeeTotal:         new(big.Int).SetBytes(cm.FeeTotal[:]),
 		ProofData:        cm.ProofData,
 		ExecutorPillar:   "p",
 		State:            1,
@@ -239,6 +241,7 @@ var q4Mutations = map[string]func(e *definition.BatchEntry){
 	"daHash":          func(e *definition.BatchEntry) { e.DaHash[0] ^= 1 },
 	"daMode":          func(e *definition.BatchEntry) { e.DaMode++ },
 	"assetFlow":       func(e *definition.BatchEntry) { e.AssetFlowSummary = append([]byte{}, 0xFF) },
+	"feeTotal":        func(e *definition.BatchEntry) { e.FeeTotal = big.NewInt(1) },
 	"proofData":       func(e *definition.BatchEntry) { e.ProofData = []byte{1} },
 }
 

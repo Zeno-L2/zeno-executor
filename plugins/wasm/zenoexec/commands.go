@@ -208,7 +208,7 @@ func encodeMetadata(policy uint8, owner types.Address) []byte {
 }
 
 // ParseMetadataFlag encodes "immutable" or "owner:<address>". The zero
-// owner is refused, because finalize rejects it.
+// owner is refused, because the deploy's metadata decode rejects it.
 func ParseMetadataFlag(s string) ([]byte, error) {
 	if s == "immutable" {
 		return encodeMetadata(codec.PolicyImmutable, types.Address{}), nil

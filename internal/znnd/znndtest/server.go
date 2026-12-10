@@ -63,13 +63,15 @@ type AssignmentFixture struct {
 	Entries                      []AssignmentEntry `json:"entries"`
 }
 
-// AssignmentEntry has the same field names, types and order as ledger.AssignmentEntry, so
-// tests convert with ledger.AssignmentEntry(e). znndtest does not import ledger.
+// AssignmentEntry has the same leading field names, types and order as ledger.AssignmentEntry.
+// znndtest does not import ledger.
+// The generator does not record InputChainValueAfter; tests fill it with OrdinalRecord.
 type AssignmentEntry struct {
 	Ordinal                uint64     `json:"ordinal"`
 	GlobalInputIndex       uint64     `json:"globalInputIndex"`
 	SourceAccountBlockHash types.Hash `json:"sourceAccountBlockHash"`
 	SendMomentumHeight     uint64     `json:"sendMomentumHeight"`
+	InputChainValueAfter   types.Hash `json:"inputChainValueAfter"`
 }
 
 // Proof is the getProof result shape.
@@ -370,4 +372,24 @@ func (s *Server) call(req rpcRequest, tamper func(p *Proof)) (any, *rpcError) {
 		return nil, nil
 	}
 	return nil, &rpcError{Code: -32601, Message: "method not found"}
+}
+
+// OrdinalRecord decodes the recorded proof value of domainID's per-input
+// record at ordinal and height; t.Fatal when the recording has no
+// non-empty value for that key.
+func (fx *Fixture) OrdinalRecord(t testing.TB, height uint64, domainID uint32, ordinal uint64) definition.DomainInputOrdinal {
+	t.Helper()
+	key := append(append(append([]byte{0x03}, types.SettlementContract.Bytes()...), 0x04), definition.DomainInputOrdinalKey(domainID, ordinal)...)
+	for _, p := range fx.Proofs {
+		if p.Height != height || !bytes.Equal(p.Key, key) || len(p.Result.Value) == 0 {
+			continue
+		}
+		var o definition.DomainInputOrdinal
+		if err := definition.ABISettlement.UnpackVariable(&o, definition.DomainInputOrdinalVariableName, p.Result.Value); err != nil {
+			t.Fatalf("znndtest: decode ordinal record: %v", err)
+		}
+		return o
+	}
+	t.Fatalf("znndtest: fixture has no record for domain %d ordinal %d at height %d", domainID, ordinal, height)
+	return definition.DomainInputOrdinal{}
 }

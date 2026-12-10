@@ -1359,15 +1359,12 @@ func TestSimulateCodeBudget(t *testing.T) {
 	x, y := types.Address{0xB1}, types.Address{0xB2}
 	contract := types.Hash{0xC7}
 	meta := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyOwnerUpgradeable, Owner: x}.Encode()
-	var mh types.Hash
-	copy(mh[:], crypto.Hash(meta))
+	deployArgs, deployPayload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: meta, Bytecode: module})
 	batch := []fixtureInput{
-		{index: 1, args: codec.DeployStartArgs{CodeHash: code, MetadataHash: mh, TotalSize: 4, ChunkCount: 1, Metadata: meta}, effects: domain.Effects{Status: codec.StatusSuccess}},
-		{index: 2, args: codec.DeployChunkArgs{CodeHash: code, ChunkIndex: 0, ChunkHash: code}, chunk: module, effects: domain.Effects{Status: codec.StatusSuccess}},
-		{index: 3, args: codec.DeployFinalizeArgs{CodeHash: code}, effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contract}},
+		{index: 1, args: deployArgs, chunk: deployPayload, effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contract}},
 	}
-	senders := senderMap{hashOfIndex(1): x, hashOfIndex(2): x, hashOfIndex(3): x}
-	for g := uint64(4); g < 24; g++ {
+	senders := senderMap{hashOfIndex(1): x}
+	for g := uint64(2); g < 22; g++ {
 		batch = append(batch, fixtureInput{index: g, effects: success()})
 		senders[hashOfIndex(g)] = y
 	}
@@ -1611,7 +1608,7 @@ func simModuleCall(x types.Address, c types.Hash) string {
 
 func TestSimulateEqualsBatch(t *testing.T) {
 	d, x := types.Address{0xD1}, types.Address{0xA1}
-	c1, c2, c3 := contractIDOf(d, 3), contractIDOf(d, 6), contractIDOf(d, 9)
+	c1, c2, c3 := contractIDOf(d, 1), contractIDOf(d, 2), contractIDOf(d, 3)
 
 	execMod := loadModule(t, "EXEC-009")
 	abortMod := loadModule(t, "CV-ABORT-1")
@@ -1627,7 +1624,7 @@ func TestSimulateEqualsBatch(t *testing.T) {
 	if n := bytes.Count(execMod, contract); n != 2 {
 		t.Fatalf("EXEC-009's blob names contract 0x11 x 32 %d times, want 2", n)
 	}
-	execMod = bytes.ReplaceAll(execMod, index, binary.BigEndian.AppendUint64(nil, 11))
+	execMod = bytes.ReplaceAll(execMod, index, binary.BigEndian.AppendUint64(nil, 5))
 	execMod = bytes.ReplaceAll(execMod, contract, c1[:])
 
 	plugin, err := wasm.New(wasm.Config{NetworkName: "test", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
@@ -1655,14 +1652,9 @@ func TestSimulateEqualsBatch(t *testing.T) {
 		})
 	}
 	deploy := func(mod []byte) {
-		code := wasm.CodeHash(mod)
 		m := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
-		var mh, ch types.Hash
-		copy(mh[:], crypto.Hash(m))
-		copy(ch[:], crypto.Hash(mod))
-		add(0, d, codec.DeployStartArgs{CodeHash: code, MetadataHash: mh, TotalSize: uint64(len(mod)), ChunkCount: 1, Metadata: m}, nil)
-		add(0, d, codec.DeployChunkArgs{CodeHash: code, ChunkIndex: 0, ChunkHash: ch}, mod)
-		add(0, d, codec.DeployFinalizeArgs{CodeHash: code}, nil)
+		args, payload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: m, Bytecode: mod})
+		add(0, d, args, payload)
 	}
 	deploy(execMod)
 	deploy(abortMod)
@@ -1756,17 +1748,17 @@ func TestSimulateEqualsBatch(t *testing.T) {
 		}
 	}
 
-	compare(t, simulateOK(t, srv, simModuleCall(x, c1), `"latest"`), 11, 1)
+	compare(t, simulateOK(t, srv, simModuleCall(x, c1), `"latest"`), 5, 1)
 
 	writeFile(t, recordPath(layoutOf(dir), 1), rec1)
 	s.accept(cs[1], 100)
 	requireTags(t, doPoll(t, r), 1, 1, -1, StatusOK)
-	compare(t, simulateOK(t, srv, simModuleCall(x, c2), `"latest"`), 12, 2)
+	compare(t, simulateOK(t, srv, simModuleCall(x, c2), `"latest"`), 6, 2)
 
 	writeFile(t, recordPath(layoutOf(dir), 2), rec2)
 	s.accept(cs[2], 100)
 	requireTags(t, doPoll(t, r), 2, 2, -1, StatusOK)
-	compare(t, simulateOK(t, srv, simModuleCall(x, c3), `"latest"`), 13, 3)
+	compare(t, simulateOK(t, srv, simModuleCall(x, c3), `"latest"`), 7, 3)
 }
 
 // BenchmarkSimulateProve measures the gateway's cost of one state read:

@@ -13,13 +13,12 @@ import (
 )
 
 // finalizeEffects drives a full deploy of raw with metadata through the
-// plugin and returns the finalize effects.
+// plugin and returns the deploy effects.
 func finalizeEffects(t *testing.T, raw, metadata []byte) domain.Effects {
 	t.Helper()
 	p := newTestPlugin(t)
-	sender := types.Address{1}
-	codeHash := seedDeployment(t, p, raw, sender, metadata)
-	eff, err := p.Apply(nil, Input{Ctx: domain.InputContext{L1Sender: sender}, Args: codec.DeployFinalizeArgs{CodeHash: codeHash}})
+	ctx := domain.InputContext{L1Sender: types.Address{1}}
+	eff, err := p.Apply(&mapState{}, chunkedDeployer(ctx, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: raw}))
 	if err != nil {
 		t.Fatalf("Apply: %v", err)
 	}

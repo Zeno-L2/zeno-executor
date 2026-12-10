@@ -4,11 +4,9 @@ package codec
 // of these, checked first on decode and rejected with
 // ErrUnknownVersion on mismatch.
 const (
-	ProtocolVersion        uint16 = 1
+	ProtocolVersion        uint16 = 2
 	RuntimeProfileVersion  uint16 = 1
 	MeteringVersion        uint16 = 1
-	SerializationVersion   uint16 = 1
-	StateDiffVersion       uint16 = 1
 	ExecutionResultVersion uint16 = 1
 	ReceiptVersion         uint16 = 1
 	OutboxVersion          uint16 = 1

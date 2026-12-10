@@ -104,6 +104,23 @@ func mustHexHash(t *testing.T, s string) types.Hash {
 	return h
 }
 
+// deployerInput returns a kind-8 input from sender at index idx
+// carrying call to WASM_DEPLOYER, with the payload as SourceData.
+func deployerInput(t *testing.T, src types.Hash, idx uint64, sender types.Address, call codec.DeployerCall) ledger.Input {
+	t.Helper()
+	payload := call.Encode()
+	data, err := codec.Input{SourceAccountBlockHash: src, Args: codec.ChunkedInputFinalizeArgs{
+		TargetContract: codec.WasmDeployer,
+		PlasmaLimit:    10_000_000,
+		PayloadHash:    hashOf(crypto.Hash(payload)),
+		TotalSize:      uint64(len(payload)),
+	}}.Encode(codec.Phase1RuntimeConfig)
+	if err != nil {
+		t.Fatalf("encode deployer input: %v", err)
+	}
+	return ledger.Input{Ctx: domain.InputContext{GlobalInputIndex: idx, L1Sender: sender, SourceData: payload}, Payload: data}
+}
+
 // --- test 8: end-to-end through the real wasm.Plugin ---
 
 func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
@@ -118,7 +135,7 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 	store := openTestStore(t)
 
 	// Seed the target's two pre_state leaves directly, before batch.New: Config.Store requires
-	// the driver to own the store exclusively from construction, and the kind-3 deploy only
+	// the driver to own the store exclusively from construction, and the deploy only
 	// populates the code store (below), never this contract's own leaves.
 	var seed []domain.StateDiffEntry
 	for path, val := range preState {
@@ -128,8 +145,6 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 		t.Fatalf("seed pre_state: %v", err)
 	}
 
-	preCodeHash := wasm.CodeHash(moduleBytes)
-	chunkHash := wasm.CodeHash(moduleBytes) // single chunk: the chunk's bytes are the whole module
 	deployer := types.Address{7}
 	src := hashN(1)
 	target := mustHexHash(t, "1111111111111111111111111111111111111111111111111111111111111111")
@@ -144,23 +159,12 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 	}
 
 	metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
-	metadataHash := hashOf(crypto.Hash(metadata))
-	deployStart := encode(codec.DeployStartArgs{
-		CodeHash:     preCodeHash,
-		MetadataHash: metadataHash,
-		TotalSize:    uint64(len(moduleBytes)),
-		ChunkCount:   1,
-		Metadata:     metadata,
-	})
-	deployChunk := encode(codec.DeployChunkArgs{CodeHash: preCodeHash, ChunkIndex: 0, ChunkHash: chunkHash})
-	deployFinalize := encode(codec.DeployFinalizeArgs{CodeHash: preCodeHash})
+	deployCall := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: moduleBytes}
 	call := encode(codec.CallL2Args{TargetContract: target, PlasmaLimit: 10_000_000, DepositAsset: codec.AssetID{}, DepositAmount: codec.U256{}})
 
 	inputs := []ledger.Input{
-		{Ctx: domain.InputContext{GlobalInputIndex: 0, L1Sender: deployer}, Payload: deployStart},
-		{Ctx: domain.InputContext{GlobalInputIndex: 1, L1Sender: deployer, SourceData: moduleBytes}, Payload: deployChunk},
-		{Ctx: domain.InputContext{GlobalInputIndex: 2, L1Sender: deployer}, Payload: deployFinalize},
-		// The module hard-codes global_input_index 1005; the deploy inputs' indices are
+		deployerInput(t, src, 0, deployer, deployCall),
+		// The module hard-codes global_input_index 1005; the deploy input's index is
 		// otherwise unconstrained (the driver does no index arithmetic).
 		{Ctx: domain.InputContext{GlobalInputIndex: 1005, L1Sender: deployer, Caps: allCaps(codec.U256{0x80})}, Payload: call},
 	}
@@ -185,29 +189,29 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
 	}
-	if len(got.Receipts) != 4 {
-		t.Fatalf("len(Receipts) = %d, want 4", len(got.Receipts))
+	if len(got.Receipts) != 2 {
+		t.Fatalf("len(Receipts) = %d, want 2", len(got.Receipts))
 	}
 
 	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
-	if len(decoded) != 4 {
-		t.Fatalf("len(decoded) = %d, want 4", len(decoded))
+	if len(decoded) != 2 {
+		t.Fatalf("len(decoded) = %d, want 2", len(decoded))
 	}
 
-	var kind3Found bool
+	var kind8Found bool
 	var callResult codec.ExecutionResult
 	for _, rec := range decoded {
 		if len(rec.InputData) == 0 {
 			continue
 		}
 		switch rec.InputData[0] {
-		case 3:
-			kind3Found = true
-			if !bytes.Equal(rec.DeployChunkData, moduleBytes) {
-				t.Fatalf("DeployChunkData = %x, want the module bytes", rec.DeployChunkData)
+		case 8:
+			kind8Found = true
+			if !bytes.Equal(rec.ChunkData, deployCall.Encode()) {
+				t.Fatalf("ChunkData = %x, want the DEPLOY payload", rec.ChunkData)
 			}
 		case 0:
 			callResult, err = codec.DecodeExecutionResult(rec.ExecutionResult, codec.Phase1RuntimeConfig)
@@ -216,16 +220,16 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 			}
 		}
 	}
-	if !kind3Found {
-		t.Fatalf("no kind-3 bundle record found")
+	if !kind8Found {
+		t.Fatalf("no kind-8 bundle record found")
 	}
 
-	finalizeReceipt := got.Receipts[2]
-	if finalizeReceipt.Status != codec.StatusSuccess {
-		t.Fatalf("finalize receipt Status = %v, want SUCCESS", finalizeReceipt.Status)
+	deployReceipt := got.Receipts[0]
+	if deployReceipt.Status != codec.StatusSuccess {
+		t.Fatalf("deploy receipt Status = %v, want SUCCESS", deployReceipt.Status)
 	}
 
-	callReceipt := got.Receipts[3]
+	callReceipt := got.Receipts[1]
 	if callReceipt.Status != codec.StatusSuccess {
 		t.Fatalf("call receipt Status = %v, want SUCCESS", callReceipt.Status)
 	}
@@ -262,7 +266,7 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 // TestDriverOwnershipLifecycleReplaysFromDA drives a full deploy/upgrade/transfer sequence
 // through the real driver and wasm.Plugin, then replays the decoded bundle against a fresh
 // plugin and code store, verifying every witness and re-deriving each record's
-// ExecutionResult from nothing but the record's own input, DeployChunkData and witnesses.
+// ExecutionResult from nothing but the record's own input, chunk data and witnesses.
 func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 	moduleA := loadModule(t, "EXEC-DEPLOY-1")
 	moduleB := loadModule(t, "EXEC-UPGRADE-1")
@@ -279,16 +283,12 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 	newOwner := types.Address{0xBB} // N
 	src := hashN(1)
 
-	codeHashA := wasm.CodeHash(moduleA)
-	codeHashB := wasm.CodeHash(moduleB)
-
 	ownerMetadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyOwnerUpgradeable, Owner: deployer}.Encode()
-	ownerMetadataHash := hashOf(crypto.Hash(ownerMetadata))
 
-	const finalizeIdx = 2
+	const deployIdx = 0
 	testnetChainID := hashOf(crypto.Hash([]byte("ZENON_WASM_L2:"), []byte("testnet")))
 	var idxBuf [8]byte
-	binary.BigEndian.PutUint64(idxBuf[:], finalizeIdx)
+	binary.BigEndian.PutUint64(idxBuf[:], deployIdx)
 	contractC := hashOf(crypto.Hash(deployer[:], idxBuf[:], testnetChainID[:]))
 
 	encode := func(args codec.InputArgs) []byte {
@@ -301,21 +301,13 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 	}
 
 	inputs := []ledger.Input{
-		{Ctx: domain.InputContext{GlobalInputIndex: 0, L1Sender: deployer}, Payload: encode(codec.DeployStartArgs{
-			CodeHash: codeHashA, MetadataHash: ownerMetadataHash, TotalSize: uint64(len(moduleA)), ChunkCount: 1, Metadata: ownerMetadata,
+		deployerInput(t, src, deployIdx, deployer, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: ownerMetadata, Bytecode: moduleA}),
+		deployerInput(t, src, 1, deployer, codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: contractC, Bytecode: moduleB}),
+		{Ctx: domain.InputContext{GlobalInputIndex: 2, L1Sender: deployer}, Payload: encode(codec.CallL2Args{
+			TargetContract: codec.WasmDeployer,
+			PlasmaLimit:    10_000_000,
+			Payload:        codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: contractC, Metadata: newOwner[:]}.Encode(),
 		})},
-		{Ctx: domain.InputContext{GlobalInputIndex: 1, L1Sender: deployer, SourceData: moduleA}, Payload: encode(codec.DeployChunkArgs{
-			CodeHash: codeHashA, ChunkIndex: 0, ChunkHash: codeHashA,
-		})},
-		{Ctx: domain.InputContext{GlobalInputIndex: finalizeIdx, L1Sender: deployer}, Payload: encode(codec.DeployFinalizeArgs{CodeHash: codeHashA})},
-		{Ctx: domain.InputContext{GlobalInputIndex: 3, L1Sender: deployer}, Payload: encode(codec.DeployStartArgs{
-			CodeHash: codeHashB, MetadataHash: hashOf(crypto.Hash(nil)), TotalSize: uint64(len(moduleB)), ChunkCount: 1, Metadata: []byte{},
-		})},
-		{Ctx: domain.InputContext{GlobalInputIndex: 4, L1Sender: deployer, SourceData: moduleB}, Payload: encode(codec.DeployChunkArgs{
-			CodeHash: codeHashB, ChunkIndex: 0, ChunkHash: codeHashB,
-		})},
-		{Ctx: domain.InputContext{GlobalInputIndex: 5, L1Sender: deployer}, Payload: encode(codec.UpgradeArgs{ContractID: contractC, NewCodeHash: codeHashB})},
-		{Ctx: domain.InputContext{GlobalInputIndex: 6, L1Sender: deployer}, Payload: encode(codec.TransferOwnershipArgs{ContractID: contractC, NewOwner: newOwner})},
 	}
 
 	cfg := Config{
@@ -395,7 +387,7 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 		acc := replayStore.Accessor()
 
 		ctx := inputs[i].Ctx
-		ctx.SourceData = rec.DeployChunkData
+		ctx.SourceData = rec.ChunkData
 		decodedInput, err := replayPlugin.DecodeInput(ctx, rec.InputData)
 		if err != nil {
 			t.Fatalf("record %d: DecodeInput: %v", i, err)
@@ -503,7 +495,6 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 		t.Fatalf("seed pre_state: %v", err)
 	}
 
-	preCodeHash := wasm.CodeHash(moduleBytes)
 	deployer := types.Address{7}
 	src := hashN(1)
 	encode := func(args codec.InputArgs) []byte {
@@ -516,13 +507,7 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 	}
 	metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
 	inputs := []ledger.Input{
-		{Ctx: domain.InputContext{GlobalInputIndex: 0, L1Sender: deployer}, Payload: encode(codec.DeployStartArgs{
-			CodeHash: preCodeHash, MetadataHash: hashOf(crypto.Hash(metadata)), TotalSize: uint64(len(moduleBytes)), ChunkCount: 1, Metadata: metadata,
-		})},
-		{Ctx: domain.InputContext{GlobalInputIndex: 1, L1Sender: deployer, SourceData: moduleBytes}, Payload: encode(codec.DeployChunkArgs{
-			CodeHash: preCodeHash, ChunkIndex: 0, ChunkHash: preCodeHash,
-		})},
-		{Ctx: domain.InputContext{GlobalInputIndex: 2, L1Sender: deployer}, Payload: encode(codec.DeployFinalizeArgs{CodeHash: preCodeHash})},
+		deployerInput(t, src, 0, deployer, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: moduleBytes}),
 		// The module's blob names the vector's own global_input_index.
 		{Ctx: domain.InputContext{GlobalInputIndex: v.GlobalInputIndex, L1Sender: deployer, Caps: allCaps(codec.U256{0x80})}, Payload: encode(
 			codec.CallL2Args{TargetContract: target, PlasmaLimit: 10_000_000, DepositAsset: codec.AssetID{}, DepositAmount: codec.U256{}})},
@@ -546,7 +531,7 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
 	}
-	callReceipt := got.Receipts[3]
+	callReceipt := got.Receipts[1]
 	if callReceipt.Status != codec.StatusSuccess {
 		t.Fatalf("call receipt Status = %v, want SUCCESS", callReceipt.Status)
 	}

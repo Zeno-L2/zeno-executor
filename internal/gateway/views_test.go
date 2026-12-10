@@ -205,7 +205,8 @@ func strOf(p *string) string {
 // wasmChain is a chain of four accepted batches built by the real
 // plugin: a deploy of module A by D, an immutable deploy of A by E, an
 // upgrade of D's contract C to module B by its owner O, an ownership
-// transfer to N, and N's renounce.
+// transfer to N, and N's renounce. Every deploy and upgrade is a
+// chunked call to WASM_DEPLOYER, and every transfer a CallL2.
 type wasmChain struct {
 	srv        *Server
 	r          *rig
@@ -216,8 +217,8 @@ type wasmChain struct {
 	codeA      types.Hash
 	codeB      types.Hash
 	c, ce      types.Hash // D's and E's contracts
-	finalizeD  uint64     // the global index of D's finalize
-	chunkA     uint64     // the global index of A's chunk 0 as D sent it last
+	deployD    uint64     // the global index of D's deploy
+	payloadD   []byte     // the payload of D's deploy
 }
 
 func buildWasmChain(t *testing.T) *wasmChain {
@@ -251,40 +252,29 @@ func buildWasmChain(t *testing.T) *wasmChain {
 		})
 		return g
 	}
-	meta := func(policy uint8, owner types.Address) ([]byte, types.Hash) {
-		m := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: policy, Owner: owner}.Encode()
-		var h types.Hash
-		copy(h[:], crypto.Hash(m))
-		return m, h
+	meta := func(policy uint8, owner types.Address) []byte {
+		return codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: policy, Owner: owner}.Encode()
 	}
-	start := func(b int, sender types.Address, code types.Hash, mod []byte, m []byte, mh types.Hash) uint64 {
-		return add(b, sender, codec.DeployStartArgs{CodeHash: code, MetadataHash: mh, TotalSize: uint64(len(mod)), ChunkCount: 1, Metadata: m}, nil)
+	deployer := func(b int, sender types.Address, call codec.DeployerCall) uint64 {
+		args, payload := deployerInput(call)
+		return add(b, sender, args, payload)
 	}
-	chunk := func(b int, sender types.Address, code types.Hash, data []byte) uint64 {
-		var ch types.Hash
-		copy(ch[:], crypto.Hash(data))
-		return add(b, sender, codec.DeployChunkArgs{CodeHash: code, ChunkIndex: 0, ChunkHash: ch}, data)
+	transfer := func(b int, sender types.Address, contract types.Hash, to types.Address) uint64 {
+		return add(b, sender, codec.CallL2Args{TargetContract: codec.WasmDeployer, Payload: codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: contract, Metadata: to[:]}.Encode()}, nil)
 	}
 
-	om, omh := meta(codec.PolicyOwnerUpgradeable, w.o)
-	start(0, w.d, w.codeA, w.modA, om, omh)
-	chunk(0, w.d, w.codeA, []byte("other bytes"))
-	w.chunkA = chunk(0, w.d, w.codeA, w.modA)
-	w.finalizeD = add(0, w.d, codec.DeployFinalizeArgs{CodeHash: w.codeA}, nil)
-	im, imh := meta(codec.PolicyImmutable, types.Address{})
-	start(0, w.e, w.codeA, w.modA, im, imh)
-	chunk(0, w.e, w.codeA, w.modA)
-	finalizeE := add(0, w.e, codec.DeployFinalizeArgs{CodeHash: w.codeA}, nil)
+	deployCall := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: meta(codec.PolicyOwnerUpgradeable, w.o), Bytecode: w.modA}
+	w.payloadD = deployCall.Encode()
+	w.deployD = deployer(0, w.d, deployCall)
+	deployE := deployer(0, w.e, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: meta(codec.PolicyImmutable, types.Address{}), Bytecode: w.modA})
+	w.c, w.ce = contractIDOf(w.d, w.deployD), contractIDOf(w.e, deployE)
 
-	var empty types.Hash
-	copy(empty[:], crypto.Hash(nil))
-	start(1, w.o, w.codeB, w.modB, []byte{}, empty)
-	chunk(1, w.o, w.codeB, w.modB)
-	add(1, w.o, codec.UpgradeArgs{ContractID: contractIDOf(w.d, w.finalizeD), NewCodeHash: w.codeB}, nil)
-	w.c, w.ce = contractIDOf(w.d, w.finalizeD), contractIDOf(w.e, finalizeE)
-	add(1, w.d, codec.TransferOwnershipArgs{ContractID: w.c, NewOwner: w.d}, nil)
-	add(2, w.o, codec.TransferOwnershipArgs{ContractID: w.c, NewOwner: w.n}, nil)
-	add(3, w.n, codec.TransferOwnershipArgs{ContractID: w.c, NewOwner: types.Address{}}, nil)
+	upgrade := codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: w.c, Bytecode: w.modB}
+	add(1, w.o, codec.CallL2Args{TargetContract: codec.WasmDeployer, Payload: upgrade.Encode()}, nil)
+	deployer(1, w.o, upgrade)
+	transfer(1, w.d, w.c, w.d)
+	transfer(2, w.o, w.c, w.n)
+	transfer(3, w.n, w.c, types.Address{})
 
 	dir := t.TempDir()
 	w.cs = buildFrom(t, dir, nil, plugin, batches)
@@ -317,7 +307,7 @@ func (w *wasmChain) contract(t *testing.T, id types.Hash, batch uint64) (readJSO
 func TestViewsWasm(t *testing.T) {
 	w := buildWasmChain(t)
 	srv := w.srv
-	for g, want := range map[uint64]string{4: "SUCCESS", 7: "SUCCESS", 10: "SUCCESS", 11: "UNAUTHORIZED", 12: "SUCCESS", 13: "SUCCESS"} {
+	for g, want := range map[uint64]string{1: "SUCCESS", 2: "SUCCESS", 3: "VALIDATION_FAILED", 4: "SUCCESS", 5: "UNAUTHORIZED", 6: "SUCCESS", 7: "SUCCESS"} {
 		var in receiptRes
 		rpcOK(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(g)), &in)
 		if in.Receipt.Status != want {
@@ -451,8 +441,8 @@ func TestViewsWasm(t *testing.T) {
 			if err := json.Unmarshal(r.Result, &res); err != nil {
 				t.Fatal(err)
 			}
-			if len(res.Contracts) != 1 || res.Contracts[0].ContractID != w.c.String() || res.Contracts[0].GlobalInputIndex != w.finalizeD ||
-				res.Contracts[0].SendHash != hashOfIndex(w.finalizeD).String() || res.Contracts[0].BatchID != 0 || res.NextCursor != nil {
+			if len(res.Contracts) != 1 || res.Contracts[0].ContractID != w.c.String() || res.Contracts[0].GlobalInputIndex != w.deployD ||
+				res.Contracts[0].SendHash != hashOfIndex(w.deployD).String() || res.Contracts[0].BatchID != 0 || res.NextCursor != nil {
 				t.Fatalf("%s: %+v", args, res)
 			}
 			if len(r.Proofs) != 0 {
@@ -465,8 +455,8 @@ func TestViewsWasm(t *testing.T) {
 		var in struct {
 			Input map[string]any `json:"input"`
 		}
-		rpcOK(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(w.finalizeD)), &in)
-		if in.Input["kind"] != "DeployContractFinalize" || in.Input["codeHash"] != w.codeA.String() || in.Input["inputKind"] != float64(4) {
+		rpcOK(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(w.deployD)), &in)
+		if in.Input["kind"] != "ChunkedInputFinalize" || in.Input["targetContract"] != codec.WasmDeployer.String() || in.Input["inputKind"] != float64(8) {
 			t.Fatalf("input = %v", in.Input)
 		}
 		var list struct {
@@ -474,8 +464,8 @@ func TestViewsWasm(t *testing.T) {
 				Input map[string]any `json:"input"`
 			} `json:"items"`
 		}
-		rpcOK(t, srv, "zeno_getInputs", `[{"domainId":1,"inputKind":4,"toBatch":0}]`, &list)
-		if len(list.Items) != 2 || list.Items[0].Input["kind"] != "DeployContractFinalize" {
+		rpcOK(t, srv, "zeno_getInputs", `[{"domainId":1,"inputKind":8,"toBatch":0}]`, &list)
+		if len(list.Items) != 2 || list.Items[0].Input["kind"] != "ChunkedInputFinalize" {
 			t.Fatalf("items = %+v", list.Items)
 		}
 	})
@@ -509,14 +499,14 @@ func TestViewsWasm(t *testing.T) {
 			t.Fatalf("FirstCodeInput with no scan keys: %v", err)
 		}
 		b := &budget{scan: 10, scanBytes: 1 << 20}
-		data, err := ctx(b).ChunkData(w.chunkA)
+		data, err := ctx(b).ChunkData(w.deployD)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(data) != string(w.modA) || b.scanBytes != 1<<20-len(w.modA) {
-			t.Fatalf("ChunkData returned %d bytes and left %d scan bytes, want the module and %d", len(data), b.scanBytes, 1<<20-len(w.modA))
+		if string(data) != string(w.payloadD) || b.scanBytes != 1<<20-len(w.payloadD) {
+			t.Fatalf("ChunkData returned %d bytes and left %d scan bytes, want the deploy payload and %d", len(data), b.scanBytes, 1<<20-len(w.payloadD))
 		}
-		if _, err := ctx(&budget{scan: 10, scanBytes: 0}).ChunkData(w.chunkA); !isScanErr(err) {
+		if _, err := ctx(&budget{scan: 10, scanBytes: 0}).ChunkData(w.deployD); !isScanErr(err) {
 			t.Fatalf("ChunkData with no scan bytes: %v", err)
 		}
 		n := 0
@@ -561,11 +551,11 @@ func TestViewsWasm(t *testing.T) {
 			t.Fatalf("batch 0 visited %v, want no input of the owner", gs)
 		}
 		gs := visited(1)
-		if len(gs) != 3 || !slices.IsSortedFunc(gs, func(a, b uint64) int { return int(b) - int(a) }) {
-			t.Fatalf("batch 1 visited %v, want the owner's three inputs newest first", gs)
+		if len(gs) != 2 || !slices.IsSortedFunc(gs, func(a, b uint64) int { return int(b) - int(a) }) {
+			t.Fatalf("batch 1 visited %v, want the owner's two inputs newest first", gs)
 		}
-		if all := visited(2); len(all) != 4 {
-			t.Fatalf("batch 2 visited %v, want the owner's four inputs", all)
+		if all := visited(2); len(all) != 3 {
+			t.Fatalf("batch 2 visited %v, want the owner's three inputs", all)
 		}
 	})
 }
@@ -575,8 +565,6 @@ func TestViewsScripted(t *testing.T) {
 	code := types.Hash{0xE1}
 	x, y := types.Address{0xB1}, types.Address{0xB2}
 	meta := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyOwnerUpgradeable, Owner: x}.Encode()
-	var mh types.Hash
-	copy(mh[:], crypto.Hash(meta))
 	owner := callerOf(y)
 	kPath, vPath := trie.Path(leafPath(contract, 'k')), trie.Path(leafPath(contract, 'v'))
 	diff := []domain.StateDiffEntry{
@@ -586,15 +574,15 @@ func TestViewsScripted(t *testing.T) {
 		{Path: vPath, Value: []byte{0xAB}},
 	}
 	slices.SortFunc(diff, func(a, b domain.StateDiffEntry) int { return strings.Compare(string(a.Path[:]), string(b.Path[:])) })
+	deployArgs, deployPayload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: meta, Bytecode: []byte("code")})
 	dir := t.TempDir()
 	cs := buildHistory(t, dir, nil, [][]fixtureInput{{
-		{index: 1, args: codec.DeployStartArgs{CodeHash: code, MetadataHash: mh, TotalSize: 4, ChunkCount: 1, Metadata: meta}, effects: domain.Effects{Status: codec.StatusSuccess}},
-		{index: 2, args: codec.DeployFinalizeArgs{CodeHash: code}, effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contract, StateDiff: diff}},
+		{index: 1, args: deployArgs, chunk: deployPayload, effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contract, StateDiff: diff}},
 	}})
 	s := newFakeSettlement()
 	s.height = 10
 	s.accept(cs[0], 20)
-	r := newIndexedChainWith(t, dir, s, senderMap{hashOfIndex(1): x, hashOfIndex(2): x})
+	r := newIndexedChainWith(t, dir, s, senderMap{hashOfIndex(1): x})
 	doPoll(t, r)
 	srv, sink := newReaderServer(t, r.c)
 
@@ -739,11 +727,14 @@ func TestReadBudgets(t *testing.T) {
 	t.Run("scan keys", func(t *testing.T) {
 		w := buildWasmChain(t)
 		w.srv.scanKeys = 1
-		// An owner from a finalize needs the w/ key and the deployer's
-		// inputs.
-		requireRPCErr(t, w.srv, "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},0]`, w.c), -32600, scanBudgetMsg)
-		// An owner from a transfer needs the one w/ key.
+		// An owner from a deploy needs the one w/ key and the payload,
+		// which costs scan bytes, not scan keys.
 		var out readJSON
+		rpcOK(t, w.srv, "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},0]`, w.c), &out)
+		if c := out.contract(t); c.Owner == nil || *c.Owner != w.o.String() {
+			t.Fatalf("owner %s, want %s", strOf(c.Owner), w.o)
+		}
+		// An owner from a transfer needs the one w/ key.
 		rpcOK(t, w.srv, "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},2]`, w.c), &out)
 		if c := out.contract(t); c.Owner == nil || *c.Owner != w.n.String() {
 			t.Fatalf("owner %s, want %s", strOf(c.Owner), w.n)

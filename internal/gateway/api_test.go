@@ -322,9 +322,7 @@ type batchJSON struct {
 	LastInputSeq  uint64 `json:"lastInputSeq"`
 	PreStateRoot  string `json:"preStateRoot"`
 	PostStateRoot string `json:"postStateRoot"`
-	InputRoot     string `json:"inputRoot"`
 	ReceiptRoot   string `json:"receiptRoot"`
-	EventRoot     string `json:"eventRoot"`
 	OutboxRoot    string `json:"outboxRoot"`
 	DAHash        string `json:"daHash"`
 	Inputs        []struct {
@@ -345,8 +343,7 @@ func TestGetBatch(t *testing.T) {
 	c := cs[2]
 	if b.DomainID != 1 || b.BatchID != 2 || b.Verified || b.FirstInputSeq != c.FirstInputSeq || b.LastInputSeq != c.LastInputSeq ||
 		b.PreStateRoot != c.PreStateRoot.String() || b.PostStateRoot != c.PostStateRoot.String() ||
-		b.InputRoot != c.InputRoot.String() || b.ReceiptRoot != c.ReceiptRoot.String() ||
-		b.EventRoot != c.EventRoot.String() || b.OutboxRoot != c.OutboxRoot.String() || b.DAHash != c.DAHash.String() {
+		b.ReceiptRoot != c.ReceiptRoot.String() || b.OutboxRoot != c.OutboxRoot.String() || b.DAHash != c.DAHash.String() {
 		t.Fatalf("batch 2 = %+v, want %+v", b, c)
 	}
 	if len(b.Inputs) != 2 || b.Inputs[0].GlobalInputIndex != 4 || b.Inputs[0].SendHash != hashOfIndex(4).String() || b.Inputs[0].Status != "RUNTIME_FAULT" ||
@@ -560,6 +557,13 @@ func TestDataParams(t *testing.T) {
 		{"zeno_getReceipt", `["` + h64[:63] + `"]`, -32602, "invalid params: sendHash must be 64 hex characters"},
 		{"zeno_getReceipt", `["0x` + h64 + `"]`, -32602, "invalid params: sendHash must be 64 hex characters"},
 		{"zeno_getReceipt", `["` + h64 + `",null]`, -32602, ""},
+		{"zeno_getReceiptProof", `[]`, -32602, ""},
+		{"zeno_getReceiptProof", `[null]`, -32602, "invalid params: sendHash must be 64 hex characters"},
+		{"zeno_getReceiptProof", `[5]`, -32602, "invalid params: sendHash must be 64 hex characters"},
+		{"zeno_getReceiptProof", `["00"]`, -32602, "invalid params: sendHash must be 64 hex characters"},
+		{"zeno_getReceiptProof", `["` + h64[:63] + `"]`, -32602, "invalid params: sendHash must be 64 hex characters"},
+		{"zeno_getReceiptProof", `["0x` + h64 + `"]`, -32602, "invalid params: sendHash must be 64 hex characters"},
+		{"zeno_getReceiptProof", `["` + h64 + `",null]`, -32602, ""},
 		{"zeno_getStateAt", `[1]`, -32602, ""},
 		{"zeno_getStateAt", `[null,"` + h64 + `"]`, -32602, domainMsg},
 		{"zeno_getStateAt", `[1,null]`, -32602, "invalid params: path must be 64 hex characters"},
@@ -970,6 +974,7 @@ func TestReadsIdentityRace(t *testing.T) {
 	}
 	requireRPCErr(t, srv, "zeno_getBatch", `[1,"pending"]`, -32004, "batch 4 is no longer available")
 	requireRPCErr(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(8)), -32004, fmt.Sprintf("send %s not found", hashOfIndex(8)))
+	requireRPCErr(t, srv, "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(8)), -32004, fmt.Sprintf("send %s not found", hashOfIndex(8)))
 	requireRPCErr(t, srv, "zeno_getBundle", fmt.Sprintf(`["%s"]`, cs[4].DAHash), -32004, "")
 	requireRPCErr(t, srv, "zeno_getReceiptSidecar", fmt.Sprintf(`["%s"]`, cs[4].DAHash), -32004, "")
 	bv.DAHash = cs[4].DAHash
@@ -987,6 +992,7 @@ func TestReadsIdentityRace(t *testing.T) {
 	}
 	requireRPCErr(t, srv, "zeno_getBatch", `[1,3]`, -32004, "batch 3 is no longer available")
 	requireRPCErr(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(7)), -32004, "")
+	requireRPCErr(t, srv, "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(7)), -32004, "")
 	var b batchJSON
 	rpcOK(t, srv, "zeno_getBatch", `[1,1]`, &b)
 	if b.BatchID != 1 || b.DAHash != cs[1].DAHash.String() {
@@ -1108,6 +1114,7 @@ func TestReadsInconsistent(t *testing.T) {
 	requireRPCErr(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s",1]`, pathHex(pA)), -32003, msg)
 	requireRPCErr(t, srv, "zeno_getProof", fmt.Sprintf(`[1,["%s"],"pending"]`, pathHex(pA)), -32003, msg)
 	requireRPCErr(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(3)), -32003, msg)
+	requireRPCErr(t, srv, "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(3)), -32003, msg)
 	requireRPCErr(t, srv, "zeno_getBundle", fmt.Sprintf(`["%s"]`, cs[1].DAHash), -32003, msg)
 	requireRPCErr(t, srv, "zeno_getReceiptSidecar", fmt.Sprintf(`["%s"]`, cs[1].DAHash), -32003, msg)
 
@@ -1259,6 +1266,223 @@ func outboxProof(t *testing.T, srv *Server, id types.Hash) outboxProofJSON {
 	var p outboxProofJSON
 	rpcOK(t, srv, "zeno_getOutboxProof", outboxParam(id), &p)
 	return p
+}
+
+// receiptProofJSON decodes zeno_getReceiptProof's result.
+type receiptProofJSON struct {
+	DomainID         uint32 `json:"domainId"`
+	BatchID          uint64 `json:"batchId"`
+	Verified         bool   `json:"verified"`
+	Tag              string `json:"tag"`
+	GlobalInputIndex uint64 `json:"globalInputIndex"`
+	ReceiptRoot      string `json:"receiptRoot"`
+	InputData        string `json:"inputData"`
+	Receipt          string `json:"receipt"`
+	InclusionProof   string `json:"inclusionProof"`
+	Events           []struct {
+		Event          string `json:"event"`
+		InclusionProof string `json:"inclusionProof"`
+	} `json:"events"`
+}
+
+func receiptProof(t *testing.T, srv *Server, send types.Hash) receiptProofJSON {
+	t.Helper()
+	var p receiptProofJSON
+	rpcOK(t, srv, "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, send), &p)
+	return p
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestGetReceiptProof(t *testing.T) {
+	dir, cs, s, r, srv, _ := readRig(t)
+	acceptFinal(s, cs, 4)
+	doPoll(t, r)
+
+	cfg := codec.Phase1RuntimeConfig
+	withEvent, twoInputs := false, false
+	for k := range cs {
+		receipts, leaves, err := codec.DecodeReceiptSidecar(readFile(t, sidecarPath(dir, cs[k])))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := len(leaves)
+		twoInputs = twoInputs || n >= 2
+		other := cs[(k+1)%len(cs)].ReceiptRoot
+		for i, rc := range receipts {
+			send := hashOfIndex(rc.InputIndex)
+			p := receiptProof(t, srv, send)
+			g := getReceipt(t, srv, send.String())
+			if p.DomainID != 1 || p.BatchID != uint64(k) || p.GlobalInputIndex != rc.InputIndex || p.ReceiptRoot != cs[k].ReceiptRoot.String() ||
+				p.Verified != g.Verified || p.Tag != g.Tag {
+				t.Fatalf("batch %d input %d: %+v, zeno_getReceipt %+v", k, rc.InputIndex, p, g)
+			}
+			receipt, proof := mustHex(t, p.Receipt), mustHex(t, p.InclusionProof)
+			if !bytes.Equal(receipt, leaves[i]) {
+				t.Fatalf("batch %d input %d: receipt is not sidecar leaf %d", k, rc.InputIndex, i)
+			}
+			if err := codec.VerifyMerkleProof(cs[k].ReceiptRoot, receipt, proof); err != nil {
+				t.Fatalf("batch %d input %d: %v", k, rc.InputIndex, err)
+			}
+			if n >= 2 && codec.VerifyMerkleProof(cs[k].ReceiptRoot, leaves[(i+1)%n], proof) == nil {
+				t.Fatalf("batch %d input %d: the proof verifies another receipt", k, rc.InputIndex)
+			}
+			if codec.VerifyMerkleProof(other, receipt, proof) == nil {
+				t.Fatalf("batch %d input %d: the proof verifies against another batch's root", k, rc.InputIndex)
+			}
+			dec, err := codec.DecodeReceipt(receipt)
+			if err != nil || dec.BatchID != uint64(k) {
+				t.Fatalf("batch %d input %d: receipt %+v, %v", k, rc.InputIndex, dec, err)
+			}
+			data := mustHex(t, p.InputData)
+			if types.NewHash(data) != dec.InputHash || len(data) < 33 || !bytes.Equal(data[1:33], send[:]) {
+				t.Fatalf("batch %d input %d: inputData does not match the receipt or the send", k, rc.InputIndex)
+			}
+			if len(p.Events) != int(dec.EventCount) {
+				t.Fatalf("batch %d input %d: %d events, want %d", k, rc.InputIndex, len(p.Events), dec.EventCount)
+			}
+			for j, e := range p.Events {
+				enc, eproof := mustHex(t, e.Event), mustHex(t, e.InclusionProof)
+				if err := codec.VerifyMerkleProof(dec.EventRoot, enc, eproof); err != nil {
+					t.Fatalf("batch %d input %d event %d: %v", k, rc.InputIndex, j, err)
+				}
+				ev, err := codec.DecodeEvent(enc, cfg)
+				if err != nil || ev.InputIndex != rc.InputIndex || ev.EventIndex != uint32(j) {
+					t.Fatalf("batch %d input %d event %d: %+v, %v", k, rc.InputIndex, j, ev, err)
+				}
+				if rc.InputIndex == 1 && codec.VerifyMerkleProof(types.Hash{1}, enc, eproof) == nil {
+					t.Fatal("input 1's event proof verifies against a wrong root")
+				}
+				withEvent = true
+			}
+		}
+	}
+	if !withEvent || !twoInputs {
+		t.Fatalf("history A has an input with an event: %v, a batch with two inputs: %v", withEvent, twoInputs)
+	}
+
+	var raw struct {
+		Events json.RawMessage `json:"events"`
+	}
+	rpcOK(t, srv, "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(2)), &raw)
+	if string(raw.Events) != "[]" {
+		t.Fatalf("input 2 events = %s, want []", raw.Events)
+	}
+	requireRPCErr(t, srv, "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, types.Hash{0x99}), -32004, fmt.Sprintf("send %s not found", types.Hash{0x99}))
+}
+
+func TestReceiptProofIndexDamage(t *testing.T) {
+	const method = "JSON-RPC zeno_getReceiptProof: internal error"
+	evKey := ikey(pfxEvent, be64(1), be32(0))
+	for _, c := range []struct {
+		name   string
+		input  uint64
+		cause  string
+		damage func(t *testing.T, r *rig)
+	}{
+		{"flipped receipt", 4, "does not verify against batch 2's receiptRoot", func(t *testing.T, r *rig) {
+			key := ikey(pfxInput, be64(6))
+			raw, err := r.idx.db.Get(key, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var iv inputValue
+			if err := json.Unmarshal(raw, &iv); err != nil {
+				t.Fatal(err)
+			}
+			iv.Receipt[len(iv.Receipt)-1] ^= 1
+			if raw, err = json.Marshal(iv); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.idx.db.Put(key, raw, nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"send hash points at another input", 1, "whose send hash is not " + hashOfIndex(1).String(), func(t *testing.T, r *rig) {
+			if err := r.idx.db.Put(ikey(pfxSendHash, hashOfIndex(1).Bytes()), be64(4), nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"flipped input data", 1, "does not hash to the receipt's inputHash", func(t *testing.T, r *rig) {
+			key := ikey(pfxInput, be64(1))
+			raw, err := r.idx.db.Get(key, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var iv inputValue
+			if err := json.Unmarshal(raw, &iv); err != nil {
+				t.Fatal(err)
+			}
+			iv.InputData[len(iv.InputData)-1] ^= 1
+			if raw, err = json.Marshal(iv); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.idx.db.Put(key, raw, nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"missing sibling input", 4, "missing inside an indexed batch", func(t *testing.T, r *rig) {
+			if err := r.idx.db.Delete(ikey(pfxInput, be64(6)), nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"missing input", 1, "missing for an indexed send hash", func(t *testing.T, r *rig) {
+			if err := r.idx.db.Delete(ikey(pfxInput, be64(1)), nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"batch does not list the input", 4, "does not list input 4", func(t *testing.T, r *rig) {
+			key := ikey(pfxBatch, be64(2))
+			raw, err := r.idx.db.Get(key, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bv batchValue
+			if err := json.Unmarshal(raw, &bv); err != nil {
+				t.Fatal(err)
+			}
+			bv.Inputs = []uint64{6}
+			if raw, err = json.Marshal(bv); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.idx.db.Put(key, raw, nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"flipped event", 1, "does not verify against input 1's eventRoot", func(t *testing.T, r *rig) {
+			raw, err := r.idx.db.Get(evKey, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw[len(raw)-1] ^= 1
+			if err := r.idx.db.Put(evKey, raw, nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"missing event", 1, "missing inside an indexed batch", func(t *testing.T, r *rig) {
+			if err := r.idx.db.Delete(evKey, nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, cs, s, r, srv, sink := readRig(t)
+			acceptFinal(s, cs, 4)
+			doPoll(t, r)
+			c.damage(t, r)
+			requireRPCErr(t, srv, "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(c.input)), -32603, "internal error")
+			if n := sink.count(method, c.cause); n != 1 {
+				t.Fatalf("%q logged %d times, want 1", c.cause, n)
+			}
+		})
+	}
 }
 
 func TestOutboxProof(t *testing.T) {

@@ -146,95 +146,6 @@ func TestBundleEmptyRecordSetRoundTrips(t *testing.T) {
 	}
 }
 
-// TestBundleKind3DeployChunkData covers the kind-3-scoped
-// DeployChunkData field: it round-trips for a kind-3 record, is
-// rejected on a non-kind-3 record, does not panic on an empty
-// InputData, and leaves a kind-4 record's encoding unchanged.
-func TestBundleKind3DeployChunkData(t *testing.T) {
-	t.Run("Kind3RoundTrips", func(t *testing.T) {
-		rec := BundleInputRecord{
-			GlobalInputIndex: 0,
-			InputData:        []byte{3, 0xAA, 0xBB},
-			ExecutionResult:  []byte("result-0"),
-			DeployChunkData:  []byte("chunk-bytes"),
-		}
-		b, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig)
-		if err != nil {
-			t.Fatalf("EncodeBundle: %v", err)
-		}
-		got, err := DecodeBundle(b, Phase1RuntimeConfig)
-		if err != nil {
-			t.Fatalf("DecodeBundle: %v", err)
-		}
-		if len(got) != 1 {
-			t.Fatalf("got %d records, want 1", len(got))
-		}
-		if !bytes.Equal(got[0].DeployChunkData, rec.DeployChunkData) {
-			t.Errorf("DeployChunkData = %q, want %q", got[0].DeployChunkData, rec.DeployChunkData)
-		}
-		rebuilt, err := EncodeBundle(got, Phase1RuntimeConfig)
-		if err != nil {
-			t.Fatalf("re-EncodeBundle: %v", err)
-		}
-		if !bytes.Equal(rebuilt, b) {
-			t.Errorf("round trip mismatch: got %x, want %x", rebuilt, b)
-		}
-	})
-
-	t.Run("NonKind3WithDeployChunkDataRejected", func(t *testing.T) {
-		rec := BundleInputRecord{
-			GlobalInputIndex: 0,
-			InputData:        []byte{0, 0xAA, 0xBB},
-			ExecutionResult:  []byte("result-0"),
-			DeployChunkData:  []byte("chunk-bytes"),
-		}
-		if _, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig); !errors.Is(err, ErrInvalidKind) {
-			t.Fatalf("got %v, want ErrInvalidKind", err)
-		}
-	})
-
-	t.Run("EmptyInputDataDoesNotPanic", func(t *testing.T) {
-		rec := BundleInputRecord{
-			GlobalInputIndex: 0,
-			InputData:        []byte{},
-			ExecutionResult:  []byte("result-0"),
-		}
-		b, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig)
-		if err != nil {
-			t.Fatalf("EncodeBundle: %v", err)
-		}
-		if _, err := DecodeBundle(b, Phase1RuntimeConfig); err != nil {
-			t.Fatalf("DecodeBundle: %v", err)
-		}
-	})
-
-	t.Run("Kind4EncodingUnchanged", func(t *testing.T) {
-		rec := BundleInputRecord{
-			GlobalInputIndex: 0,
-			InputData:        []byte{4, 0xAA, 0xBB},
-			ExecutionResult:  []byte("result-0"),
-		}
-		b, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig)
-		if err != nil {
-			t.Fatalf("EncodeBundle: %v", err)
-		}
-		got, err := DecodeBundle(b, Phase1RuntimeConfig)
-		if err != nil {
-			t.Fatalf("DecodeBundle: %v", err)
-		}
-		if len(got) != 1 || got[0].DeployChunkData != nil {
-			t.Fatalf("got %+v, want a single record with nil DeployChunkData", got)
-		}
-		rebuilt, err := EncodeBundle(got, Phase1RuntimeConfig)
-		if err != nil {
-			t.Fatalf("re-EncodeBundle: %v", err)
-		}
-		if !bytes.Equal(rebuilt, b) {
-			t.Errorf("round trip mismatch: got %x, want %x", rebuilt, b)
-		}
-	})
-}
-
 func TestBundleWitnessValuePresentEmptyAndAbsent(t *testing.T) {
 	records := sampleBundleRecords(t)
 	present := records[0].Witnesses[0]
@@ -307,4 +218,204 @@ func TestDecodeBundleBoundedFields(t *testing.T) {
 	if _, err := DecodeBundle(hostile, cfg); !errors.Is(err, ErrOverflow) {
 		t.Fatalf("unbounded DecodeBundle = %v, want ErrOverflow", err)
 	}
+}
+
+func TestBundleKind8ChunkData(t *testing.T) {
+	cfg := Phase1RuntimeConfig
+	chunked := func(total uint64) []byte {
+		b, err := Input{SourceAccountBlockHash: fillHash(0x24), Args: ChunkedInputFinalizeArgs{
+			TargetContract: fillHash(0x25), PlasmaLimit: 100, PayloadHash: fillHash(0x26), TotalSize: total,
+		}}.Encode(cfg)
+		if err != nil {
+			t.Fatalf("Encode input: %v", err)
+		}
+		return b
+	}
+	record := func(input, chunk []byte) BundleInputRecord {
+		return BundleInputRecord{InputData: input, ExecutionResult: []byte("result"), ChunkData: chunk}
+	}
+	input := chunked(4096)
+
+	t.Run("ChunkDataOnRetiredKindRejected", func(t *testing.T) {
+		rec := BundleInputRecord{
+			InputData:       []byte{3, 0xAA, 0xBB},
+			ExecutionResult: []byte("result"),
+			ChunkData:       []byte("chunk-bytes"),
+		}
+		if _, err := EncodeBundle([]BundleInputRecord{rec}, cfg); !errors.Is(err, ErrInvalidKind) {
+			t.Fatalf("got %v, want ErrInvalidKind", err)
+		}
+	})
+
+	t.Run("EmptyInputDataDoesNotPanic", func(t *testing.T) {
+		rec := BundleInputRecord{InputData: []byte{}, ExecutionResult: []byte("result")}
+		b, err := EncodeBundle([]BundleInputRecord{rec}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeBundle: %v", err)
+		}
+		if _, err := DecodeBundle(b, cfg); err != nil {
+			t.Fatalf("DecodeBundle: %v", err)
+		}
+	})
+
+	t.Run("RoundTrips", func(t *testing.T) {
+		payload := bytes.Repeat([]byte{0x7}, 4096)
+		b, err := EncodeBundle([]BundleInputRecord{record(input, payload)}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeBundle: %v", err)
+		}
+		tail := append([]byte{0, 0, 0x10, 0}, payload...)
+		if !bytes.HasSuffix(b, tail) {
+			t.Fatalf("encoding does not end with the length prefix and payload")
+		}
+		got, err := DecodeBundle(b, cfg)
+		if err != nil {
+			t.Fatalf("DecodeBundle: %v", err)
+		}
+		if len(got) != 1 || !bytes.Equal(got[0].ChunkData, payload) || !bytes.Equal(got[0].InputData, input) {
+			t.Fatalf("round trip mismatch")
+		}
+	})
+
+	t.Run("WrongLengthRejectedOnEncode", func(t *testing.T) {
+		for _, n := range []int{4095, 4097} {
+			if _, err := EncodeBundle([]BundleInputRecord{record(input, make([]byte, n))}, cfg); !errors.Is(err, ErrChunkDataSize) {
+				t.Errorf("%d bytes: got %v, want ErrChunkDataSize", n, err)
+			}
+		}
+	})
+
+	t.Run("WrongLengthRejectedOnDecode", func(t *testing.T) {
+		good, err := EncodeBundle([]BundleInputRecord{record(input, make([]byte, 4096))}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeBundle: %v", err)
+		}
+		// Rewrite the trailing length prefix to 4095 and drop one byte.
+		short := append([]byte{}, good[:len(good)-4096-4]...)
+		short = append(short, 0, 0, 0x0f, 0xff)
+		short = append(short, make([]byte, 4095)...)
+		if _, err := DecodeBundle(short, cfg); !errors.Is(err, ErrChunkDataSize) {
+			t.Fatalf("got %v, want ErrChunkDataSize", err)
+		}
+	})
+
+	t.Run("LongerPayloadRejectedOnDecode", func(t *testing.T) {
+		good, err := EncodeBundle([]BundleInputRecord{record(input, make([]byte, 4096))}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeBundle: %v", err)
+		}
+		long := append([]byte{}, good[:len(good)-4096-4]...)
+		long = append(long, 0, 0, 0x10, 0x01)
+		long = append(long, make([]byte, 4097)...)
+		if _, err := DecodeBundle(long, cfg); !errors.Is(err, ErrChunkDataSize) {
+			t.Fatalf("got %v, want ErrChunkDataSize", err)
+		}
+	})
+
+	t.Run("PrefixOverBoundRejectedBeforeAllocation", func(t *testing.T) {
+		good, err := EncodeBundle([]BundleInputRecord{record(input, make([]byte, 4096))}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeBundle: %v", err)
+		}
+		hostile := append([]byte{}, good[:len(good)-4096-4]...)
+		over := cfg.MaxChunkedPayload + 1
+		hostile = append(hostile, byte(over>>24), byte(over>>16), byte(over>>8), byte(over))
+		if _, err := DecodeBundle(hostile, cfg); !errors.Is(err, ErrLimitExceeded) {
+			t.Fatalf("got %v, want ErrLimitExceeded", err)
+		}
+	})
+
+	t.Run("ShortInputDataRejected", func(t *testing.T) {
+		rec := record(input[:112], nil)
+		if _, err := EncodeBundle([]BundleInputRecord{rec}, cfg); !errors.Is(err, ErrTruncated) {
+			t.Fatalf("EncodeBundle: got %v, want ErrTruncated", err)
+		}
+		w := &writer{}
+		w.u64(0)
+		w.bytes(input[:112])
+		w.u32(0)
+		w.bytes([]byte("result"))
+		w.bytes(nil)
+		if _, err := DecodeBundle(w.buf, cfg); !errors.Is(err, ErrTruncated) {
+			t.Fatalf("DecodeBundle: got %v, want ErrTruncated", err)
+		}
+	})
+
+	t.Run("PayloadNeedNotMatchHash", func(t *testing.T) {
+		payload := bytes.Repeat([]byte{0x1}, 4096)
+		b, err := EncodeBundle([]BundleInputRecord{record(input, payload)}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeBundle: %v", err)
+		}
+		if _, err := DecodeBundle(b, cfg); err != nil {
+			t.Fatalf("DecodeBundle: %v", err)
+		}
+	})
+}
+
+// TestBundleKind8ChunkDataBounds covers the edges of a kind-8 record's
+// chunk data against max_chunked_payload and its input's total_size.
+func TestBundleKind8ChunkDataBounds(t *testing.T) {
+	cfg := Phase1RuntimeConfig
+	chunked := func(c RuntimeConfig, total uint64) []byte {
+		b, err := Input{SourceAccountBlockHash: fillHash(0x24), Args: ChunkedInputFinalizeArgs{
+			TargetContract: fillHash(0x25), PlasmaLimit: 100, PayloadHash: fillHash(0x26), TotalSize: total,
+		}}.Encode(c)
+		if err != nil {
+			t.Fatalf("Encode input: %v", err)
+		}
+		return b
+	}
+	record := func(input, chunk []byte) BundleInputRecord {
+		return BundleInputRecord{InputData: input, ExecutionResult: []byte("result"), ChunkData: chunk}
+	}
+
+	t.Run("PayloadAtMaxChunkedPayloadRoundTrips", func(t *testing.T) {
+		n := int(cfg.MaxChunkedPayload)
+		payload := make([]byte, n)
+		b, err := EncodeBundle([]BundleInputRecord{record(chunked(cfg, uint64(n)), payload)}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeBundle: %v", err)
+		}
+		got, err := DecodeBundle(b, cfg)
+		if err != nil || len(got) != 1 || len(got[0].ChunkData) != n {
+			t.Fatalf("DecodeBundle: %d records, %v", len(got), err)
+		}
+	})
+
+	t.Run("EmptyPayloadForZeroTotalRoundTrips", func(t *testing.T) {
+		for _, chunk := range [][]byte{nil, {}} {
+			b, err := EncodeBundle([]BundleInputRecord{record(chunked(cfg, 0), chunk)}, cfg)
+			if err != nil {
+				t.Fatalf("EncodeBundle: %v", err)
+			}
+			got, err := DecodeBundle(b, cfg)
+			if err != nil || len(got) != 1 || len(got[0].ChunkData) != 0 {
+				t.Fatalf("DecodeBundle: %v, %v", got, err)
+			}
+		}
+	})
+
+	t.Run("MissingPayloadRejectedOnEncode", func(t *testing.T) {
+		if _, err := EncodeBundle([]BundleInputRecord{record(chunked(cfg, 1), nil)}, cfg); !errors.Is(err, ErrChunkDataSize) {
+			t.Fatalf("got %v, want ErrChunkDataSize", err)
+		}
+	})
+
+	t.Run("TotalSizeOverBoundRejectedByBundle", func(t *testing.T) {
+		raised := cfg
+		raised.MaxChunkedPayload++
+		over := uint64(cfg.MaxChunkedPayload) + 1
+		input := chunked(raised, over)
+		if _, err := EncodeBundle([]BundleInputRecord{record(input, make([]byte, over))}, cfg); !errors.Is(err, ErrLimitExceeded) {
+			t.Fatalf("EncodeBundle: got %v, want ErrLimitExceeded", err)
+		}
+		good, err := EncodeBundle([]BundleInputRecord{record(input, make([]byte, over))}, raised)
+		if err != nil {
+			t.Fatalf("EncodeBundle under raised bound: %v", err)
+		}
+		if _, err := DecodeBundle(good, cfg); !errors.Is(err, ErrLimitExceeded) {
+			t.Fatalf("DecodeBundle: got %v, want ErrLimitExceeded", err)
+		}
+	})
 }

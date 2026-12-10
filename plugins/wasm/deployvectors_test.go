@@ -2,7 +2,6 @@ package wasm
 
 import (
 	"bytes"
-	"errors"
 	"math"
 	"testing"
 
@@ -20,8 +19,8 @@ import (
 // buildWasmModule/runModuleSpec (fixtures_test.go); no ad-hoc WASM
 // bytes, no new builder.
 
-// deployModule is the module CV-DEPLOY-1, CV-DEPLOY-2 and EXEC-DEPLOY-1 share: three
-// independent code stores, not one sequenced deployment.
+// deployModule is the module EXEC-DEPLOY-1 and EXEC-DEPLOY-2 deploy, and
+// CV-DEPLOY-HASH-1 and CV-DEPLOYER-PLAIN-2 carry.
 var deployModule = buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, nil))
 
 // upgradeModule is the new code all three upgrade vectors name.
@@ -42,14 +41,9 @@ var (
 	quotaCodeHash = repeatedHash(0x9C) // the keyCodeHash leaf the BuyStorage vectors seed for quotaCid
 )
 
-// errAssemblyHash is the rejection cause of a vector whose staged bytes do not hash to its
-// input's code hash.
-var errAssemblyHash = errors.New("assembled bytes do not hash to code_hash")
-
-// rejectionReasons binds each vector that a deploy-path check rejects to that check's error:
-// the validator rule, the instrumentation ceiling, the metadata rule or the assembly hash. A
-// validation_rejection vector missing from it fails the suite. An errAssemblyHash entry is the
-// only thing that lets a vector stage bytes that do not hash to its input's code hash.
+// rejectionReasons binds each vector that the deploy pipeline rejects to that pipeline step's
+// error: the validator rule, the instrumentation ceiling or the metadata rule. A
+// validation_rejection vector missing from it fails the suite.
 var rejectionReasons = map[string]error{
 	"CV-REJECT-WASI-1":     module.ErrDisallowedImport,
 	"CV-MEM-MIN-1":         module.ErrMemoryTooLarge,
@@ -64,8 +58,6 @@ var rejectionReasons = map[string]error{
 	"CV-DEPLOY-META-4":     codec.ErrInvalidPolicy,
 	"CV-DEPLOY-META-5":     codec.ErrInvalidOwner,
 	"CV-DEPLOY-META-6":     codec.ErrInvalidOwner,
-	"CV-DEPLOY-HASH-1":     errAssemblyHash,
-	"CV-UPGRADE-HASH-1":    errAssemblyHash,
 	"CV-UPGRADE-ORDER-1":   module.ErrFloatInstruction,
 	"CV-UPGRADE-INVALID-1": module.ErrFloatInstruction,
 
@@ -101,17 +93,42 @@ var rejectionReasons = map[string]error{
 }
 
 // wantValidateErr returns the module.Validate error vector id's module
-// must produce: its rejectionReasons entry, or nil when it has none or
-// when that entry is errAssemblyHash.
+// must produce: its rejectionReasons entry, or nil when it has none.
 func wantValidateErr(id string) error {
-	if err := rejectionReasons[id]; err != errAssemblyHash {
-		return err
-	}
-	return nil
+	return rejectionReasons[id]
 }
 
-// deployVectors returns every deploy-shape and validation_rejection-shape vectorSpec, in the
-// file's table order.
+// chunkedDeployerCall returns ctx with call's encoding as SourceData,
+// and the kind-8 tail that carries it to WASM_DEPLOYER.
+func chunkedDeployerCall(ctx domain.InputContext, call codec.DeployerCall) (domain.InputContext, codec.ChunkedInputFinalizeArgs) {
+	payload := call.Encode()
+	ctx.SourceData = payload
+	return ctx, codec.ChunkedInputFinalizeArgs{
+		TargetContract: codec.WasmDeployer,
+		PlasmaLimit:    callPlasmaLimit,
+		PayloadHash:    hashOf(crypto.Hash(payload)),
+		TotalSize:      uint64(len(payload)),
+	}
+}
+
+// plainDeployerCall returns the CallL2 tail that carries call to
+// WASM_DEPLOYER with amount of testAsset() attached (none when amount
+// is zero).
+func plainDeployerCall(call codec.DeployerCall, amount codec.U256) codec.CallL2Args {
+	args := codec.CallL2Args{
+		TargetContract: codec.WasmDeployer,
+		PlasmaLimit:    callPlasmaLimit,
+		DepositAmount:  amount,
+		Payload:        call.Encode(),
+	}
+	if amount != (codec.U256{}) {
+		args.DepositAsset = testAsset()
+	}
+	return args
+}
+
+// deployVectors returns every deploy-shape, ownership-shape, deployer_rejection-shape and
+// validation_rejection-shape vectorSpec, in the file's table order.
 func deployVectors(t *testing.T) []vectorSpec {
 	t.Helper()
 
@@ -125,60 +142,24 @@ func deployVectors(t *testing.T) []vectorSpec {
 
 	var specs []vectorSpec
 
-	// --- CV-DEPLOY-1/CV-DEPLOY-2/EXEC-DEPLOY-1: single-chunk sizing and finalize.
+	// --- EXEC-DEPLOY-1: a chunked DEPLOY.
+
+	nextIndex() // index slot with no vector
+	nextIndex() // index slot with no vector
 
 	{
 		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: deployModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:      "CV-DEPLOY-1",
-			Purpose: "single-chunk deployment start: chunk_count 1 for a module within MaxDeployChunkData",
-			Shape:   "deploy",
-			BatchID: 4,
-			Ctx:     stdCtx(idx),
-			Args: codec.DeployStartArgs{
-				CodeHash:     CodeHash(deployModule),
-				MetadataHash: hashOf(crypto.Hash(immutableMetadata)),
-				TotalSize:    uint64(len(deployModule)),
-				ChunkCount:   1,
-				Metadata:     immutableMetadata,
-			},
-			Module:     deployModule,
+			ID:         "EXEC-DEPLOY-1",
+			Purpose:    "a chunked DEPLOY through WASM_DEPLOYER: the three reserved leaves are written and ReturnData is code_hash then CodeHash",
+			Shape:      "deploy",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
 			WantStatus: codec.StatusSuccess,
-		})
-	}
-
-	{
-		idx := nextIndex()
-		ctx := stdCtx(idx)
-		ctx.SourceData = deployModule
-		specs = append(specs, vectorSpec{
-			ID:      "CV-DEPLOY-2",
-			Purpose: "the single deploy chunk carrying the whole module at chunk_index 0",
-			Shape:   "deploy",
-			BatchID: 4,
-			Ctx:     ctx,
-			Args: codec.DeployChunkArgs{
-				CodeHash:   CodeHash(deployModule),
-				ChunkIndex: 0,
-				ChunkHash:  CodeHash(deployModule),
-			},
-			Module:     deployModule,
-			WantStatus: codec.StatusSuccess,
-		})
-	}
-
-	{
-		idx := nextIndex()
-		specs = append(specs, vectorSpec{
-			ID:              "EXEC-DEPLOY-1",
-			Purpose:         "deploy finalize: the three reserved leaves are written and ReturnData is code_hash then CodeHash",
-			Shape:           "deploy",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(deployModule)},
-			Module:          deployModule,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusSuccess,
 		})
 	}
 
@@ -186,58 +167,61 @@ func deployVectors(t *testing.T) []vectorSpec {
 
 	{
 		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: upCid, Bytecode: upgradeModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
 			ID:         "EXEC-UPGRADE-1",
 			Purpose:    "an authorized upgrade rewrites both code-hash leaves and returns the old then the new CodeHash",
 			Shape:      "deploy",
 			BatchID:    4,
-			Ctx:        stdCtx(idx),
+			Ctx:        ctx,
 			ContractID: upCid,
-			Args:       codec.UpgradeArgs{ContractID: upCid, NewCodeHash: CodeHash(upgradeModule)},
-			Module:     upgradeModule,
+			Args:       args,
+			Call:       &call,
 			ExtraPreState: map[domain.Path][]byte{
 				derive(upCid, keyCodeHash):      oldCodeHash[:],
 				derive(upCid, keyUpgradePolicy): {policyOwnerUpgradeable},
 				derive(upCid, keyOwner):         upOwnerHash[:],
 			},
-			PendingMetadata: []byte{},
-			WantStatus:      codec.StatusSuccess,
+			WantStatus: codec.StatusSuccess,
 		})
 	}
 
 	{
 		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: undeployedCid, Bytecode: upgradeModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-UPGRADE-UNDEPLOYED-1",
-			Purpose:         "an upgrade naming a contract_id with no code-hash leaf is VALIDATION_FAILED, not UNAUTHORIZED",
-			Shape:           "deploy",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			ContractID:      undeployedCid,
-			Args:            codec.UpgradeArgs{ContractID: undeployedCid, NewCodeHash: CodeHash(upgradeModule)},
-			Module:          upgradeModule,
-			ExtraPreState:   nil,
-			PendingMetadata: []byte{},
-			WantStatus:      codec.StatusValidationFailed,
+			ID:            "CV-UPGRADE-UNDEPLOYED-1",
+			Purpose:       "an upgrade naming a contract_id with no code-hash leaf is VALIDATION_FAILED, not UNAUTHORIZED",
+			Shape:         "deploy",
+			BatchID:       4,
+			Ctx:           ctx,
+			ContractID:    undeployedCid,
+			Args:          args,
+			Call:          &call,
+			ExtraPreState: nil,
+			WantStatus:    codec.StatusValidationFailed,
 		})
 	}
 
 	{
 		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: unauthCid, Bytecode: upgradeModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
 			ID:         "CV-UPGRADE-UNAUTH-1",
 			Purpose:    "an upgrade of a deployed contract with no upgrade-policy leaf is UNAUTHORIZED and its receipt carries the unchanged CodeHash",
 			Shape:      "deploy",
 			BatchID:    4,
-			Ctx:        stdCtx(idx),
+			Ctx:        ctx,
 			ContractID: unauthCid,
-			Args:       codec.UpgradeArgs{ContractID: unauthCid, NewCodeHash: CodeHash(upgradeModule)},
-			Module:     upgradeModule,
+			Args:       args,
+			Call:       &call,
 			ExtraPreState: map[domain.Path][]byte{
 				derive(unauthCid, keyCodeHash): unauthOldHash[:],
 			},
-			PendingMetadata: []byte{},
-			WantStatus:      codec.StatusUnauthorized,
+			WantStatus: codec.StatusUnauthorized,
 		})
 	}
 
@@ -255,96 +239,102 @@ func deployVectors(t *testing.T) []vectorSpec {
 				{Name: "run", Kind: 0x00, Index: 1}, // run follows the one import
 			},
 		})
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-REJECT-WASI-1",
-			Purpose:         "a deploy of a module importing from wasi_snapshot_preview1",
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(fixture)},
-			Module:          fixture,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         "CV-REJECT-WASI-1",
+			Purpose:    "a deploy of a module importing from wasi_snapshot_preview1",
+			Shape:      "validation_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
 	{
 		idx := nextIndex()
 		fixture := buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, []byte{0xA0, 0x42, 0x00, 0x0B}, nil))
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-REJECT-FLOAT-1",
-			Purpose:         "a deploy of a module using a float instruction",
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(fixture)},
-			Module:          fixture,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         "CV-REJECT-FLOAT-1",
+			Purpose:    "a deploy of a module using a float instruction",
+			Shape:      "validation_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
 	{
 		idx := nextIndex()
 		fixture := buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, []byte{0xFE, 0x10, 0x42, 0x00, 0x0B}, nil))
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-REJECT-ATOMIC-1",
-			Purpose:         "a deploy of a module using an atomic instruction",
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(fixture)},
-			Module:          fixture,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         "CV-REJECT-ATOMIC-1",
+			Purpose:    "a deploy of a module using an atomic instruction",
+			Shape:      "validation_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
 	{
 		idx := nextIndex()
 		fixture := buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, []byte{0xFD, 0x0C, 0x42, 0x00, 0x0B}, nil))
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-REJECT-SIMD-1",
-			Purpose:         "a deploy of a module using a v128 instruction",
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(fixture)},
-			Module:          fixture,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         "CV-REJECT-SIMD-1",
+			Purpose:    "a deploy of a module using a v128 instruction",
+			Shape:      "validation_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
 	{
 		idx := nextIndex()
 		fixture := buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, []byte{0xC0, 0x42, 0x00, 0x0B}, nil))
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-REJECT-SIGNEXT-1",
-			Purpose:         "a deploy of a module using a sign-extension instruction",
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(fixture)},
-			Module:          fixture,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         "CV-REJECT-SIGNEXT-1",
+			Purpose:    "a deploy of a module using a sign-extension instruction",
+			Shape:      "validation_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
 	{
 		idx := nextIndex()
 		fixture := buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, []byte{0xFC, 0x00, 0x42, 0x00, 0x0B}, nil))
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-REJECT-SATCONV-1",
-			Purpose:         "a deploy of a module using a saturating float-to-int conversion",
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(fixture)},
-			Module:          fixture,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         "CV-REJECT-SATCONV-1",
+			Purpose:    "a deploy of a module using a saturating float-to-int conversion",
+			Shape:      "validation_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
@@ -376,22 +366,22 @@ func deployVectors(t *testing.T) []vectorSpec {
 	{
 		idx := nextIndex()
 		ownedCid = contractID(repeatedAddr(0x01), idx, testnetChainID)
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: ownerMetadata, Bytecode: deployModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "EXEC-DEPLOY-2",
-			Purpose:         "an OWNER_UPGRADEABLE deploy writes the policy and owner leaves alongside the two code-hash leaves",
-			Shape:           "deploy",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			ContractID:      ownedCid,
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(deployModule)},
-			Module:          deployModule,
-			PendingMetadata: ownerMetadata,
-			WantStatus:      codec.StatusSuccess,
+			ID:         "EXEC-DEPLOY-2",
+			Purpose:    "an OWNER_UPGRADEABLE deploy writes the policy and owner leaves alongside the two code-hash leaves",
+			Shape:      "deploy",
+			BatchID:    4,
+			Ctx:        ctx,
+			ContractID: ownedCid,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusSuccess,
 		})
 	}
 
-	// EXEC-DEPLOY-2's post-state: the four reserved leaves applyDeployFinalize writes for an
-	// OWNER_UPGRADEABLE deploy.
+	// EXEC-DEPLOY-2's post-state: the four reserved leaves an OWNER_UPGRADEABLE DEPLOY writes.
 	deployModuleHash := CodeHash(deployModule)
 	deploy2PostState := map[domain.Path][]byte{
 		derive(ownedCid, keyCodeHash):      deployInstrumentedHash[:],
@@ -402,18 +392,19 @@ func deployVectors(t *testing.T) []vectorSpec {
 
 	{
 		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: ownedCid, Bytecode: upgradeModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "EXEC-UPGRADE-2",
-			Purpose:         "an authorized upgrade of an OWNER_UPGRADEABLE contract leaves its policy and owner leaves untouched",
-			Shape:           "deploy",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			ContractID:      ownedCid,
-			Args:            codec.UpgradeArgs{ContractID: ownedCid, NewCodeHash: CodeHash(upgradeModule)},
-			Module:          upgradeModule,
-			ExtraPreState:   deploy2PostState,
-			PendingMetadata: []byte{},
-			WantStatus:      codec.StatusSuccess,
+			ID:            "EXEC-UPGRADE-2",
+			Purpose:       "an authorized upgrade of an OWNER_UPGRADEABLE contract leaves its policy and owner leaves untouched",
+			Shape:         "deploy",
+			BatchID:       4,
+			Ctx:           ctx,
+			ContractID:    ownedCid,
+			Args:          args,
+			Call:          &call,
+			ExtraPreState: deploy2PostState,
+			WantStatus:    codec.StatusSuccess,
 		})
 	}
 
@@ -430,6 +421,7 @@ func deployVectors(t *testing.T) []vectorSpec {
 	{
 		idx := nextIndex()
 		ctx := stdCtx(idx)
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: ownedCid, Metadata: repeatedAddr(0x02).Bytes()}
 		specs = append(specs, vectorSpec{
 			ID:            "EXEC-TRANSFER-1",
 			Purpose:       "an owner's transfer rewrites only the owner leaf",
@@ -437,7 +429,8 @@ func deployVectors(t *testing.T) []vectorSpec {
 			BatchID:       4,
 			Ctx:           ctx,
 			ContractID:    ownedCid,
-			Args:          codec.TransferOwnershipArgs{ContractID: ownedCid, NewOwner: repeatedAddr(0x02)},
+			Args:          plainDeployerCall(call, codec.U256{}),
+			Call:          &call,
 			ExtraPreState: upgrade2PostState,
 			WantStatus:    codec.StatusSuccess,
 		})
@@ -455,6 +448,7 @@ func deployVectors(t *testing.T) []vectorSpec {
 		idx := nextIndex()
 		ctx := stdCtx(idx)
 		ctx.L1Sender = repeatedAddr(0x02)
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: ownedCid, Metadata: make([]byte, 20)}
 		specs = append(specs, vectorSpec{
 			ID:            "EXEC-TRANSFER-2",
 			Purpose:       "a renounce (zero new_owner) sets the policy to IMMUTABLE and deletes the owner leaf",
@@ -462,7 +456,8 @@ func deployVectors(t *testing.T) []vectorSpec {
 			BatchID:       4,
 			Ctx:           ctx,
 			ContractID:    ownedCid,
-			Args:          codec.TransferOwnershipArgs{ContractID: ownedCid, NewOwner: types.Address{}},
+			Args:          plainDeployerCall(call, codec.U256{}),
+			Call:          &call,
 			ExtraPreState: transfer1PostState,
 			WantStatus:    codec.StatusSuccess,
 		})
@@ -479,18 +474,19 @@ func deployVectors(t *testing.T) []vectorSpec {
 		idx := nextIndex()
 		ctx := stdCtx(idx)
 		ctx.L1Sender = repeatedAddr(0x02)
+		call := codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: ownedCid, Bytecode: deployModule}
+		ctx, args := chunkedDeployerCall(ctx, call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-UPGRADE-RENOUNCED-1",
-			Purpose:         "an upgrade against a renounced (IMMUTABLE, no owner leaf) contract is UNAUTHORIZED",
-			Shape:           "deploy",
-			BatchID:         4,
-			Ctx:             ctx,
-			ContractID:      ownedCid,
-			Args:            codec.UpgradeArgs{ContractID: ownedCid, NewCodeHash: CodeHash(deployModule)},
-			Module:          deployModule,
-			ExtraPreState:   transfer2PostState,
-			PendingMetadata: []byte{},
-			WantStatus:      codec.StatusUnauthorized,
+			ID:            "CV-UPGRADE-RENOUNCED-1",
+			Purpose:       "an upgrade against a renounced (IMMUTABLE, no owner leaf) contract is UNAUTHORIZED",
+			Shape:         "deploy",
+			BatchID:       4,
+			Ctx:           ctx,
+			ContractID:    ownedCid,
+			Args:          args,
+			Call:          &call,
+			ExtraPreState: transfer2PostState,
+			WantStatus:    codec.StatusUnauthorized,
 		})
 	}
 
@@ -498,6 +494,7 @@ func deployVectors(t *testing.T) []vectorSpec {
 		idx := nextIndex()
 		ctx := stdCtx(idx)
 		ctx.L1Sender = repeatedAddr(0x03)
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: ownedCid, Metadata: repeatedAddr(0x04).Bytes()}
 		specs = append(specs, vectorSpec{
 			ID:            "CV-TRANSFER-UNAUTH-1",
 			Purpose:       "a transfer by a non-owner is UNAUTHORIZED and its receipt carries the unchanged CodeHash",
@@ -505,7 +502,8 @@ func deployVectors(t *testing.T) []vectorSpec {
 			BatchID:       4,
 			Ctx:           ctx,
 			ContractID:    ownedCid,
-			Args:          codec.TransferOwnershipArgs{ContractID: ownedCid, NewOwner: repeatedAddr(0x04)},
+			Args:          plainDeployerCall(call, codec.U256{}),
+			Call:          &call,
 			ExtraPreState: upgrade2PostState,
 			WantStatus:    codec.StatusUnauthorized,
 		})
@@ -513,6 +511,7 @@ func deployVectors(t *testing.T) []vectorSpec {
 
 	{
 		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: undeployedCid, Metadata: repeatedAddr(0x02).Bytes()}
 		specs = append(specs, vectorSpec{
 			ID:         "CV-TRANSFER-UNDEPLOYED-1",
 			Purpose:    "a transfer naming a contract_id with no code-hash leaf is VALIDATION_FAILED",
@@ -520,13 +519,14 @@ func deployVectors(t *testing.T) []vectorSpec {
 			BatchID:    4,
 			Ctx:        stdCtx(idx),
 			ContractID: undeployedCid,
-			Args:       codec.TransferOwnershipArgs{ContractID: undeployedCid, NewOwner: repeatedAddr(0x02)},
+			Args:       plainDeployerCall(call, codec.U256{}),
+			Call:       &call,
 			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
-	// --- CV-DEPLOY-META-1..6: each malformed pending-metadata shape CV-META-2 also rejects, in
-	// the same order.
+	// --- CV-DEPLOY-META-1..6: each malformed metadata shape CV-META-2 also rejects, carried by a
+	// chunked DEPLOY, in the same order.
 	deployMetaCases := []struct {
 		id       string
 		metadata []byte
@@ -540,16 +540,17 @@ func deployVectors(t *testing.T) []vectorSpec {
 	}
 	for _, tc := range deployMetaCases {
 		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: tc.metadata, Bytecode: deployModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              tc.id,
-			Purpose:         "a deploy finalize against malformed pending metadata is VALIDATION_FAILED",
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(deployModule)},
-			Module:          deployModule,
-			PendingMetadata: tc.metadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         tc.id,
+			Purpose:    "a chunked DEPLOY whose metadata is malformed is VALIDATION_FAILED",
+			Shape:      "validation_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
@@ -605,93 +606,78 @@ func deployVectors(t *testing.T) []vectorSpec {
 	}
 
 	invalidModule := buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, []byte{0xA0, 0x42, 0x00, 0x0B}, nil))
-	pattern := make([]byte, 16384)
-	for i := range pattern {
-		pattern[i] = byte(i % 251)
-	}
-	twoChunkModule := buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, []dataSeg{{offset: 0, bytes: pattern}}))
 	upgradeModuleMaxSpec := runModuleSpec(nil, 1, []byte{0x00}, []byte{0x42, 0x01, 0x0B}, nil)
 	upgradeModuleMaxSpec.MemoryMax = MaxMemoryPages
 	upgradeModuleMax := buildWasmModule(upgradeModuleMaxSpec)
 
-	{
-		idx := nextIndex()
-		specs = append(specs, vectorSpec{
-			ID:              "CV-DEPLOY-3",
-			Purpose:         "a deploy finalize of a module longer than MaxDeployChunkData: its two chunks assemble in ascending chunk_index and the deploy succeeds",
-			Shape:           "deploy",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(twoChunkModule)},
-			Module:          twoChunkModule,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusSuccess,
-		})
-	}
+	nextIndex() // index slot with no vector
 
 	{
 		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: deployModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
+		args.PayloadHash = repeatedHash(0x9D)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-DEPLOY-HASH-1",
-			Purpose:         "a deploy finalize whose staged chunks pass every per-chunk check but assemble to bytes that do not hash to code_hash is VALIDATION_FAILED and creates no contract",
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(upgradeModule)},
-			Module:          deployModule,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         "CV-DEPLOY-HASH-1",
+			Purpose:    "a chunked input to WASM_DEPLOYER whose payload does not hash to its payload_hash is VALIDATION_FAILED with zero contract_id and code_hash, and creates no contract",
+			Shape:      "deployer_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
-	upgradeRow := func(id, purpose string, mod []byte, newCodeHash types.Hash, sender *types.Address, want codec.Status) {
+	upgradeRow := func(id, purpose string, mod []byte, sender *types.Address, want codec.Status) {
 		idx := nextIndex()
 		ctx := stdCtx(idx)
 		if sender != nil {
 			ctx.L1Sender = *sender
 		}
+		call := codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: ownedCid, Bytecode: mod}
+		ctx, args := chunkedDeployerCall(ctx, call)
 		specs = append(specs, vectorSpec{
-			ID:              id,
-			Purpose:         purpose,
-			Shape:           "deploy",
-			BatchID:         4,
-			Ctx:             ctx,
-			ContractID:      ownedCid,
-			Args:            codec.UpgradeArgs{ContractID: ownedCid, NewCodeHash: newCodeHash},
-			Module:          mod,
-			ExtraPreState:   upgrade2PostState,
-			PendingMetadata: []byte{},
-			WantStatus:      want,
+			ID:            id,
+			Purpose:       purpose,
+			Shape:         "deploy",
+			BatchID:       4,
+			Ctx:           ctx,
+			ContractID:    ownedCid,
+			Args:          args,
+			Call:          &call,
+			ExtraPreState: upgrade2PostState,
+			WantStatus:    want,
 		})
 	}
 	stranger := repeatedAddr(0x03)
 
 	upgradeRow("CV-UPGRADE-UNAUTH-2", "an upgrade of an OWNER_UPGRADEABLE contract by a caller other than its owner is UNAUTHORIZED and its receipt carries the unchanged CodeHash",
-		deployModule, CodeHash(deployModule), &stranger, codec.StatusUnauthorized)
+		deployModule, &stranger, codec.StatusUnauthorized)
 	upgradeRow("CV-UPGRADE-ORDER-1", "an upgrade by a non-owner whose new module also fails validation is UNAUTHORIZED, not VALIDATION_FAILED: authorization precedes the §11.3 pipeline",
-		invalidModule, CodeHash(invalidModule), &stranger, codec.StatusUnauthorized)
+		invalidModule, &stranger, codec.StatusUnauthorized)
 	upgradeRow("CV-UPGRADE-INVALID-1", "an authorized upgrade whose new module fails validation is VALIDATION_FAILED, with no code change and the unchanged CodeHash in its receipt",
-		invalidModule, CodeHash(invalidModule), nil, codec.StatusValidationFailed)
-	upgradeRow("CV-UPGRADE-HASH-1", "an authorized upgrade whose staged chunks assemble to bytes that do not hash to new_code_hash is VALIDATION_FAILED, with no code change and the unchanged CodeHash in its receipt",
-		deployModule, repeatedHash(0x9D), nil, codec.StatusValidationFailed)
-	upgradeRow("CV-UPGRADE-SAMEHASH-1", "an authorized upgrade that re-stages the contract's current module is VALIDATION_FAILED: an upgrade must produce a new CodeHash",
-		upgradeModule, CodeHash(upgradeModule), nil, codec.StatusValidationFailed)
+		invalidModule, nil, codec.StatusValidationFailed)
+	nextIndex() // index slot with no vector
+	upgradeRow("CV-UPGRADE-SAMEHASH-1", "an authorized upgrade to the contract's current module is VALIDATION_FAILED: an upgrade must produce a new CodeHash",
+		upgradeModule, nil, codec.StatusValidationFailed)
 	upgradeRow("CV-UPGRADE-SAMEHASH-2", "an authorized upgrade to a different module that instruments to the contract's current CodeHash is VALIDATION_FAILED: the comparison is on CodeHash, not code_hash",
-		upgradeModuleMax, CodeHash(upgradeModuleMax), nil, codec.StatusValidationFailed)
+		upgradeModuleMax, nil, codec.StatusValidationFailed)
 
 	{
 		idx := nextIndex()
 		fixture := buildWasmModule(runModuleSpec(nil, MaxMemoryPages+1, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, nil))
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-MEM-MIN-1",
-			Purpose:         "a deploy of a module declaring 65 initial pages, one above `MaxMemory`, is `VALIDATION_FAILED`",
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(idx),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(fixture)},
-			Module:          fixture,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         "CV-MEM-MIN-1",
+			Purpose:    "a deploy of a module declaring 65 initial pages, one above `MaxMemory`, is `VALIDATION_FAILED`",
+			Shape:      "validation_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
@@ -724,6 +710,94 @@ func deployVectors(t *testing.T) []vectorSpec {
 			Args:           codec.CallL2Args{TargetContract: undeployedCid, PlasmaLimit: callPlasmaLimit, DepositAsset: testAsset(), DepositAmount: u256(1000), Payload: []byte{0xCA, 0xFE}},
 			WithdrawalCaps: capsOfOne(),
 			WantStatus:     codec.StatusValidationFailed,
+		})
+	}
+
+	// --- the deployer decision vectors. Each vector runs against upgrade2PostState unless noted.
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: ownedCid, Metadata: []byte{0x00}, Bytecode: deployModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
+		specs = append(specs, vectorSpec{
+			ID:            "CV-DEPLOYER-ROW-1",
+			Purpose:       "a chunked UPGRADE whose metadata is 1 byte breaks its op's row: VALIDATION_FAILED with zero contract_id and code_hash, and no state is read although the contract is deployed",
+			Shape:         "deployer_rejection",
+			BatchID:       4,
+			Ctx:           ctx,
+			Args:          args,
+			Call:          &call,
+			ExtraPreState: upgrade2PostState,
+			WantStatus:    codec.StatusValidationFailed,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		ctx := stdCtx(idx)
+		ctx.L1Sender = repeatedAddr(0x03)
+		call := codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: ownedCid, Bytecode: deployModule}
+		specs = append(specs, vectorSpec{
+			ID:            "CV-DEPLOYER-PLAIN-1",
+			Purpose:       "an UPGRADE sent as a plain CallL2 by a non-owner with 7 units attached is VALIDATION_FAILED, not UNAUTHORIZED: contract_id is the op's, code_hash is zero, no state is read, and all 7 are refunded at outbox_index 0",
+			Shape:         "deployer_rejection",
+			BatchID:       4,
+			Ctx:           ctx,
+			ContractID:    ownedCid,
+			Args:          plainDeployerCall(call, u256(7)),
+			Call:          &call,
+			ExtraPreState: upgrade2PostState,
+			WantStatus:    codec.StatusValidationFailed,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: deployModule}
+		specs = append(specs, vectorSpec{
+			ID:         "CV-DEPLOYER-PLAIN-2",
+			Purpose:    "a DEPLOY sent as a plain CallL2 is VALIDATION_FAILED with zero contract_id and code_hash, reads no state, and creates no contract",
+			Shape:      "deployer_rejection",
+			BatchID:    4,
+			Ctx:        stdCtx(idx),
+			Args:       plainDeployerCall(call, codec.U256{}),
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: ownedCid, Metadata: repeatedAddr(0x02).Bytes()}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
+		specs = append(specs, vectorSpec{
+			ID:            "CV-DEPLOYER-TRANSFER-CHUNKED-1",
+			Purpose:       "a TRANSFER_OWNERSHIP sent as a chunked input by the owner succeeds as a plain one does: only the owner leaf is rewritten",
+			Shape:         "ownership",
+			BatchID:       4,
+			Ctx:           ctx,
+			ContractID:    ownedCid,
+			Args:          args,
+			Call:          &call,
+			ExtraPreState: upgrade2PostState,
+			WantStatus:    codec.StatusSuccess,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: ownedCid, Metadata: repeatedAddr(0x02).Bytes()}
+		specs = append(specs, vectorSpec{
+			ID:            "CV-DEPLOYER-REFUND-1",
+			Purpose:       "a TRANSFER_OWNERSHIP by the owner with 7 units attached succeeds and refunds all 7 at outbox_index 0",
+			Shape:         "ownership",
+			BatchID:       4,
+			Ctx:           stdCtx(idx),
+			ContractID:    ownedCid,
+			Args:          plainDeployerCall(call, u256(7)),
+			Call:          &call,
+			ExtraPreState: upgrade2PostState,
+			WantStatus:    codec.StatusSuccess,
 		})
 	}
 
@@ -776,16 +850,17 @@ func deployValidationVectors(t *testing.T, nextIndex func() uint64) []vectorSpec
 			t.Fatalf("%s: module with its defect undone: Instrument: %v", id, err)
 		}
 		fixture := buildWasmModule(bad)
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+		ctx, args := chunkedDeployerCall(stdCtx(nextIndex()), call)
 		specs = append(specs, vectorSpec{
-			ID:              id,
-			Purpose:         purpose,
-			Shape:           "validation_rejection",
-			BatchID:         4,
-			Ctx:             stdCtx(nextIndex()),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(fixture)},
-			Module:          fixture,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusValidationFailed,
+			ID:         id,
+			Purpose:    purpose,
+			Shape:      "validation_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
 		})
 	}
 
@@ -882,16 +957,17 @@ func deployValidationVectors(t *testing.T, nextIndex func() uint64) []vectorSpec
 		}
 		atCap.Data = append(make([]dataSeg, MaxDataSegments-1), dataSeg{offset: 65535, bytes: []byte{0xAA}})
 		fixture := buildWasmModule(atCap)
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+		ctx, args := chunkedDeployerCall(stdCtx(nextIndex()), call)
 		specs = append(specs, vectorSpec{
-			ID:              "CV-STRUCT-ATCAP-1",
-			Purpose:         "a deploy of a module exactly at `MaxTypeCount`, `MaxTotalParams`, `MaxFunctions`, `MaxLocalsPerFunction`, `MaxGlobals`, `MaxDataSegments`, `MaxTableEntries` and `MaxTotalElementEntries`, with an element segment ending exactly at the table minimum and a data segment ending exactly at the end of initial memory, succeeds",
-			Shape:           "deploy",
-			BatchID:         4,
-			Ctx:             stdCtx(nextIndex()),
-			Args:            codec.DeployFinalizeArgs{CodeHash: CodeHash(fixture)},
-			Module:          fixture,
-			PendingMetadata: immutableMetadata,
-			WantStatus:      codec.StatusSuccess,
+			ID:         "CV-STRUCT-ATCAP-1",
+			Purpose:    "a deploy of a module exactly at `MaxTypeCount`, `MaxTotalParams`, `MaxFunctions`, `MaxLocalsPerFunction`, `MaxGlobals`, `MaxDataSegments`, `MaxTableEntries` and `MaxTotalElementEntries`, with an element segment ending exactly at the table minimum and a data segment ending exactly at the end of initial memory, succeeds",
+			Shape:      "deploy",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusSuccess,
 		})
 	}
 

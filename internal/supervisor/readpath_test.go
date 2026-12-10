@@ -150,7 +150,14 @@ func TestAssignmentEndToEnd(t *testing.T) {
 	}
 	var want []ledger.AssignmentEntry
 	for _, e := range a.Entries {
-		want = append(want, ledger.AssignmentEntry(e))
+		e.InputChainValueAfter = fx.OrdinalRecord(t, a.ReceiveHeight, fx.DomainID, e.Ordinal).InputChainValueAfter
+		want = append(want, ledger.AssignmentEntry{
+			Ordinal:                e.Ordinal,
+			GlobalInputIndex:       e.GlobalInputIndex,
+			SourceAccountBlockHash: e.SourceAccountBlockHash,
+			SendMomentumHeight:     e.SendMomentumHeight,
+			InputChainValueAfter:   e.InputChainValueAfter,
+		})
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Assignment = %+v, want %+v", got, want)
@@ -221,12 +228,14 @@ func TestFollowerEndToEnd(t *testing.T) {
 	client := readPathClient(t, fx, srv, 10)
 	c0 := fx.Expected.DomainInputCounter
 
-	newFollower := func(startOrdinal uint64) *ledger.Follower {
+	startValue := fx.OrdinalRecord(t, a.ReceiveHeight, fx.DomainID, c0-1).InputChainValueAfter
+	newFollower := func(startOrdinal uint64, chainValue types.Hash) *ledger.Follower {
 		t.Helper()
 		f, err := ledger.New(ledger.Config{
 			RuntimeConfig: codec.Phase1RuntimeConfig,
 			DomainID:      fx.DomainID, ConfirmationDepth: 10, StartHeight: a.ReceiveHeight,
-			StartOrdinal: startOrdinal, Source: client, Assignments: client,
+			StartOrdinal: startOrdinal, StartTrail: ledger.InputTrail{ChainValue: chainValue},
+			Source: client, Assignments: client,
 		})
 		if err != nil {
 			t.Fatalf("ledger.New: %v", err)
@@ -234,7 +243,7 @@ func TestFollowerEndToEnd(t *testing.T) {
 		return f
 	}
 
-	f := newFollower(c0)
+	f := newFollower(c0, startValue)
 	var got []ledger.Input
 	for {
 		in, ok, err := f.Next()
@@ -252,10 +261,11 @@ func TestFollowerEndToEnd(t *testing.T) {
 	}
 	sendMomentum := fx.DetailedMomentum(t, a.SendHeight)
 	for i, e := range a.Entries {
-		want, err := ledger.DecodeAssignedInput(fx.DomainID, sendMomentum, e.GlobalInputIndex, e.SourceAccountBlockHash, codec.Phase1RuntimeConfig)
+		want, err := ledger.DecodeAssignedInput(fx.DomainID, sendMomentum, e.GlobalInputIndex, e.SourceAccountBlockHash, codec.Phase1RuntimeConfig, nil)
 		if err != nil {
 			t.Fatalf("DecodeAssignedInput %d: %v", i, err)
 		}
+		want.Ctx.MomentumInputOrdinal = uint32(i)
 		if !reflect.DeepEqual(got[i], want) {
 			t.Fatalf("input %d = %+v, want %+v", i, got[i], want)
 		}
@@ -284,6 +294,11 @@ func TestFollowerEndToEnd(t *testing.T) {
 		Height:      a.ReceiveHeight,
 		Hash:        fx.DetailedMomentum(t, a.ReceiveHeight).Momentum.Hash,
 		NextOrdinal: c0 + uint64(len(a.Entries)),
+		Trail: ledger.InputTrail{
+			ChainValue:      fx.OrdinalRecord(t, a.ReceiveHeight, fx.DomainID, a.Entries[len(a.Entries)-1].Ordinal).InputChainValueAfter,
+			MomentumHeight:  a.SendHeight,
+			MomentumOrdinal: uint32(len(a.Entries) - 1),
+		},
 	}
 	if cp, ok := f.Checkpoint(); !ok || cp != wantCP {
 		t.Fatalf("Checkpoint = (%+v, %v), want %+v", cp, ok, wantCP)
@@ -291,9 +306,15 @@ func TestFollowerEndToEnd(t *testing.T) {
 
 	// A follower whose next ordinal disagrees with Settlement's cursor halts, and the channel
 	// stays usable.
-	_, _, err := newFollower(c0 + 1).Next()
+	_, _, err := newFollower(c0+1, startValue).Next()
 	if !errors.Is(err, recovery.ErrHalted) || !errors.Is(err, ledger.ErrSourceRead) || client.Broken() != nil {
 		t.Fatalf("Next with a cursor ahead = %v, Broken() = %v; want ErrHalted inside ErrSourceRead on a live channel", err, client.Broken())
+	}
+
+	// A trail that differs from Settlement's chain faults at the first input.
+	_, _, err = newFollower(c0, types.Hash{0x01}).Next()
+	if !errors.Is(err, ledger.ErrAssignmentFault) || !strings.Contains(err.Error(), "input chain value") {
+		t.Fatalf("Next with a wrong trail = %v, want ErrAssignmentFault naming the input chain value", err)
 	}
 }
 

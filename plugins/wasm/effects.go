@@ -169,6 +169,17 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	if footprint > codec.MaxAssetsPerBatch {
 		return s.fail(codec.StatusRuntimeFault, metered), nil
 	}
+	// The deposit refund leaves in the deposit asset after the
+	// contract's own messages, so the batch's withdrawal debit for that
+	// asset carries both. An uncapped asset's cap is 2^256 - 1, which
+	// does not stop a contract withdrawal that the refund then pushes
+	// past 2^256 - 1. Such an input faults here, so no input's own
+	// debit in any asset exceeds 2^256 - 1.
+	if total, ok := totals[s.DepositAsset]; ok && remainder != (codec.U256{}) {
+		if new(big.Int).Add(total, new(big.Int).SetBytes(remainder[:])).BitLen() > 256 {
+			return s.fail(codec.StatusRuntimeFault, metered), nil
+		}
+	}
 	assets := make([]codec.AssetID, 0, len(totals))
 	for a := range totals {
 		assets = append(assets, a)

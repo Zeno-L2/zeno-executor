@@ -79,43 +79,18 @@ type depositInput struct {
 	DepositAmount  string     `json:"depositAmount"`
 }
 
-type deployStartInput struct {
-	inputHead
-	CodeHash     types.Hash `json:"codeHash"`
-	MetadataHash types.Hash `json:"metadataHash"`
-	TotalSize    uint64     `json:"totalSize"`
-	ChunkCount   uint32     `json:"chunkCount"`
-	Metadata     hexBytes   `json:"metadata"`
-}
-
-type deployChunkInput struct {
-	inputHead
-	CodeHash   types.Hash `json:"codeHash"`
-	ChunkIndex uint32     `json:"chunkIndex"`
-	ChunkHash  types.Hash `json:"chunkHash"`
-}
-
-type deployFinalizeInput struct {
-	inputHead
-	CodeHash types.Hash `json:"codeHash"`
-}
-
-type upgradeInput struct {
-	inputHead
-	ContractID  types.Hash `json:"contractId"`
-	NewCodeHash types.Hash `json:"newCodeHash"`
-}
-
-type transferInput struct {
-	inputHead
-	ContractID types.Hash    `json:"contractId"`
-	NewOwner   types.Address `json:"newOwner"`
-}
-
 type buyStorageInput struct {
 	inputHead
 	ContractID types.Hash `json:"contractId"`
 	Bytes      uint64     `json:"bytes"`
+}
+
+type chunkedInput struct {
+	inputHead
+	TargetContract types.Hash `json:"targetContract"`
+	PlasmaLimit    uint64     `json:"plasmaLimit"`
+	PayloadHash    types.Hash `json:"payloadHash"`
+	TotalSize      uint64     `json:"totalSize"`
 }
 
 // DescribeInput decodes a canonical input into its JSON object. Any
@@ -133,18 +108,10 @@ func (r *Reader) DescribeInput(inputData []byte, cfg codec.RuntimeConfig) (any, 
 		return callInput{head("CallL2"), a.TargetContract, a.PlasmaLimit, a.DepositAsset[:], amountOf(a.DepositAmount), a.Payload}, nil
 	case codec.DepositArgs:
 		return depositInput{head("Deposit"), a.TargetContract, a.PlasmaLimit, a.DepositAsset[:], amountOf(a.DepositAmount)}, nil
-	case codec.DeployStartArgs:
-		return deployStartInput{head("DeployContractStart"), a.CodeHash, a.MetadataHash, a.TotalSize, a.ChunkCount, a.Metadata}, nil
-	case codec.DeployChunkArgs:
-		return deployChunkInput{head("DeployContractChunk"), a.CodeHash, a.ChunkIndex, a.ChunkHash}, nil
-	case codec.DeployFinalizeArgs:
-		return deployFinalizeInput{head("DeployContractFinalize"), a.CodeHash}, nil
-	case codec.UpgradeArgs:
-		return upgradeInput{head("UpgradeContract"), a.ContractID, a.NewCodeHash}, nil
-	case codec.TransferOwnershipArgs:
-		return transferInput{head("TransferContractOwnership"), a.ContractID, a.NewOwner}, nil
 	case codec.BuyStorageArgs:
 		return buyStorageInput{head("BuyStorage"), a.ContractID, a.Bytes}, nil
+	case codec.ChunkedInputFinalizeArgs:
+		return chunkedInput{head("ChunkedInputFinalize"), a.TargetContract, a.PlasmaLimit, a.PayloadHash, a.TotalSize}, nil
 	}
 	return nil, fmt.Errorf("input kind %d has no description", in.Args.Kind())
 }

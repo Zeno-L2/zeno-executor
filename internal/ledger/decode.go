@@ -6,6 +6,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -19,8 +20,9 @@ import (
 // a send that names another domain.
 var ErrAssignmentFault = errors.New("ledger: assignment consistency fault")
 
-// ABI argument structs for the three input methods. The go-zenon ABI maps each argument to
-// the field named by capitalising its first letter, so the field names are load-bearing.
+// ABI argument structs for the input methods and the chunked-input sends. The go-zenon ABI
+// maps each argument to the field named by capitalising its first letter, so the field names
+// are load-bearing.
 type callL2Params struct {
 	DomainId       uint32
 	TargetContract types.Hash
@@ -40,6 +42,28 @@ type buyStorageParams struct {
 	Bytes      uint64
 }
 
+type finalizeParams struct {
+	DomainId    uint32
+	PayloadHash types.Hash
+}
+
+type startParams struct {
+	DomainId       uint32
+	TargetContract types.Hash
+	PlasmaLimit    uint64
+	PayloadHash    types.Hash
+	TotalSize      uint64
+	ChunkCount     uint32
+}
+
+type chunkParams struct {
+	DomainId    uint32
+	PayloadHash types.Hash
+	ChunkIndex  uint32
+	ChunkHash   types.Hash
+	ChunkData   []byte
+}
+
 // DecodeAssignedInput builds the canonical input for one entry of Settlement's assignment:
 // the send hashed sourceHash, found in dm's content, assigned globalInputIndex.
 //
@@ -47,8 +71,14 @@ type buyStorageParams struct {
 // every block hash are verified and no entry is nil. The hash check is what ties the send's
 // ToAddress and BlockType, which this function does not inspect, to the momentum content.
 //
+// chunked holds, for a ChunkedInputFinalize, the sends AssignmentEntry.Chunked names, in that
+// order, found in hash-checked momentum content; it is nil for every other method.
+//
+// It sets every InputContext field except Caps and MomentumInputOrdinal, which the Follower
+// sets.
+//
 // Every error wraps ErrAssignmentFault, and the returned Input is then the zero value.
-func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputIndex uint64, sourceHash types.Hash, cfg codec.RuntimeConfig) (Input, error) {
+func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputIndex uint64, sourceHash types.Hash, cfg codec.RuntimeConfig, chunked []*nom.AccountBlock) (Input, error) {
 	fault := func(err error, format string, args ...any) (Input, error) {
 		prefix := fmt.Sprintf("%%w: send %s at momentum %d (global index %d): ", sourceHash, dm.Momentum.Height, globalInputIndex)
 		if err != nil {
@@ -69,9 +99,15 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 	var (
 		paramDomain uint32
 		args        codec.InputArgs
+		fee         codec.U256
+		sourceData  []byte
 	)
 	unpack := func(p any) error {
 		return definition.ABISettlement.UnpackMethod(p, method.Name, b.Data)
+	}
+
+	if method.Name != definition.SettlementChunkedInputFinalizeMethodName && len(chunked) > 0 {
+		return fault(nil, "calls %s but names chunk sends", method.Name)
 	}
 
 	switch method.Name {
@@ -103,7 +139,25 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 			return fault(err, "unpack %s", method.Name)
 		}
 		paramDomain = p.DomainId
+		if fee, err = codec.U256FromBig(b.Amount); err != nil {
+			return fault(err, "fee")
+		}
 		args = codec.BuyStorageArgs{ContractID: p.ContractId, Bytes: p.Bytes}
+	case definition.SettlementChunkedInputFinalizeMethodName:
+		var p finalizeParams
+		if err := unpack(&p); err != nil {
+			return fault(err, "unpack %s", method.Name)
+		}
+		a, data, err := assembleChunked(b, p, chunked, cfg)
+		if err != nil {
+			return fault(err, "chunked input")
+		}
+		if fee, err = codec.U256FromBig(b.Amount); err != nil {
+			return fault(err, "fee")
+		}
+		paramDomain = p.DomainId
+		args = a
+		sourceData = data
 	default:
 		return fault(nil, "method %s is not an input method", method.Name)
 	}
@@ -117,12 +171,16 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 	}
 	return Input{
 		Payload: payload,
+		Fee:     fee,
 		Ctx: domain.InputContext{
 			GlobalInputIndex: globalInputIndex,
 			MomentumHeight:   dm.Momentum.Height,
 			MomentumTime:     dm.Momentum.TimestampUnix,
 			MomentumHash:     dm.Momentum.Hash,
 			L1Sender:         b.Address,
+			InputKind:        args.Kind(),
+			UsedPlasma:       b.TotalPlasma,
+			SourceData:       sourceData,
 		},
 	}, nil
 }
@@ -161,4 +219,83 @@ func sendValue(b *nom.AccountBlock) (codec.AssetID, codec.U256, error) {
 		return codec.AssetID{}, codec.U256{}, err
 	}
 	return codec.AssetIDFromZTS(b.TokenStandard), amount, nil
+}
+
+// assembleChunked checks the Start and chunk sends of the finalize f against f and against each
+// other, and returns the kind-8 tail built from the Start's arguments and the payload the chunks
+// assemble to, in chunk_index order. The checks are those Settlement applies at the Start and
+// Chunk receives: a user send to Settlement from f's sender, the same domainId and payloadHash,
+// one chunk per index from 0, every chunk MaxChunkData bytes but the last, which holds the rest
+// of total_size.
+func assembleChunked(f *nom.AccountBlock, p finalizeParams, chunked []*nom.AccountBlock, cfg codec.RuntimeConfig) (codec.ChunkedInputFinalizeArgs, []byte, error) {
+	var zero codec.ChunkedInputFinalizeArgs
+	if len(chunked) == 0 {
+		return zero, nil, errors.New("the finalize names no chunk sends")
+	}
+	for i, c := range chunked {
+		if c.BlockType != nom.BlockTypeUserSend {
+			return zero, nil, fmt.Errorf("source %d is not a user send", i)
+		}
+		if c.ToAddress != types.SettlementContract {
+			return zero, nil, fmt.Errorf("source %d is not sent to Settlement", i)
+		}
+		if c.Address != f.Address {
+			return zero, nil, fmt.Errorf("source %d is from %s, not the finalize's sender %s", i, c.Address, f.Address)
+		}
+	}
+
+	start := chunked[0]
+	sm, err := definition.ABISettlement.MethodById(start.Data)
+	if err != nil || sm.Name != definition.SettlementChunkedInputStartMethodName {
+		return zero, nil, errors.New("the first source is not a ChunkedInputStart")
+	}
+	var sp startParams
+	if err := definition.ABISettlement.UnpackMethod(&sp, sm.Name, start.Data); err != nil {
+		return zero, nil, fmt.Errorf("unpack %s: %w", sm.Name, err)
+	}
+	if sp.DomainId != p.DomainId || sp.PayloadHash != p.PayloadHash {
+		return zero, nil, errors.New("the start names another domain or payload hash")
+	}
+	if sp.ChunkCount == 0 || uint64(len(chunked)-1) != uint64(sp.ChunkCount) {
+		return zero, nil, fmt.Errorf("the start declares %d chunks, the finalize names %d chunk sends", sp.ChunkCount, len(chunked)-1)
+	}
+	if sp.TotalSize <= uint64(sp.ChunkCount-1)*constants.MaxChunkData {
+		return zero, nil, fmt.Errorf("total_size %d leaves the last of %d chunks empty", sp.TotalSize, sp.ChunkCount)
+	}
+
+	if sp.TotalSize > uint64(cfg.MaxChunkedPayload) {
+		return zero, nil, fmt.Errorf("total_size %d exceeds max_chunked_payload %d", sp.TotalSize, cfg.MaxChunkedPayload)
+	}
+
+	var payload []byte
+	for i, c := range chunked[1:] {
+		cm, err := definition.ABISettlement.MethodById(c.Data)
+		if err != nil || cm.Name != definition.SettlementChunkedInputChunkMethodName {
+			return zero, nil, fmt.Errorf("source %d is not a ChunkedInputChunk", i+1)
+		}
+		var cp chunkParams
+		if err := definition.ABISettlement.UnpackMethod(&cp, cm.Name, c.Data); err != nil {
+			return zero, nil, fmt.Errorf("unpack %s: %w", cm.Name, err)
+		}
+		if cp.DomainId != p.DomainId || cp.PayloadHash != p.PayloadHash {
+			return zero, nil, fmt.Errorf("chunk %d names another domain or payload hash", i)
+		}
+		if uint64(cp.ChunkIndex) != uint64(i) {
+			return zero, nil, fmt.Errorf("chunk send %d carries chunk_index %d", i, cp.ChunkIndex)
+		}
+		want := uint64(constants.MaxChunkData)
+		if uint32(i) == sp.ChunkCount-1 {
+			want = sp.TotalSize - uint64(sp.ChunkCount-1)*constants.MaxChunkData
+		}
+		if uint64(len(cp.ChunkData)) != want {
+			return zero, nil, fmt.Errorf("chunk %d holds %d bytes, want %d", i, len(cp.ChunkData), want)
+		}
+		payload = append(payload, cp.ChunkData...)
+	}
+	return codec.ChunkedInputFinalizeArgs{
+		TargetContract: sp.TargetContract,
+		PlasmaLimit:    sp.PlasmaLimit,
+		PayloadHash:    p.PayloadHash,
+		TotalSize:      sp.TotalSize,
+	}, payload, nil
 }

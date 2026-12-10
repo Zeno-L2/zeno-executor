@@ -18,6 +18,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
+	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 )
 
@@ -148,7 +149,11 @@ type Position struct {
 	// MomentumHeight: the ordinal the next assignment must start at. It is not derivable from
 	// LastInputSeq: inputs of other domains consume global indices this domain never sees.
 	NextOrdinal uint64 `json:"nextOrdinal"`
-	NextBatchID uint64 `json:"nextBatchId"`
+	// Trail is the follower's input trail at MomentumHeight: the input
+	// chain value and momentum ordinal after the domain's last input up
+	// to there.
+	Trail       ledger.InputTrail `json:"inputTrail"`
+	NextBatchID uint64            `json:"nextBatchId"`
 }
 
 // ReadCursor returns the committed position. ok is false when no position has been committed.
@@ -403,22 +408,6 @@ func listPositioned(l Layout) ([]positioned, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return newer(out[j], out[i]) })
 	return out, nil
-}
-
-// OldestSnapshotSeq returns the smallest LastInputSeq among the stored
-// snapshots, which bounds every position Rollback can restore other
-// than genesis. ok is false when no snapshot is stored.
-func OldestSnapshotSeq(l Layout) (seq uint64, ok bool, err error) {
-	snaps, err := listPositioned(l)
-	if err != nil {
-		return 0, false, err
-	}
-	for _, s := range snaps {
-		if !ok || s.pos.LastInputSeq < seq {
-			seq, ok = s.pos.LastInputSeq, true
-		}
-	}
-	return seq, ok, nil
 }
 
 // newer reports whether a is newer than b: it orders by MomentumHeight, then LastInputSeq,

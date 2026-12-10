@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -229,7 +230,8 @@ func TestIndexFirstWriterWins(t *testing.T) {
 	x := openTestIndex(t)
 	H, H2, X := hb(0x51), hb(0x52), hb(0xD1)
 	b0 := nb(0, hb(0xA), hb(0x10))
-	b0.inputs = []batchInput{synthInput(t, 1, H, 4, codec.StatusSuccess, X, nil)}
+	b0.cfg = codec.Phase1RuntimeConfig
+	b0.inputs = []batchInput{synthDeploy(t, 1, H, X)}
 	mustAdd(t, x, b0, true)
 	if err := x.finalize(0); err != nil {
 		t.Fatal(err)
@@ -242,8 +244,9 @@ func TestIndexFirstWriterWins(t *testing.T) {
 	}
 
 	b1 := nb(1, hb(0xB), hb(0x11))
+	b1.cfg = codec.Phase1RuntimeConfig
 	b1.inputs = []batchInput{
-		synthInput(t, 2, H, 4, codec.StatusSuccess, X, nil),
+		synthDeploy(t, 2, H, X),
 		synthInput(t, 3, H2, 0, codec.StatusSuccess, types.Hash{}, nil),
 		synthInput(t, 4, H2, 0, codec.StatusSuccess, types.Hash{}, nil),
 	}
@@ -547,8 +550,8 @@ func TestIndexBatchKeys(t *testing.T) {
 		t.Fatalf("b/2: %v, %v", ok, err)
 	}
 	if len(bv.Inputs) != 2 || bv.Inputs[0] != 4 || bv.Inputs[1] != 6 || bv.FirstInputSeq != cs[2].FirstInputSeq || bv.LastInputSeq != cs[2].LastInputSeq ||
-		bv.PreStateRoot != cs[2].PreStateRoot || bv.PostStateRoot != cs[2].PostStateRoot || bv.InputRoot != cs[2].InputRoot ||
-		bv.ReceiptRoot != cs[2].ReceiptRoot || bv.EventRoot != cs[2].EventRoot || bv.OutboxRoot != cs[2].OutboxRoot || bv.DAHash != cs[2].DAHash {
+		bv.PreStateRoot != cs[2].PreStateRoot || bv.PostStateRoot != cs[2].PostStateRoot ||
+		bv.ReceiptRoot != cs[2].ReceiptRoot || bv.OutboxRoot != cs[2].OutboxRoot || bv.DAHash != cs[2].DAHash {
 		t.Fatalf("b/2 = %+v, want cs[2]'s fields and inputs [4 6]", bv)
 	}
 	for i := uint64(0); i <= 4; i++ {
@@ -569,7 +572,8 @@ func TestIndexDeployKeys(t *testing.T) {
 	doPoll(t, r)
 	x := r.idx
 
-	X, Y, H, H2 := hb(0xD1), hb(0xD2), hb(0xE1), hb(0xE3)
+	X, Y := hb(0xD1), hb(0xD2)
+	H, H2 := types.NewHash([]byte("module-one")), types.NewHash([]byte("module-two"))
 	for _, g := range []uint64{1, 2, 3, 5} {
 		if !has(t, x, ikey(pfxContract, X[:], be64(g))) {
 			t.Fatalf("c/<X> for input %d is missing", g)
@@ -588,6 +592,13 @@ func TestIndexDeployKeys(t *testing.T) {
 	if !has(t, x, ikey(pfxCodeHash, H[:], be64(2))) || !has(t, x, ikey(pfxCodeHash, H2[:], be64(5))) {
 		t.Fatal("h/ keys are missing")
 	}
+	_, deployPayload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata(), Bytecode: []byte("module-one")})
+	_, upgradePayload := deployerInput(codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: X, Bytecode: []byte("module-two")})
+	for g, want := range map[uint64][]byte{2: deployPayload, 5: upgradePayload} {
+		if got, err := x.db.Get(ikey(pfxChunk, be64(g)), nil); err != nil || string(got) != string(want) {
+			t.Fatalf("D/ for input %d = %x, %v; want the deployer payload", g, got, err)
+		}
+	}
 	v, err := x.view()
 	if err != nil {
 		t.Fatal(err)
@@ -600,31 +611,34 @@ func TestIndexDeployKeys(t *testing.T) {
 
 func TestIndexOwnerAndChunkKeys(t *testing.T) {
 	x1 := hb(0xC1)
-	h := hb(0xE1)
 	ok := func(c types.Hash) domain.Effects {
 		return domain.Effects{Status: codec.StatusSuccess, ContractID: c}
 	}
 	fail := func(c types.Hash) domain.Effects {
 		return domain.Effects{Status: codec.StatusUnauthorized, ContractID: c}
 	}
-	chunk := func(i uint32) codec.InputArgs {
-		return codec.DeployChunkArgs{CodeHash: h, ChunkIndex: i, ChunkHash: hb(byte(i))}
-	}
-	transfer := codec.TransferOwnershipArgs{ContractID: x1, NewOwner: types.Address{7}}
+	deployArgs, deployPayload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata(), Bytecode: []byte("module")})
+	upgradeArgs, upgradePayload := deployerInput(codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: x1, Bytecode: []byte("module-two")})
+	transferCall := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: x1, Metadata: bytes.Repeat([]byte{7}, 20)}
+	transferArgs, transferPayload := deployerInput(transferCall)
+	plainTransfer := codec.CallL2Args{TargetContract: codec.WasmDeployer, Payload: transferPayload}
+	ordinaryDeploy := deployArgs.(codec.ChunkedInputFinalizeArgs)
+	ordinaryDeploy.TargetContract = types.Hash{0xC0}
+	ordinaryTransfer := plainTransfer
+	ordinaryTransfer.TargetContract = types.Hash{0xC0}
 	dir := t.TempDir()
 	cs := buildHistory(t, dir, nil, [][]fixtureInput{
 		{
-			{index: 1, args: chunk(0), chunk: []byte("chunk-one"), effects: ok(types.Hash{})},
-			{index: 2, args: chunk(1), chunk: []byte("c2"), effects: domain.Effects{Status: codec.StatusValidationFailed}},
-			{index: 3, args: codec.DeployFinalizeArgs{CodeHash: h}, effects: ok(x1)},
-			{index: 4, args: transfer, effects: ok(x1)},
+			{index: 1, args: deployArgs, chunk: deployPayload, effects: ok(x1)},
+			{index: 2, args: deployArgs, chunk: deployPayload, effects: domain.Effects{Status: codec.StatusValidationFailed}},
+			{index: 3, args: plainTransfer, effects: ok(x1)},
+			{index: 4, args: ordinaryDeploy, chunk: deployPayload, effects: ok(types.Hash{0xC0})},
 		},
 		{
-			{index: 5, args: transfer, effects: fail(x1)},
-			{index: 6, args: codec.UpgradeArgs{ContractID: x1, NewCodeHash: hb(0xE2)}, effects: ok(x1)},
-			{index: 7, args: codec.DeployFinalizeArgs{CodeHash: h}, effects: fail(x1)},
-			{index: 8, args: chunk(2), effects: ok(types.Hash{})},
-			{index: 9, args: transfer, effects: ok(x1)},
+			{index: 5, args: plainTransfer, effects: fail(x1)},
+			{index: 6, args: upgradeArgs, chunk: upgradePayload, effects: ok(x1)},
+			{index: 7, args: transferArgs, chunk: transferPayload, effects: ok(x1)},
+			{index: 8, args: ordinaryTransfer, effects: ok(types.Hash{0xC0})},
 		},
 	})
 	exec := t.TempDir()
@@ -640,31 +654,43 @@ func TestIndexOwnerAndChunkKeys(t *testing.T) {
 	requireTags(t, doPoll(t, r), 1, 0, -1, StatusOK)
 
 	owner := func(g uint64) bool { return has(t, x, ikey(pfxOwnerSet, x1[:], be64(g))) }
-	for g, want := range map[uint64]bool{3: true, 4: true, 5: false, 6: false, 7: false, 9: true} {
+	for g, want := range map[uint64]bool{1: true, 3: true, 5: false, 6: false, 7: true} {
 		if owner(g) != want {
 			t.Fatalf("w/<X> for input %d present = %v, want %v", g, !want, want)
 		}
 	}
-	chunkOf := func(g uint64) (string, bool) {
+	other, code := types.Hash{0xC0}, types.NewHash([]byte("module"))
+	if has(t, x, ikey(pfxDeploy, other[:])) {
+		t.Fatal("f/ for a contract that WASM_DEPLOYER did not deploy")
+	}
+	for _, g := range []uint64{4, 8} {
+		if has(t, x, ikey(pfxOwnerSet, other[:], be64(g))) {
+			t.Fatalf("w/ for input %d, a call to an ordinary contract", g)
+		}
+	}
+	if has(t, x, ikey(pfxCodeHash, code[:], be64(4))) {
+		t.Fatal("h/ for input 4, a deploy payload sent to an ordinary contract")
+	}
+	payloadOf := func(g uint64) (string, bool) {
 		v, err := x.db.Get(ikey(pfxChunk, be64(g)), nil)
 		if err != nil {
 			return "", false
 		}
 		return string(v), true
 	}
-	for g, want := range map[uint64]string{1: "chunk-one", 2: "c2", 8: ""} {
-		if got, ok := chunkOf(g); !ok || got != want {
-			t.Fatalf("D/ for input %d = %q (present %v), want %q", g, got, ok, want)
+	for g, want := range map[uint64][]byte{1: deployPayload, 6: upgradePayload, 7: transferPayload} {
+		if got, ok := payloadOf(g); !ok || got != string(want) {
+			t.Fatalf("D/ for input %d = %x (present %v), want %x", g, got, ok, want)
 		}
 	}
-	for _, g := range []uint64{3, 4, 5, 6, 7, 9} {
-		if _, ok := chunkOf(g); ok {
-			t.Fatalf("D/ for input %d, which is not a chunk", g)
+	for _, g := range []uint64{2, 3, 4, 5, 8} {
+		if _, ok := payloadOf(g); ok {
+			t.Fatalf("D/ for input %d, which is not a successful chunked call to WASM_DEPLOYER", g)
 		}
 	}
 	requireManifestsCoverKeys(t, x)
-	if v, ok := u64At(t, x, []byte(keyMetaSchema)); !ok || v != 1 {
-		t.Fatalf("meta/schema = %d (present %v), want 1", v, ok)
+	if v, ok := u64At(t, x, []byte(keyMetaSchema)); !ok || v != indexSchema {
+		t.Fatalf("meta/schema = %d (present %v), want %d", v, ok, indexSchema)
 	}
 	for id := uint64(0); id <= 1; id++ {
 		m, found := manifestOf(t, x, id)
@@ -680,17 +706,19 @@ func TestIndexOwnerAndChunkKeys(t *testing.T) {
 
 	removeRecord(t, exec, 1)
 	requireTags(t, doPoll(t, r), 0, 0, -1, StatusOK)
-	if owner(9) || !owner(3) || !owner(4) {
-		t.Fatalf("after the retraction: w/ for inputs 3, 4, 9 present = %v, %v, %v", owner(3), owner(4), owner(9))
+	if owner(7) || !owner(1) || !owner(3) {
+		t.Fatalf("after the retraction: w/ for inputs 1, 3, 7 present = %v, %v, %v", owner(1), owner(3), owner(7))
 	}
-	if _, ok := chunkOf(8); ok {
-		t.Fatal("D/ of the retracted batch survived")
+	for _, g := range []uint64{6, 7} {
+		if _, ok := payloadOf(g); ok {
+			t.Fatalf("D/ of the retracted input %d survived", g)
+		}
 	}
-	if _, ok := chunkOf(1); !ok {
+	if _, ok := payloadOf(1); !ok {
 		t.Fatal("D/ of a kept batch was removed")
 	}
-	if v, ok := u64At(t, x, []byte(keyMetaSchema)); !ok || v != 1 {
-		t.Fatalf("meta/schema after the retraction = %d (present %v), want 1", v, ok)
+	if v, ok := u64At(t, x, []byte(keyMetaSchema)); !ok || v != indexSchema {
+		t.Fatalf("meta/schema after the retraction = %d (present %v), want %d", v, ok, indexSchema)
 	}
 	requireManifestsCoverKeys(t, x)
 }
@@ -1255,8 +1283,8 @@ func TestIndexBootReconcile(t *testing.T) {
 		if !has(t, b.cfg.Index, ikey(pfxSender, h8[:])) {
 			t.Fatal("S/ for input 8 was deleted")
 		}
-		if g, ok := u64At(t, b.cfg.Index, []byte(keyMetaSchema)); !ok || g != 1 {
-			t.Fatalf("meta/schema = %d (present %v), want 1", g, ok)
+		if g, ok := u64At(t, b.cfg.Index, []byte(keyMetaSchema)); !ok || g != indexSchema {
+			t.Fatalf("meta/schema = %d (present %v), want %d", g, ok, indexSchema)
 		}
 		requireTags(t, doPollChain(t, b), 3, 3, 2, StatusOK)
 		closeChain(t, b)
@@ -1409,12 +1437,24 @@ func TestIndexBootDiscards(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"schema of another version", "the index schema is 2", func(t *testing.T, k *keepSetup) {
+		{"schema of another version", fmt.Sprintf("the index schema is %d", indexSchema+1), func(t *testing.T, k *keepSetup) {
 			x, err := openIndex(k.storage, 1, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := x.db.Put([]byte(keyMetaSchema), be64(2), syncWrite); err != nil {
+			if err := x.db.Put([]byte(keyMetaSchema), be64(indexSchema+1), syncWrite); err != nil {
+				t.Fatal(err)
+			}
+			if err := x.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"schema 1", "the index schema is 1", func(t *testing.T, k *keepSetup) {
+			x, err := openIndex(k.storage, 1, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := x.db.Put([]byte(keyMetaSchema), be64(1), syncWrite); err != nil {
 				t.Fatal(err)
 			}
 			if err := x.Close(); err != nil {

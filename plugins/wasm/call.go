@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -21,6 +22,10 @@ type callArgs struct {
 	DepositAsset   codec.AssetID
 	DepositAmount  codec.U256
 	Payload        []byte
+	// PayloadMismatch marks a kind-8 input whose assembled payload fails
+	// its length or hash check: applyCall performs its reads, then
+	// reports VALIDATION_FAILED with gas_used 0.
+	PayloadMismatch bool
 }
 
 // toCallArgs projects a kind-0 or kind-1 input onto callArgs, reporting
@@ -46,6 +51,24 @@ func toCallArgs(args codec.InputArgs) (callArgs, bool) {
 	default:
 		return callArgs{}, false
 	}
+}
+
+// applyChunkedFinalize runs a kind-8 input as a call to its
+// target_contract with the assembled payload as the frame payload and no
+// deposit. A payload that is not total_size bytes, or does not hash to
+// payload_hash is VALIDATION_FAILED with gas_used 0 and no effects. Its
+// reads and receipt contract_id and code_hash follow a call's. A call to
+// WASM_DEPLOYER runs a deployer op, and a failed check on it carries a
+// zero contract id.
+func (p *Plugin) applyChunkedFinalize(state domain.StateAccess, ctx domain.InputContext, args codec.ChunkedInputFinalizeArgs) (domain.Effects, error) {
+	mismatch := uint64(len(ctx.SourceData)) != args.TotalSize || hashOf(crypto.Hash(ctx.SourceData)) != args.PayloadHash
+	if args.TargetContract == codec.WasmDeployer {
+		if mismatch {
+			return domain.Effects{Status: codec.StatusValidationFailed}, nil
+		}
+		return p.applyDeployer(state, ctx, callArgs{TargetContract: args.TargetContract, PlasmaLimit: args.PlasmaLimit, Payload: ctx.SourceData}, true)
+	}
+	return p.applyCall(state, ctx, callArgs{TargetContract: args.TargetContract, PlasmaLimit: args.PlasmaLimit, Payload: ctx.SourceData, PayloadMismatch: mismatch})
 }
 
 // applyCall runs the execution pipeline for a kind-0/1 input: two
@@ -98,6 +121,9 @@ func (p *Plugin) applyCall(state domain.StateAccess, ctx domain.InputContext, ar
 	var codeHash types.Hash
 	copy(codeHash[:], codeHashLeaf)
 	s.CodeHash = codeHash
+	if args.PayloadMismatch {
+		return s.fail(codec.StatusValidationFailed, 0), nil
+	}
 
 	var preCodeHash types.Hash
 	copy(preCodeHash[:], preCodeHashLeaf)

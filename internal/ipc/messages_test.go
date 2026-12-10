@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -18,15 +22,9 @@ import (
 func validCommitment() codec.BatchCommitment {
 	return codec.BatchCommitment{
 		Versions: codec.Versions{
-			ProtocolVersion:        codec.ProtocolVersion,
-			RuntimeProfileVersion:  codec.RuntimeProfileVersion,
-			MeteringVersion:        codec.MeteringVersion,
-			SerializationVersion:   codec.SerializationVersion,
-			StateDiffVersion:       codec.StateDiffVersion,
-			ExecutionResultVersion: codec.ExecutionResultVersion,
-			ReceiptVersion:         codec.ReceiptVersion,
-			OutboxVersion:          codec.OutboxVersion,
-			DAModeVersion:          codec.DAModeVersion,
+			ProtocolVersion: codec.ProtocolVersion,
+			OutboxVersion:   codec.OutboxVersion,
+			DAModeVersion:   codec.DAModeVersion,
 		},
 		DomainID:          1,
 		BatchID:           2,
@@ -34,14 +32,13 @@ func validCommitment() codec.BatchCommitment {
 		LastInputSeq:      4,
 		PreStateRoot:      types.Hash{0x01},
 		PostStateRoot:     types.Hash{0x02},
-		InputRoot:         types.Hash{0x03},
 		ReceiptRoot:       types.Hash{0x04},
-		EventRoot:         types.Hash{0x05},
 		OutboxRoot:        types.Hash{0x06},
 		DAHash:            types.Hash{0x07},
 		DAMode:            1,
 		ExecutorID:        types.Address{0x08},
 		SubmittedAtHeight: 9,
+		FeeTotal:          codec.U256{31: 9},
 	}
 }
 
@@ -120,7 +117,8 @@ func validTable() []msgCase {
 		{"assignmentRequest", Worker, AssignmentRequest{Height: 9, Hash: types.Hash{0x0A}, NextOrdinal: 3}},
 		{"assignment", Supervisor, Assignment{Entries: []ledger.AssignmentEntry{
 			{Ordinal: 3, GlobalInputIndex: 10, SourceAccountBlockHash: types.Hash{0x01}, SendMomentumHeight: 7},
-			{Ordinal: 4, GlobalInputIndex: 12, SourceAccountBlockHash: types.Hash{0x02}, SendMomentumHeight: 8},
+			{Ordinal: 4, GlobalInputIndex: 12, SourceAccountBlockHash: types.Hash{0x02}, SendMomentumHeight: 8, InputChainValueAfter: types.Hash{0x03}},
+			{Ordinal: 5, GlobalInputIndex: 13, SourceAccountBlockHash: types.Hash{0x04}, SendMomentumHeight: 9, Chunked: []ledger.SendRef{{Hash: types.Hash{0x05}, Height: 4}, {Hash: types.Hash{0x06}, Height: 5}}},
 		}}},
 		{"assignmentEmpty", Supervisor, Assignment{}},
 		{"capRequest", Worker, CapRequest{Height: 9, Hash: types.Hash{1}, Assets: []codec.AssetID{codec.AssetIDFromZTS(types.ZnnTokenStandard), codec.AssetIDFromZTS(types.QsrTokenStandard)}}},
@@ -504,6 +502,63 @@ func TestOutOfRange(t *testing.T) {
 			t.Fatalf("err = %v, want ErrMalformed", err)
 		}
 	})
+	t.Run("assignment chunk ref height 0", func(t *testing.T) {
+		if _, err := Encode(Assignment{Entries: []ledger.AssignmentEntry{{Ordinal: 1, SendMomentumHeight: 5, Chunked: []ledger.SendRef{{Hash: types.Hash{1}, Height: 0}}}}}); err == nil {
+			t.Fatalf("Encode: want error")
+		}
+		frame := assignmentFrame(t, 1, [][]byte{entryBytes(5, refBytes(0))})
+		if _, err := ReadMessage(bytes.NewReader(frame), Supervisor); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("err = %v, want ErrMalformed", err)
+		}
+	})
+	t.Run("assignment chunk ref count above the remaining bytes", func(t *testing.T) {
+		body := entryBytes(5)
+		body = body[:len(body)-4]
+		w := &pwriter{buf: body}
+		w.u32(3)
+		w.raw(refBytes(2))
+		w.raw(refBytes(3))
+		frame := assignmentFrame(t, 1, [][]byte{w.buf})
+		if _, err := ReadMessage(bytes.NewReader(frame), Supervisor); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("err = %v, want ErrMalformed", err)
+		}
+	})
+	t.Run("assignment chunk ref count of 2^32-1 allocates nothing", func(t *testing.T) {
+		body := entryBytes(5)
+		body = body[:len(body)-4]
+		w := &pwriter{buf: body}
+		w.u32(math.MaxUint32)
+		frame := assignmentFrame(t, 1, [][]byte{w.buf})
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := ReadMessage(bytes.NewReader(frame), Supervisor)
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, ErrMalformed) {
+			t.Fatalf("err = %v, want ErrMalformed", err)
+		}
+		if grown := after.TotalAlloc - before.TotalAlloc; grown > 8<<20 {
+			t.Fatalf("decode allocated %d bytes for a ref count the frame cannot hold", grown)
+		}
+	})
+	t.Run("assignment entry count of 2^32-1 allocates nothing", func(t *testing.T) {
+		frame := assignmentFrame(t, math.MaxUint32, [][]byte{entryBytes(5)})
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := ReadMessage(bytes.NewReader(frame), Supervisor)
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, ErrMalformed) {
+			t.Fatalf("err = %v, want ErrMalformed", err)
+		}
+		if grown := after.TotalAlloc - before.TotalAlloc; grown > 8<<20 {
+			t.Fatalf("decode allocated %d bytes for an entry count the frame cannot hold", grown)
+		}
+	})
+	t.Run("assignment trailing bytes after the entries", func(t *testing.T) {
+		frame := assignmentFrame(t, 1, [][]byte{entryBytes(5), {0x00}})
+		if _, err := ReadMessage(bytes.NewReader(frame), Supervisor); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("err = %v, want ErrMalformed", err)
+		}
+	})
 	t.Run("anchor found 2", func(t *testing.T) {
 		w := &pwriter{}
 		w.u8(2)
@@ -649,12 +704,78 @@ func handEncodeAssignment(t *testing.T, n uint32, entries int) []byte {
 		} else {
 			w.u64(5)
 		}
+		w.raw(make([]byte, 32))
+		w.u32(0)
 	}
 	frame, err := assembleFrame(TypeAssignment, w.buf, MaxFrame)
 	if err != nil {
 		t.Fatalf("assembleFrame: %v", err)
 	}
 	return frame
+}
+
+// entryBytes is one assignment entry's wire form with send momentum height h, followed by the
+// u32 chunk ref count and the raw refs given.
+func entryBytes(h uint64, refs ...[]byte) []byte {
+	w := &pwriter{}
+	w.u64(0)
+	w.u64(0)
+	w.raw(make([]byte, 32))
+	w.u64(h)
+	w.raw(make([]byte, 32))
+	w.u32(uint32(len(refs)))
+	for _, r := range refs {
+		w.raw(r)
+	}
+	return w.buf
+}
+
+// refBytes is one chunk send reference's wire form: a zero hash and the height.
+func refBytes(height uint64) []byte {
+	w := &pwriter{}
+	w.raw(make([]byte, 32))
+	w.u64(height)
+	return w.buf
+}
+
+// assignmentFrame frames an Assignment payload that claims n entries, followed by the raw
+// bodies given.
+func assignmentFrame(t *testing.T, n uint32, bodies [][]byte) []byte {
+	t.Helper()
+	w := &pwriter{}
+	w.u32(n)
+	for _, b := range bodies {
+		w.raw(b)
+	}
+	frame, err := assembleFrame(TypeAssignment, w.buf, MaxFrame)
+	if err != nil {
+		t.Fatalf("assembleFrame: %v", err)
+	}
+	return frame
+}
+
+func TestAssignmentChunkRefsDecode(t *testing.T) {
+	want := Assignment{Entries: []ledger.AssignmentEntry{
+		{Ordinal: 3, GlobalInputIndex: 10, SourceAccountBlockHash: types.Hash{0x01}, SendMomentumHeight: 7},
+		{Ordinal: 4, GlobalInputIndex: 12, SourceAccountBlockHash: types.Hash{0x02}, SendMomentumHeight: 8, Chunked: []ledger.SendRef{{Hash: types.Hash{0x05}, Height: 4}, {Hash: types.Hash{0x06}, Height: 5}}},
+		{Ordinal: 5, GlobalInputIndex: 13, SourceAccountBlockHash: types.Hash{0x03}, SendMomentumHeight: 9},
+	}}
+	enc, err := Encode(want)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	got, err := ReadMessage(bytes.NewReader(enc), Supervisor)
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded %+v, want %+v", got, want)
+	}
+	for i, e := range got.(Assignment).Entries {
+		if (i != 1) != (e.Chunked == nil) {
+			t.Fatalf("entry %d Chunked = %v, want nil exactly for entries without refs", i, e.Chunked)
+		}
+	}
 }
 
 func TestCursorRequestRejectsPayload(t *testing.T) {
@@ -694,6 +815,7 @@ func acceptedEntry(id uint64, summaryLen int) *definition.BatchEntry {
 		OutboxRoot:      types.Hash{0x16, byte(id)},
 		DaHash:          types.Hash{0x17, byte(id)},
 		DaMode:          1,
+		FeeTotal:        big.NewInt(int64(300 + id)),
 		ProofData:       []byte{},
 	}
 	e.BatchId = id
@@ -746,6 +868,9 @@ func TestAcceptedRoundTripCarriesEveryField(t *testing.T) {
 				t.Fatalf("entry %d %s = %x, want %x", i, name, pair[0], pair[1])
 			}
 		}
+		if e.FeeTotal == nil || e.FeeTotal.Cmp(w.FeeTotal) != 0 {
+			t.Fatalf("entry %d FeeTotal = %v, want %v", i, e.FeeTotal, w.FeeTotal)
+		}
 		if !bytes.Equal(e.AssetFlowSummary, w.AssetFlowSummary) || !bytes.Equal(e.ProofData, w.ProofData) {
 			t.Fatalf("entry %d byte fields differ: summary %x proof %x", i, e.AssetFlowSummary, e.ProofData)
 		}
@@ -755,6 +880,41 @@ func TestAcceptedRoundTripCarriesEveryField(t *testing.T) {
 	}
 	if len(got.Entries[1].AssetFlowSummary) != 100 {
 		t.Fatalf("AssetFlowSummary length = %d, want 100", len(got.Entries[1].AssetFlowSummary))
+	}
+}
+
+func TestAcceptedFeeTotal(t *testing.T) {
+	max := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+
+	t.Run("full width round trips", func(t *testing.T) {
+		e := acceptedEntry(1, 0)
+		e.FeeTotal = max
+		got := readAs(t, Accepted{NextBatchID: 2, Entries: []*definition.BatchEntry{e}}, Supervisor).(Accepted)
+		if got.Entries[0].FeeTotal.Cmp(max) != 0 {
+			t.Fatalf("FeeTotal = %v, want %v", got.Entries[0].FeeTotal, max)
+		}
+	})
+
+	t.Run("nil decodes as zero", func(t *testing.T) {
+		e := acceptedEntry(1, 0)
+		e.FeeTotal = nil
+		got := readAs(t, Accepted{NextBatchID: 2, Entries: []*definition.BatchEntry{e}}, Supervisor).(Accepted)
+		if f := got.Entries[0].FeeTotal; f == nil || f.Sign() != 0 {
+			t.Fatalf("FeeTotal = %v, want a non-nil zero", f)
+		}
+	})
+
+	for name, fee := range map[string]*big.Int{
+		"negative":  big.NewInt(-1),
+		"above 256": new(big.Int).Lsh(big.NewInt(1), 256),
+	} {
+		t.Run(name+" fails Encode", func(t *testing.T) {
+			e := acceptedEntry(1, 0)
+			e.FeeTotal = fee
+			if _, err := Encode(Accepted{NextBatchID: 2, Entries: []*definition.BatchEntry{e}}); err == nil {
+				t.Fatal("Encode accepted an out-of-range FeeTotal")
+			}
+		})
 	}
 }
 
@@ -942,6 +1102,25 @@ func TestWithdrawalProofBounds(t *testing.T) {
 		}
 		if _, err := ReadMessage(bytes.NewReader(frame), Worker); err != nil {
 			t.Fatalf("count %d: ReadMessage: %v", count, err)
+		}
+	}
+}
+
+func TestAcceptedFullReplyCarriesFullWidthFeeTotals(t *testing.T) {
+	full := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	in := Accepted{NextBatchID: 100}
+	for i := 0; i < MaxAcceptedEntries; i++ {
+		e := acceptedEntry(uint64(i), 24)
+		e.FeeTotal = new(big.Int).Set(full)
+		in.Entries = append(in.Entries, e)
+	}
+	got := readAs(t, in, Supervisor).(Accepted)
+	if len(got.Entries) != MaxAcceptedEntries {
+		t.Fatalf("got %d entries, want %d", len(got.Entries), MaxAcceptedEntries)
+	}
+	for i, e := range got.Entries {
+		if e.FeeTotal == nil || e.FeeTotal.Cmp(full) != 0 {
+			t.Fatalf("entry %d FeeTotal = %v, want %v", i, e.FeeTotal, full)
 		}
 	}
 }

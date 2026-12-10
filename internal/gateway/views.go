@@ -141,13 +141,13 @@ func (rc *readContext) InputsBySender(sender types.Address, before uint64, fn fu
 	return rc.visit(ikey(pfxSenderIdx, sender[:]), before, fn)
 }
 
-// Deploys visits deployer's successful contract deploys.
+// Deploys visits deployer's successful WASM_DEPLOYER deploys.
 func (rc *readContext) Deploys(deployer types.Address, before uint64, fn func(domain.IndexedInput) (bool, error)) error {
 	return rc.visit(ikey(pfxDeployer, deployer[:]), before, fn)
 }
 
-// LastOwnerInput returns the newest successful finalize or ownership
-// transfer of contract.
+// LastOwnerInput returns the newest successful WASM_DEPLOYER deploy or
+// ownership transfer of contract.
 func (rc *readContext) LastOwnerInput(contract types.Hash) (domain.IndexedInput, bool, error) {
 	if rc.b.scan <= 0 || rc.b.scanBytes <= 0 {
 		return domain.IndexedInput{}, false, scanBudgetErr()
@@ -169,8 +169,8 @@ func (rc *readContext) LastOwnerInput(contract types.Hash) (domain.IndexedInput,
 	return in, err == nil, err
 }
 
-// FirstCodeInput returns the oldest successful finalize or upgrade
-// whose code hash is codeHash.
+// FirstCodeInput returns the oldest successful WASM_DEPLOYER deploy or
+// upgrade whose bytecode hashes to codeHash.
 func (rc *readContext) FirstCodeInput(codeHash types.Hash) (domain.IndexedInput, bool, error) {
 	if rc.b.scan <= 0 || rc.b.scanBytes <= 0 {
 		return domain.IndexedInput{}, false, scanBudgetErr()
@@ -194,7 +194,8 @@ func (rc *readContext) FirstCodeInput(codeHash types.Hash) (domain.IndexedInput,
 	return in, err == nil, err
 }
 
-// ChunkData returns the chunk bytes of the deploy chunk input g.
+// ChunkData returns the payload of input g, a successful chunked call
+// to WASM_DEPLOYER.
 func (rc *readContext) ChunkData(g uint64) ([]byte, error) {
 	if rc.b.scanBytes <= 0 {
 		return nil, scanBudgetErr()
@@ -205,7 +206,7 @@ func (rc *readContext) ChunkData(g uint64) ([]byte, error) {
 		return nil, err
 	}
 	if !ok {
-		return nil, damaged(key, errors.New("missing for an indexed chunk"))
+		return nil, damaged(key, errors.New("missing for an indexed deployer call"))
 	}
 	rc.b.scanBytes -= len(value)
 	return value, nil

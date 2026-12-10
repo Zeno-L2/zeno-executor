@@ -2229,3 +2229,118 @@ func TestReorgWithLaggingSourceIsUnavailable(t *testing.T) {
 		t.Fatalf("cursor = %+v, ok %v, want momentum height 10", pos, ok)
 	}
 }
+
+func TestRunPersistsInputTrailInCursor(t *testing.T) {
+	src := &chainSource{frontier: 12, moms: buildChain(t, 10, 0)}
+	cfg := validConfig(t, src)
+
+	err := runUntil(t, cfg, func() bool {
+		pos, ok := cursorAt(t, cfg)
+		return ok && pos.LastInputSeq == 18
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	first, _ := cursorAt(t, cfg)
+	if first.Trail.ChainValue == (types.Hash{}) || first.Trail.MomentumHeight == 0 {
+		t.Fatalf("cursor trail = %+v, want a non-zero chain value and momentum height", first.Trail)
+	}
+
+	src.set(buildChain(t, 12, 0), 14)
+	err = runUntil(t, cfg, func() bool {
+		pos, _ := cursorAt(t, cfg)
+		return pos.LastInputSeq == 22
+	})
+	if err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	second, _ := cursorAt(t, cfg)
+	if second.Trail.ChainValue == first.Trail.ChainValue || second.Trail.MomentumHeight <= first.Trail.MomentumHeight {
+		t.Fatalf("trail after resume = %+v, want it advanced from %+v", second.Trail, first.Trail)
+	}
+}
+
+// valuedSource is a chainSource whose assignments carry the input chain value Settlement would
+// store, folded from genesis over the whole chain, whatever height the follower resumes from.
+type valuedSource struct {
+	*chainSource
+	cfg codec.RuntimeConfig
+}
+
+func (s valuedSource) Assignment(domainID uint32, height uint64, hash types.Hash, nextOrdinal uint64) ([]ledger.AssignmentEntry, error) {
+	s.chainSource.mu.Lock()
+	moms := append([]*nom.DetailedMomentum(nil), s.chainSource.moms...)
+	s.chainSource.mu.Unlock()
+
+	var (
+		prev    types.Hash
+		ordinal uint64
+		out     []ledger.AssignmentEntry
+		trail   ledger.InputTrail
+	)
+	for _, dm := range moms {
+		if dm.Momentum.Height > height {
+			break
+		}
+		entries, err := ledgertest.Assign(moms, domainID, dm.Momentum.Height, dm.Momentum.Hash, ordinal)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			in, err := ledger.DecodeAssignedInput(domainID, dm, e.GlobalInputIndex, e.SourceAccountBlockHash, s.cfg, nil)
+			if err != nil {
+				return nil, err
+			}
+			if in.Ctx.MomentumHeight == trail.MomentumHeight {
+				in.Ctx.MomentumInputOrdinal = trail.MomentumOrdinal + 1
+			}
+			trail = ledger.InputTrail{MomentumHeight: in.Ctx.MomentumHeight, MomentumOrdinal: in.Ctx.MomentumInputOrdinal}
+			prev = codec.NextInputChainValue(prev, codec.InputRecord{
+				InputEncoding: in.Payload, MomentumHeight: in.Ctx.MomentumHeight, MomentumTime: in.Ctx.MomentumTime,
+				MomentumHash: in.Ctx.MomentumHash, L1Sender: in.Ctx.L1Sender, UsedPlasma: in.Ctx.UsedPlasma, Fee: in.Fee,
+			})
+			e.InputChainValueAfter = prev
+			if dm.Momentum.Height == height {
+				out = append(out, e)
+			}
+			ordinal++
+		}
+	}
+	// Entries of the requested momentum before nextOrdinal are already consumed.
+	var kept []ledger.AssignmentEntry
+	for _, e := range out {
+		if e.Ordinal >= nextOrdinal {
+			kept = append(kept, e)
+		}
+	}
+	return kept, nil
+}
+
+func TestRunResumesInputChainFromPersistedTrail(t *testing.T) {
+	chain := &chainSource{frontier: 12, moms: buildChain(t, 10, 0)}
+	src := valuedSource{chainSource: chain, cfg: codec.Phase1RuntimeConfig}
+	cfg := validConfig(t, chain)
+	cfg.Assignments = src
+
+	err := runUntil(t, cfg, func() bool {
+		pos, ok := cursorAt(t, cfg)
+		return ok && pos.LastInputSeq == 18
+	})
+	if err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	first, _ := cursorAt(t, cfg)
+
+	chain.set(buildChain(t, 12, 0), 14)
+	err = runUntil(t, cfg, func() bool {
+		pos, _ := cursorAt(t, cfg)
+		return pos.LastInputSeq == 22
+	})
+	if err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	second, _ := cursorAt(t, cfg)
+	if second.Trail.ChainValue == first.Trail.ChainValue || second.Trail.MomentumHeight <= first.Trail.MomentumHeight {
+		t.Fatalf("trail after resume = %+v, want it advanced from %+v", second.Trail, first.Trail)
+	}
+}
