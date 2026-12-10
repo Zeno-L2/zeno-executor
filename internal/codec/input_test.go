@@ -88,15 +88,15 @@ func TestInputRoundTripAllKinds(t *testing.T) {
 	for _, in := range sampleInputs() {
 		in := in
 		t.Run(argsTypeName(in.Args), func(t *testing.T) {
-			b, err := in.Encode()
+			b, err := in.Encode(Phase1RuntimeConfig)
 			if err != nil {
 				t.Fatalf("Encode: %v", err)
 			}
-			got, err := DecodeInput(b)
+			got, err := DecodeInput(b, Phase1RuntimeConfig)
 			if err != nil {
 				t.Fatalf("Decode: %v", err)
 			}
-			gotB, err := got.Encode()
+			gotB, err := got.Encode(Phase1RuntimeConfig)
 			if err != nil {
 				t.Fatalf("re-encode: %v", err)
 			}
@@ -133,7 +133,7 @@ func argsTypeName(a InputArgs) string {
 func TestInputUnknownKind(t *testing.T) {
 	b := []byte{0x08} // kind 8 is out of the 0..7 range
 	b = append(b, make([]byte, 32)...)
-	if _, err := DecodeInput(b); !errors.Is(err, ErrInvalidKind) {
+	if _, err := DecodeInput(b, Phase1RuntimeConfig); !errors.Is(err, ErrInvalidKind) {
 		t.Fatalf("got %v, want ErrInvalidKind", err)
 	}
 }
@@ -143,20 +143,20 @@ func TestInputBuyStorageZeroBytes(t *testing.T) {
 		SourceAccountBlockHash: fillHash(0x13),
 		Args:                   BuyStorageArgs{ContractID: fillHash(0x14), Bytes: 0},
 	}
-	if _, err := in.Encode(); !errors.Is(err, ErrZeroStorageBytes) {
+	if _, err := in.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrZeroStorageBytes) {
 		t.Fatalf("Encode: got %v, want ErrZeroStorageBytes", err)
 	}
 
 	valid := in
 	valid.Args = BuyStorageArgs{ContractID: fillHash(0x14), Bytes: 1}
-	b, err := valid.Encode()
+	b, err := valid.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("Encode valid: %v", err)
 	}
 	for i := len(b) - 8; i < len(b); i++ {
 		b[i] = 0
 	}
-	if _, err := DecodeInput(b); !errors.Is(err, ErrZeroStorageBytes) {
+	if _, err := DecodeInput(b, Phase1RuntimeConfig); !errors.Is(err, ErrZeroStorageBytes) {
 		t.Fatalf("DecodeInput: got %v, want ErrZeroStorageBytes", err)
 	}
 }
@@ -165,24 +165,24 @@ func TestInputTruncatedTail(t *testing.T) {
 	// DeployFinalizeArgs' tail is a single fixed-width hash, so truncating its last byte
 	// hits the fixed-width check (ErrTruncated) rather than a length-prefix overflow check.
 	in := sampleInputs()[4]
-	b, err := in.Encode()
+	b, err := in.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 	truncated := b[:len(b)-1]
-	if _, err := DecodeInput(truncated); !errors.Is(err, ErrTruncated) {
+	if _, err := DecodeInput(truncated, Phase1RuntimeConfig); !errors.Is(err, ErrTruncated) {
 		t.Fatalf("got %v, want ErrTruncated", err)
 	}
 }
 
 func TestInputTrailingBytes(t *testing.T) {
 	in := sampleInputs()[0]
-	b, err := in.Encode()
+	b, err := in.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 	b = append(b, 0x00)
-	if _, err := DecodeInput(b); !errors.Is(err, ErrTrailingBytes) {
+	if _, err := DecodeInput(b, Phase1RuntimeConfig); !errors.Is(err, ErrTrailingBytes) {
 		t.Fatalf("got %v, want ErrTrailingBytes", err)
 	}
 }
@@ -192,7 +192,7 @@ func TestInputCallL2PayloadCap(t *testing.T) {
 	args := in.Args.(CallL2Args)
 	args.Payload = make([]byte, MaxCallPayload+1)
 	in.Args = args
-	if _, err := in.Encode(); !errors.Is(err, ErrLimitExceeded) {
+	if _, err := in.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("got %v, want ErrLimitExceeded", err)
 	}
 }
@@ -203,7 +203,7 @@ func TestInputNonCanonicalAssetID(t *testing.T) {
 		args := in.Args.(CallL2Args)
 		args.DepositAsset[0] = 0x01
 		in.Args = args
-		if _, err := in.Encode(); !errors.Is(err, ErrInvalidAssetID) {
+		if _, err := in.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrInvalidAssetID) {
 			t.Fatalf("got %v, want ErrInvalidAssetID", err)
 		}
 	})
@@ -213,7 +213,7 @@ func TestInputNonCanonicalAssetID(t *testing.T) {
 		args := in.Args.(DepositArgs)
 		args.DepositAsset[0] = 0x01
 		in.Args = args
-		if _, err := in.Encode(); !errors.Is(err, ErrInvalidAssetID) {
+		if _, err := in.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrInvalidAssetID) {
 			t.Fatalf("got %v, want ErrInvalidAssetID", err)
 		}
 	})

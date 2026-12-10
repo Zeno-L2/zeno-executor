@@ -17,7 +17,7 @@ const (
 	Aborted
 	OutOfGas
 	Trapped
-	AbortTooLarge // env.abort with data_len > codec.MaxReturnData
+	AbortTooLarge // env.abort with data_len > the Engine's max_return_data
 )
 
 // Outcome is Run's deterministic result for one input. Every field is meaningful only for the
@@ -48,7 +48,7 @@ type Outcome struct {
 type abortError struct {
 	code     int32
 	data     []byte // copied revert data; nil when data_len is 0
-	tooLarge bool   // data_len > codec.MaxReturnData; code and data stay zero
+	tooLarge bool   // data_len > the Engine's max_return_data; code and data stay zero
 }
 
 func (e *abortError) Error() string { return fmt.Sprintf("engine: abort(%d)", e.code) }

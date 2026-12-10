@@ -89,6 +89,7 @@ func followerMomentum(height uint64, prev types.Hash, sends []*nom.AccountBlock)
 func newTestFollower(t *testing.T, src *followerSource, domainID uint32) *ledger.Follower {
 	t.Helper()
 	f, err := ledger.New(ledger.Config{
+		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          domainID,
 		ConfirmationDepth: 1,
 		StartHeight:       1,

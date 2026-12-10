@@ -245,13 +245,13 @@ func encodeResultUnchecked(t *testing.T, e ExecutionResult) []byte {
 	w.hash(e.PostStateRoot)
 	w.u32(uint32(len(e.StateDiff)))
 	for _, s := range e.StateDiff {
-		if err := encodeStateDiffEntry(w, s); err != nil {
+		if err := encodeStateDiffEntry(w, s, Phase1RuntimeConfig); err != nil {
 			t.Fatalf("encode state diff entry: %v", err)
 		}
 	}
 	w.u32(uint32(len(e.Events)))
 	for _, ev := range e.Events {
-		if err := encodeEventBody(w, ev); err != nil {
+		if err := encodeEventBody(w, ev, Phase1RuntimeConfig); err != nil {
 			t.Fatalf("encode event: %v", err)
 		}
 	}
@@ -274,11 +274,11 @@ func testResultAccept(t *testing.T, vec vectorRaw) {
 		t.Fatalf("vector %s: expect field is %q, want accept", vec.ID, vec.Expect)
 	}
 	encoded := mustHexBytes(t, vec.EncodedHex)
-	r, err := DecodeExecutionResult(encoded)
+	r, err := DecodeExecutionResult(encoded, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	got, err := r.Encode()
+	got, err := r.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
@@ -309,7 +309,7 @@ func testResultReject(t *testing.T, vec, base vectorRaw) {
 		t.Fatalf("vector %s: expect field is %q, want reject", vec.ID, vec.Expect)
 	}
 	baseBytes := mustHexBytes(t, base.EncodedHex)
-	b, err := DecodeExecutionResult(baseBytes)
+	b, err := DecodeExecutionResult(baseBytes, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("decode %s: %v", base.ID, err)
 	}
@@ -358,7 +358,7 @@ func testResultReject(t *testing.T, vec, base vectorRaw) {
 		if sentinel == nil {
 			t.Fatalf("%s: unmapped reject_reason %q", rej.Case, rej.RejectReason)
 		}
-		if _, err := DecodeExecutionResult(want); !errors.Is(err, sentinel) {
+		if _, err := DecodeExecutionResult(want, Phase1RuntimeConfig); !errors.Is(err, sentinel) {
 			t.Fatalf("%s: got %v, want %v", rej.Case, err, sentinel)
 		}
 	}
@@ -372,11 +372,11 @@ func testResultOutboxAccept(t *testing.T, vec vectorRaw) {
 		t.Fatalf("vector %s: expect field is %q, want accept", vec.ID, vec.Expect)
 	}
 	encoded := mustHexBytes(t, vec.EncodedHex)
-	r, err := DecodeExecutionResult(encoded)
+	r, err := DecodeExecutionResult(encoded, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	got, err := r.Encode()
+	got, err := r.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
@@ -414,7 +414,7 @@ func testResultOutboxReject(t *testing.T, vec, base vectorRaw) {
 	if sentinel != ErrLimitExceeded {
 		t.Fatalf("vector %s: reject_reason %q maps to %v, want ErrLimitExceeded", vec.ID, vec.RejectReason, sentinel)
 	}
-	b, err := DecodeExecutionResult(mustHexBytes(t, base.EncodedHex))
+	b, err := DecodeExecutionResult(mustHexBytes(t, base.EncodedHex), Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("decode %s: %v", base.ID, err)
 	}
@@ -432,7 +432,7 @@ func testResultOutboxReject(t *testing.T, vec, base vectorRaw) {
 	if got := mustHexBytes(t, vec.EncodedHex); !bytes.Equal(got, want) {
 		t.Fatalf("encoded_hex is not %s with one more contract message:\n got  %x\n want %x", base.ID, got, want)
 	}
-	if _, err := DecodeExecutionResult(want); !errors.Is(err, sentinel) {
+	if _, err := DecodeExecutionResult(want, Phase1RuntimeConfig); !errors.Is(err, sentinel) {
 		t.Fatalf("got %v, want %v", err, sentinel)
 	}
 }
@@ -564,11 +564,11 @@ func testInputRoot(t *testing.T, vec vectorRaw) {
 	elements := make([][]byte, len(vec.Inputs))
 	for i, iv := range vec.Inputs {
 		encoded := mustHexBytes(t, iv.EncodedHex)
-		in, err := DecodeInput(encoded)
+		in, err := DecodeInput(encoded, Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("input %d (%s): Decode: %v", i, iv.Kind, err)
 		}
-		gotEncoded, err := in.Encode()
+		gotEncoded, err := in.Encode(Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("input %d (%s): Encode: %v", i, iv.Kind, err)
 		}
@@ -691,7 +691,7 @@ func testBundle(t *testing.T, vec vectorRaw) {
 		t.Fatalf("expected 2 records, got %d", len(vec.Records))
 	}
 
-	rec1ER, err := DecodeExecutionResult(mustHexBytes(t, vec.Records[0].ExecutionResultHex))
+	rec1ER, err := DecodeExecutionResult(mustHexBytes(t, vec.Records[0].ExecutionResultHex), Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("record 1: DecodeExecutionResult: %v", err)
 	}
@@ -700,7 +700,7 @@ func testBundle(t *testing.T, vec vectorRaw) {
 	}
 
 	bundleBytes := mustHexBytes(t, vec.BundleHex)
-	bundleRecords, err := DecodeBundle(bundleBytes)
+	bundleRecords, err := DecodeBundle(bundleBytes, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -725,7 +725,7 @@ func testBundle(t *testing.T, vec vectorRaw) {
 		t.Fatalf("record 1 PostStateRoot mismatch: got %x, want %x", rec1ER.PostStateRoot, rec2Root)
 	}
 
-	rec2ER, err := DecodeExecutionResult(mustHexBytes(t, vec.Records[1].ExecutionResultHex))
+	rec2ER, err := DecodeExecutionResult(mustHexBytes(t, vec.Records[1].ExecutionResultHex), Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("record 2: DecodeExecutionResult: %v", err)
 	}
@@ -752,7 +752,7 @@ func testBundle(t *testing.T, vec vectorRaw) {
 	// Step 6: DecodeBundle round-trips byte-for-byte, and
 	// crypto.Hash(bundle_hex), recomputed inline, equals
 	// expected_da_hash.
-	rebuilt, err := EncodeBundle(bundleRecords)
+	rebuilt, err := EncodeBundle(bundleRecords, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("EncodeBundle: %v", err)
 	}
@@ -793,7 +793,7 @@ func testBundle2(t *testing.T, vec vectorRaw) {
 	}
 
 	bundleBytes := mustHexBytes(t, vec.BundleHex)
-	got, err := EncodeBundle(records)
+	got, err := EncodeBundle(records, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("EncodeBundle: %v", err)
 	}
@@ -801,7 +801,7 @@ func testBundle2(t *testing.T, vec vectorRaw) {
 		t.Fatalf("EncodeBundle mismatch:\n got  %x\n want %x", got, bundleBytes)
 	}
 
-	decoded, err := DecodeBundle(bundleBytes)
+	decoded, err := DecodeBundle(bundleBytes, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}

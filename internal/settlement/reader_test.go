@@ -64,8 +64,13 @@ func TestViewTypedReads(t *testing.T) {
 	}
 	for i := range exp.BatchEntries {
 		e, ok, err := v.BatchEntry(d, uint64(i))
-		if err != nil || !ok || !reflect.DeepEqual(*e, exp.BatchEntries[i]) {
+		if err != nil || !ok || e.FeeTotal.Cmp(exp.BatchEntries[i].FeeTotal) != 0 {
 			t.Fatalf("BatchEntry(%d, %d) = %+v, %v, %v; want %+v", d, i, e, ok, err, exp.BatchEntries[i])
+		}
+		got, want := *e, exp.BatchEntries[i]
+		got.FeeTotal, want.FeeTotal = nil, nil
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("BatchEntry(%d, %d) = %+v; want %+v", d, i, e, exp.BatchEntries[i])
 		}
 	}
 	n, err := v.DomainInputCounter(d)
@@ -105,7 +110,7 @@ func TestViewTypedReads(t *testing.T) {
 	if _, ok, err := v.DomainInputOrdinal(d, 0); err != nil || ok {
 		t.Fatalf("DomainInputOrdinal(%d, 0) = %v, %v; want absent", d, ok, err)
 	}
-	if cur, err := v.InputSequenceCursor(empty); err != nil || cur.NextBatchId != 0 || cur.RecordsSweptThrough != 0 || cur.DomainId != empty {
+	if cur, err := v.InputSequenceCursor(empty); err != nil || cur.NextBatchId != 0 || cur.DomainId != empty {
 		t.Fatalf("InputSequenceCursor(%d) = %+v, %v; want zero", empty, cur, err)
 	}
 	if done, err := v.OutboxProcessed(fx.ProcessedOutboxID); err != nil || !done {

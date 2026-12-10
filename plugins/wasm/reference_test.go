@@ -59,7 +59,7 @@ func refEventRoot(t *testing.T, events []codec.Event) types.Hash {
 	t.Helper()
 	elements := make([][]byte, len(events))
 	for i, e := range events {
-		b, err := e.Encode()
+		b, err := e.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("refEventRoot: Event.Encode: %v", err)
 		}
@@ -118,6 +118,13 @@ type refResult struct {
 func refDerive(t *testing.T, eff domain.Effects, acc *state.Accessor,
 	globalInputIndex, batchID uint64, preRoot, postRoot, inputHash types.Hash) refResult {
 	t.Helper()
+	return refDeriveUnder(t, codec.Phase1RuntimeConfig, eff, acc, globalInputIndex, batchID, preRoot, postRoot, inputHash)
+}
+
+// refDeriveUnder is refDerive encoding the ExecutionResult under cfg.
+func refDeriveUnder(t *testing.T, cfg codec.RuntimeConfig, eff domain.Effects, acc *state.Accessor,
+	globalInputIndex, batchID uint64, preRoot, postRoot, inputHash types.Hash) refResult {
+	t.Helper()
 
 	result := codec.ExecutionResult{
 		Version:          codec.ExecutionResultVersion,
@@ -130,7 +137,7 @@ func refDerive(t *testing.T, eff domain.Effects, acc *state.Accessor,
 		ReturnData:       eff.ReturnData,
 		ClaimedDeposit:   eff.ClaimedDeposit,
 	}
-	encodedResult, err := result.Encode()
+	encodedResult, err := result.Encode(cfg)
 	if err != nil {
 		t.Fatalf("refDerive: ExecutionResult.Encode: %v", err)
 	}

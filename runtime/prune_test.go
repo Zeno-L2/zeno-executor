@@ -106,7 +106,7 @@ var scriptDeployer = types.Address{0xD0}
 func newWasmScript(t *testing.T, scripts map[types.Hash]scripted) *wasmScript {
 	t.Helper()
 	path := t.TempDir()
-	p, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: path})
+	p, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: path, RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("wasm.New: %v", err)
 	}
@@ -119,7 +119,7 @@ func (w *wasmScript) DecodeInput(ctx domain.InputContext, payload []byte) (domai
 	if !ok {
 		return scriptDomain{}.DecodeInput(ctx, payload)
 	}
-	enc, err := codec.Input{Args: s.args}.Encode()
+	enc, err := codec.Input{Args: s.args}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +243,7 @@ func resultsByIndex(t *testing.T, cfg Config) map[uint64][]byte {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := codec.DecodeBundle(raw)
+		inputs, err := codec.DecodeBundle(raw, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -395,7 +395,7 @@ func TestRewindKeepsLiveDeploymentAfterReorg(t *testing.T) {
 	var finalizeResult *codec.ExecutionResult
 	var last uint64
 	for idx, raw := range results {
-		res, err := codec.DecodeExecutionResult(raw)
+		res, err := codec.DecodeExecutionResult(raw, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatal(err)
 		}

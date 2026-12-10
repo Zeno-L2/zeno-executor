@@ -171,7 +171,7 @@ func sortLocalStateDiffDescByDerivedKey(cid types.Hash, entries []codec.LocalSta
 // way for the decode-side rejection.
 func withdrawalPayloadBlob(t *testing.T, eff codec.ContractEffects) []byte {
 	t.Helper()
-	blob, err := eff.Encode()
+	blob, err := eff.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("withdrawalPayloadBlob: Encode: %v", err)
 	}
@@ -181,7 +181,7 @@ func withdrawalPayloadBlob(t *testing.T, eff codec.ContractEffects) []byte {
 	out = append(out, 0x00, 0x00, 0x00, 0x02)
 	out = append(out, 0xAA, 0xBB)
 	out = append(out, blob[n-36:]...)
-	if _, err := codec.DecodeContractEffects(out); !errors.Is(err, codec.ErrNonEmptyWithdrawalPayload) {
+	if _, err := codec.DecodeContractEffects(out, codec.Phase1RuntimeConfig); !errors.Is(err, codec.ErrNonEmptyWithdrawalPayload) {
 		t.Fatalf("withdrawalPayloadBlob: DecodeContractEffects err = %v, want errors.Is(..., ErrNonEmptyWithdrawalPayload)", err)
 	}
 	return out
@@ -192,12 +192,12 @@ func withdrawalPayloadBlob(t *testing.T, eff codec.ContractEffects) []byte {
 // wantErr (errors.Is). It returns edit's result.
 func corruptBlob(t *testing.T, eff codec.ContractEffects, wantErr error, edit func(blob []byte) []byte) []byte {
 	t.Helper()
-	blob, err := eff.Encode()
+	blob, err := eff.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("corruptBlob: Encode: %v", err)
 	}
 	out := edit(append([]byte(nil), blob...))
-	if _, err := codec.DecodeContractEffects(out); !errors.Is(err, wantErr) {
+	if _, err := codec.DecodeContractEffects(out, codec.Phase1RuntimeConfig); !errors.Is(err, wantErr) {
 		t.Fatalf("corruptBlob: DecodeContractEffects err = %v, want errors.Is(..., %v)", err, wantErr)
 	}
 	return out
@@ -678,7 +678,7 @@ func callVectors(t *testing.T) []vectorSpec {
 			PostStateRoot:    repeatedHash(0xEE),
 			ClaimedDeposit:   codec.U256{},
 		}
-		blob, err := er.Encode()
+		blob, err := er.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("CV-ROOTS-1: ExecutionResult.Encode: %v", err)
 		}
@@ -773,7 +773,7 @@ func callVectors(t *testing.T) []vectorSpec {
 		// exactly at MaxExecutionResult, the largest contract-only result that still passes step
 		// 8, and the appended refund (133 bytes) pushes it over. The runtime's quota entry
 		// (36 + 16 bytes) is part of that result, so k2 is shortened by it.
-		k2Len := MaxExecutionResult - 122 - 36 - codec.MaxStateValueSize - 36 - (36 + 16)
+		k2Len := int(codec.Phase1RuntimeConfig.MaxExecutionResult) - 122 - 36 - codec.MaxStateValueSize - 36 - (36 + 16)
 		blob := encodeEffects(t, codec.ContractEffects{
 			Version:          codec.ExecutionResultVersion,
 			GlobalInputIndex: idx,

@@ -35,12 +35,16 @@ type readContext struct {
 	v       *indexView
 	b       *budget
 	version state.Version
-	hi      uint64 // the batch's LastInputSeq
+	hi      uint64              // the batch's LastInputSeq
+	cfg     codec.RuntimeConfig // the domain's pinned runtimeConfig
 	proofs  []pathProof
 	seen    map[trie.Path]bool
 }
 
 var _ domain.ReadContext = (*readContext)(nil)
+
+// RuntimeConfig implements domain.ReadContext.
+func (rc *readContext) RuntimeConfig() codec.RuntimeConfig { return rc.cfg }
 
 func proofBudgetErr() error { return &rpcError{codeInvalidRequest, proofBudgetMsg} }
 
@@ -219,11 +223,11 @@ func (s *Server) readerOf(c *Chain) domain.Reader {
 
 // describe returns rd's decoded input, nil when rd is nil or cannot
 // decode it.
-func describe(rd domain.Reader, inputData []byte) any {
+func describe(rd domain.Reader, cfg codec.RuntimeConfig, inputData []byte) any {
 	if rd == nil {
 		return nil
 	}
-	d, err := rd.DescribeInput(inputData)
+	d, err := rd.DescribeInput(inputData, cfg)
 	if err != nil {
 		return nil
 	}
@@ -335,7 +339,10 @@ func (s *Server) read(params []json.RawMessage, b *budget) (any, error) {
 	if err := stateAt(r); err != nil {
 		return nil, err
 	}
-	rc := &readContext{v: v, b: b, version: r.version, hi: bv.LastInputSeq, seen: map[trie.Path]bool{}}
+	// readerOf is nil until the record is read, and the record is stored
+	// only once the config is pinned.
+	cfg, _ := c.runtimeConfig()
+	rc := &readContext{v: v, b: b, version: r.version, hi: bv.LastInputSeq, cfg: cfg, seen: map[trie.Path]bool{}}
 	out, err := vw.Read(rc, args)
 	if err != nil {
 		var re *rpcError

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -269,16 +270,50 @@ func TestOpenChainKeeps(t *testing.T) {
 	domainCfg := DomainConfig{DomainID: 1, Source: "LOCAL", ExecutorStoragePath: exec}
 
 	t.Run("settlement error", func(t *testing.T) {
-		storage, snap, s := setup(t)
+		storage := t.TempDir()
+		s := newFakeSettlement()
+		s.height = 30
+		acceptFinal(s, cs, 2)
+		a, _ := openTestChain(t, storage, exec, s)
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		closeChain(t, a)
+		snaps := cachePathsFor(storage, 1).snapshots
+		before := snapNames(t, snaps)
+		if len(before) != 1 {
+			t.Fatalf("snapshots = %v, want one", before)
+		}
+
+		s.mu.Lock()
 		s.heightErr = errors.New("node down")
+		s.mu.Unlock()
 		sink := &logSink{}
-		_, err := OpenChain(context.Background(), storage, domainCfg, s, &fakeSenders{}, sink.logf)
-		if err == nil || !strings.Contains(err.Error(), "settlement") {
-			t.Fatalf("err = %v, want a settlement error", err)
+		c, err := OpenChain(context.Background(), storage, domainCfg, s, &fakeSenders{}, sink.logf)
+		if err != nil {
+			t.Fatalf("OpenChain = %v, want a deferred boot", err)
 		}
-		if sink.count("discarding") != 0 || !exists(snap) {
-			t.Fatalf("the cache was touched:\n%s", sink.dump())
+		t.Cleanup(func() { _ = c.Close() })
+		if err := c.Poll(context.Background()); err == nil || !strings.Contains(err.Error(), "node down") {
+			t.Fatalf("Poll = %v, want the settlement error", err)
 		}
+		if _, ok := c.runtimeConfig(); ok || c.Head().Status != StatusSyncing || c.Head().Finalized != nil {
+			t.Fatalf("head = %+v pinned %v, want an unready domain", c.Head(), ok)
+		}
+		if got := snapNames(t, snaps); !slices.Equal(got, before) || sink.count("discarding") != 0 {
+			t.Fatalf("the cache was touched: %v\n%s", got, sink.dump())
+		}
+
+		s.mu.Lock()
+		s.heightErr = nil
+		s.mu.Unlock()
+		if err := c.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll after recovery: %v", err)
+		}
+		if _, ok := c.runtimeConfig(); !ok || sink.count("discarding") != 0 || sink.count("booted from the snapshot of finalized batch 2") != 1 {
+			t.Fatalf("the domain did not recover from its snapshot:\n%s", sink.dump())
+		}
+		requireTags(t, c.Head(), 4, 2, 2, StatusOK)
 	})
 
 	t.Run("settlement timeout", func(t *testing.T) {
@@ -288,7 +323,7 @@ func TestOpenChainKeeps(t *testing.T) {
 		sink := &logSink{}
 		var err error
 		finishesWithin(t, 2*time.Second, "openFinal", func() {
-			_, _, err = openFinal(context.Background(), storage, 1, hs, 20*time.Millisecond, sink.logf)
+			_, _, err = openFinal(context.Background(), storage, 1, hs, s.record, 20*time.Millisecond, sink.logf)
 		})
 		if err == nil || !strings.Contains(err.Error(), "settlement") || !errors.Is(err, errNoAnswer) {
 			t.Fatalf("err = %v, want a settlement errNoAnswer", err)
@@ -454,6 +489,92 @@ func TestChainSnapshotRule(t *testing.T) {
 		step(23, t0.Add(20*time.Minute))
 		if saves(r) != 3 || r.log.count("at batch 3") != 1 || metaIn(t, r.snaps) != 3 {
 			t.Fatalf("want a third save at batch 3:\n%s", r.log.dump())
+		}
+	})
+}
+
+func TestOpenChainPinsRuntimeConfig(t *testing.T) {
+	pristine, cs := buildA(t)
+	exec := t.TempDir()
+	copyDir(t, pristine, exec)
+
+	t.Run("visible record", func(t *testing.T) {
+		s := newFakeSettlement()
+		s.height = 10
+		c, log := openTestChain(t, t.TempDir(), exec, s)
+		cfg, ok := c.runtimeConfig()
+		if !ok || cfg != codec.Phase1RuntimeConfig {
+			t.Fatalf("runtimeConfig = %+v, %v, want the Phase 1 config", cfg, ok)
+		}
+		if log.count("serving under runtimeConfig") != 1 {
+			t.Fatalf("want one serving line:\n%s", log.dump())
+		}
+	})
+
+	t.Run("invisible record", func(t *testing.T) {
+		s := newFakeSettlement()
+		s.height = 10
+		s.record = nil
+		c, _ := openTestChain(t, t.TempDir(), exec, s)
+		if _, ok := c.runtimeConfig(); ok {
+			t.Fatal("the chain pinned a runtimeConfig with no record")
+		}
+	})
+
+	t.Run("failed read, no snapshot", func(t *testing.T) {
+		s := newFakeSettlement()
+		s.height = 10
+		s.recordErr = errors.New("record boom")
+		c, log := openTestChain(t, t.TempDir(), exec, s)
+		if _, ok := c.runtimeConfig(); ok || log.count("could not be read at boot") != 1 {
+			t.Fatalf("want an unpinned boot:\n%s", log.dump())
+		}
+		s.mu.Lock()
+		s.recordErr = nil
+		s.mu.Unlock()
+		if err := c.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		if cfg, ok := c.runtimeConfig(); !ok || cfg != codec.Phase1RuntimeConfig {
+			t.Fatalf("runtimeConfig = %+v, %v, want the Phase 1 config after the first Poll", cfg, ok)
+		}
+	})
+
+	t.Run("refused record", func(t *testing.T) {
+		s := newFakeSettlement()
+		s.height = 10
+		s.record.RuntimeConfig = make([]byte, 39)
+		c, log := openTestChain(t, t.TempDir(), exec, s)
+		if _, ok := c.runtimeConfig(); ok {
+			t.Fatal("the chain pinned a runtimeConfig that does not decode")
+		}
+		if log.count("is refused") != 1 {
+			t.Fatalf("want one refusal line:\n%s", log.dump())
+		}
+	})
+
+	t.Run("a kept snapshot reads the record once", func(t *testing.T) {
+		storage := t.TempDir()
+		s := newFakeSettlement()
+		s.height = 30
+		acceptFinal(s, cs, 2)
+		a, _ := openTestChain(t, storage, exec, s)
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		closeChain(t, a)
+		s.mu.Lock()
+		s.recordReads = 0
+		s.mu.Unlock()
+		c, log := openTestChain(t, storage, exec, s)
+		if log.count("discarding") != 0 || c.Head().Finalized == nil {
+			t.Fatalf("the snapshot was not kept:\n%s", log.dump())
+		}
+		s.mu.Lock()
+		reads := s.recordReads
+		s.mu.Unlock()
+		if reads != 1 {
+			t.Fatalf("DomainRecord reads during boot = %d, want 1", reads)
 		}
 	})
 }

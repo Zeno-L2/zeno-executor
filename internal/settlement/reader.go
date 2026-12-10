@@ -54,17 +54,17 @@ type View struct {
 	hash types.Hash // the momentum's hash
 }
 
-// At returns the view at height. It fails when the momentum does not exist or predates the
-// StateRootSpork, whose headers carry no state root.
+// At returns the view at height. It fails when the momentum does not exist, does not hash to
+// its own Hash, or predates the StateRootSpork, whose headers carry no state root.
 func (r *Reader) At(height uint64) (*View, error) {
 	ms, err := r.c.DetailedMomentumsByHeight(height, 1)
 	if err != nil {
 		return nil, err
 	}
-	if len(ms) == 0 || ms[0].Momentum == nil || ms[0].Momentum.Height != height {
-		return nil, fmt.Errorf("settlement: node returned no momentum at height %d", height)
+	m, err := checkedMomentum(ms, height)
+	if err != nil {
+		return nil, err
 	}
-	m := ms[0].Momentum
 	if m.Version < nom.StateRootMomentumVersion {
 		return nil, fmt.Errorf("settlement: StateRootSpork is not active at height %d (momentum version %d)", height, m.Version)
 	}

@@ -21,6 +21,8 @@ type HostContext struct {
 	State      domain.StateAccess
 	ContractID types.Hash
 	witnessed  map[domain.Path]struct{} // set by Run; callers leave it nil
+
+	maxReturnData uint32 // set by Run from its Engine; callers leave it zero
 }
 
 type hostContextKey struct{}
@@ -185,7 +187,7 @@ func storageRead(ctx context.Context, mod api.Module, stack []uint64) {
 
 // abortFn implements env.abort(code, data_ptr, data_len); it never returns. The charge comes
 // first, so an unaffordable data_len is OUT_OF_GAS before the size check or any memory read.
-// A data_len above codec.MaxReturnData raises the too-large abort without touching memory; a
+// A data_len above the Engine's max_return_data raises the too-large abort without touching memory; a
 // data_len of 0 never reads memory, so any data_ptr is accepted with it.
 func abortFn(ctx context.Context, mod api.Module, stack []uint64) {
 	code := api.DecodeI32(stack[0])
@@ -193,7 +195,7 @@ func abortFn(ctx context.Context, mod api.Module, stack []uint64) {
 	dataLen := api.DecodeU32(stack[2])
 
 	chargeGas(ctx, mod, module.HostCostU32(module.HostAbort, dataLen))
-	if dataLen > codec.MaxReturnData {
+	if dataLen > hostContext(ctx).maxReturnData {
 		panic(&abortError{tooLarge: true})
 	}
 	if dataLen == 0 {

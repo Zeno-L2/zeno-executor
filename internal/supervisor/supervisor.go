@@ -20,6 +20,8 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
 	"github.com/Zeno-L2/zeno-executor/internal/lease"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/settlement"
 	"github.com/Zeno-L2/zeno-executor/internal/workerproc"
 )
 
@@ -311,7 +313,7 @@ func (s *Supervisor) supervise(ctx context.Context, host *workerproc.Host, sl *s
 			s.mu.Lock()
 			sl.state = StateBackoff
 			s.mu.Unlock()
-			log.Printf("supervisor: domain %d worker ended (%s); restarting in %s", sl.w.DomainID, lastExit, wait)
+			log.Printf("supervisor: domain %d attempt ended (%s); restarting in %s", sl.w.DomainID, lastExit, wait)
 
 			t := time.NewTimer(wait)
 			select {
@@ -345,7 +347,7 @@ func (s *Supervisor) supervise(ctx context.Context, host *workerproc.Host, sl *s
 			if s.haltOnFault(sl) {
 				return
 			}
-			log.Printf("supervisor: domain %d CONFIG_ERROR: worker rejected its configuration (%s)", sl.w.DomainID, lastExit)
+			log.Printf("supervisor: domain %d CONFIG_ERROR: configuration rejected (%s)", sl.w.DomainID, lastExit)
 			return
 
 		case ActionCrashLoop:
@@ -378,12 +380,58 @@ func (s *Supervisor) haltOnFault(sl *slot) bool {
 	return true
 }
 
+// admitDomain turns the start-time read of a domain's record into the
+// runtimeConfig its worker runs under. On a non-nil error no worker
+// starts and the attempt ends with the returned RunEnd: Inconsistent
+// for a read error wrapping recovery.ErrHalted, Unavailable for any
+// other read error and for a domain not registered at d.Height, and
+// Refused for a runtimeConfig codec.DecodeRuntimeConfig rejects or
+// whose max_outbox_per_execution this build cannot hand off.
+func admitDomain(domainID uint32, d settlement.DomainAt, readErr error) (codec.RuntimeConfig, RunEnd, error) {
+	if readErr != nil {
+		err := fmt.Errorf("domain %d record at the confirmed height: %w", domainID, readErr)
+		if errors.Is(readErr, recovery.ErrHalted) {
+			return codec.RuntimeConfig{}, RunEnd{Inconsistent: true}, err
+		}
+		return codec.RuntimeConfig{}, RunEnd{Unavailable: true}, err
+	}
+	if d.Record == nil {
+		return codec.RuntimeConfig{}, RunEnd{Unavailable: true}, fmt.Errorf("domain %d is not registered at height %d", domainID, d.Height)
+	}
+	rc, err := codec.DecodeRuntimeConfig(d.Record.RuntimeConfig)
+	if err != nil {
+		return codec.RuntimeConfig{}, RunEnd{Refused: true}, fmt.Errorf("domain %d runtimeConfig at height %d is refused: %w", domainID, d.Height, err)
+	}
+	if rc.MaxOutboxPerExecution > codec.MaxOutboxPerExecution {
+		return codec.RuntimeConfig{}, RunEnd{Refused: true}, fmt.Errorf("domain %d runtimeConfig at height %d is refused: max_outbox_per_execution %d is above %d; this build bounds a batch's withdrawal hand-off at ipc.MaxHandOffWithdrawals (%d) and does not yet serve a larger max_outbox_per_execution per domain", domainID, d.Height, rc.MaxOutboxPerExecution, codec.MaxOutboxPerExecution, ipc.MaxHandOffWithdrawals)
+	}
+	return rc, RunEnd{}, nil
+}
+
 // runOnce starts and supervises one attempt at running sl's worker, to completion. shutdown is
 // true when the attempt ended because ctx was done, not because the worker exited on its own.
 func (s *Supervisor) runOnce(ctx context.Context, host *workerproc.Host, sl *slot) (end RunEnd, shutdown bool) {
 	w := sl.w
 	st := sl.st
 	limitsOn, uidsOn, _ := host.Enforcement()
+
+	// d is the domain record proven at the confirmed height for this
+	// start.
+	d, err := s.src.Anchors.Domain(w.DomainID)
+	rc, end, err := admitDomain(w.DomainID, d, err)
+	if err != nil {
+		msg := redactEndpointErr(st.rawURL, err)
+		if end.Inconsistent {
+			fault(st, fmt.Errorf("%w: %s", ErrInconsistent, msg))
+		}
+		s.mu.Lock()
+		sl.lastExit = msg
+		s.mu.Unlock()
+		return end, false
+	}
+	st.mu.Lock()
+	st.runtimeConfig = rc
+	st.mu.Unlock()
 
 	supEnd, workerEnd, err := workerproc.Socketpair()
 	var p *workerproc.Process
@@ -429,7 +477,9 @@ func (s *Supervisor) runOnce(ctx context.Context, host *workerproc.Host, sl *slo
 
 	// The write error is ignored: a worker that never gets a usable Config exits during its own
 	// validation, and its exit status classifies the run.
-	_ = ipc.WriteMessage(supEnd, s.cfg.workerConfig(w))
+	wc := s.cfg.workerConfig(w)
+	wc.RuntimeConfig = rc
+	_ = ipc.WriteMessage(supEnd, wc)
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- serve(supEnd, w, s.cfg.ExecutorAddress, s.src, st) }()

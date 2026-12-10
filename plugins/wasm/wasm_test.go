@@ -3,6 +3,7 @@ package wasm
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/crypto"
@@ -14,7 +15,7 @@ import (
 
 func newTestPlugin(t *testing.T) *Plugin {
 	t.Helper()
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -23,14 +24,59 @@ func newTestPlugin(t *testing.T) *Plugin {
 }
 
 func TestNewRejectsEmptyNetworkName(t *testing.T) {
-	if _, err := New(Config{NetworkName: "", CodeStorePath: t.TempDir()}); err == nil {
+	if _, err := New(Config{NetworkName: "", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig}); err == nil {
 		t.Fatal("New: got nil error for empty NetworkName, want an error")
 	}
 }
 
 func TestNewRejectsUnusableStorePath(t *testing.T) {
-	if _, err := New(Config{NetworkName: "testnet", CodeStorePath: ""}); err == nil {
-		t.Fatal("New: got nil error for empty CodeStorePath, want an error")
+	_, err := New(Config{NetworkName: "testnet", CodeStorePath: "", RuntimeConfig: codec.Phase1RuntimeConfig})
+	if err == nil || !strings.Contains(err.Error(), "code store: path is required") {
+		t.Fatalf("New error = %v, want one containing %q", err, "code store: path is required")
+	}
+}
+
+func TestNewRejectsZeroRuntimeConfig(t *testing.T) {
+	_, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "RuntimeConfig is required") {
+		t.Fatalf("New error = %v, want one containing %q", err, "RuntimeConfig is required")
+	}
+}
+
+func TestNewChecksMaxStateValueSize(t *testing.T) {
+	cfg := codec.Phase1RuntimeConfig
+	cfg.MaxStateValueSize = 31
+	_, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: cfg})
+	if err == nil || !strings.Contains(err.Error(), "MaxStateValueSize 31 is below 32") {
+		t.Fatalf("New error with 31 = %v, want one containing %q", err, "MaxStateValueSize 31 is below 32")
+	}
+
+	cfg.MaxStateValueSize = 32
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: cfg})
+	if err != nil {
+		t.Fatalf("New with 32: %v", err)
+	}
+	_ = p.Close()
+}
+
+func TestDecodeInputFollowsRuntimeConfig(t *testing.T) {
+	cfg := codec.Phase1RuntimeConfig
+	cfg.MaxCallPayload = 8193
+	payload, err := codec.Input{Args: codec.CallL2Args{Payload: make([]byte, 8193)}}.Encode(cfg)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: cfg})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	if _, err := p.DecodeInput(domain.InputContext{}, payload); err != nil {
+		t.Fatalf("DecodeInput under the raised bound: %v", err)
+	}
+	if _, err := newTestPlugin(t).DecodeInput(domain.InputContext{}, payload); err == nil {
+		t.Fatal("DecodeInput under the Phase 1 bound: got nil error, want one")
 	}
 }
 
@@ -38,7 +84,7 @@ func TestNewRejectsUnusableStorePath(t *testing.T) {
 // for args.
 func encodeInput(t *testing.T, args codec.InputArgs) []byte {
 	t.Helper()
-	b, err := codec.Input{SourceAccountBlockHash: types.Hash{}, Args: args}.Encode()
+	b, err := codec.Input{SourceAccountBlockHash: types.Hash{}, Args: args}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("encode input: %v", err)
 	}
@@ -171,7 +217,7 @@ func TestDecodeInputHaltsOnMissingSourceDataForKind3(t *testing.T) {
 }
 
 func TestChainIDMatchesFormulaAndIsPerNetwork(t *testing.T) {
-	p1, err := New(Config{NetworkName: "mainnet", CodeStorePath: t.TempDir()})
+	p1, err := New(Config{NetworkName: "mainnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -181,7 +227,7 @@ func TestChainIDMatchesFormulaAndIsPerNetwork(t *testing.T) {
 		t.Fatalf("chainID = %x, want %x", p1.chainID, want)
 	}
 
-	p2, err := New(Config{NetworkName: "mainnet", CodeStorePath: t.TempDir()})
+	p2, err := New(Config{NetworkName: "mainnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -190,7 +236,7 @@ func TestChainIDMatchesFormulaAndIsPerNetwork(t *testing.T) {
 		t.Fatalf("chainID is not deterministic across constructions for the same network: %x != %x", p1.chainID, p2.chainID)
 	}
 
-	p3, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+	p3, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -218,7 +264,7 @@ func TestDecodeInputHaltsOnCodeStoreWriteFailure(t *testing.T) {
 		t.Skip("root bypasses directory permissions")
 	}
 	root := t.TempDir()
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: root})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: root, RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -324,7 +370,7 @@ func TestApplyRejectsForeignInputType(t *testing.T) {
 }
 
 func TestPluginClose(t *testing.T) {
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

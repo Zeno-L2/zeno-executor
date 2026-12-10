@@ -54,6 +54,7 @@ type simTiming struct {
 type simPool struct {
 	s        *Server // logf, logInternal, endpoint, networkName, simCapsSem
 	domainID uint32
+	chain    *Chain          // the domain's chain, whose pinned runtimeConfig each launch sends
 	spec     workerproc.Spec // Path, UID, Limits; Name and Conn set per launch
 	timeout  time.Duration
 	timing   simTiming
@@ -70,6 +71,7 @@ type simulator struct {
 	conn   net.Conn      // net.FileConn of the gateway end; nil until set
 	exited chan struct{} // closed once proc.Wait returns
 	exit   workerproc.Exit
+	cfg    codec.RuntimeConfig // the runtimeConfig its Config frame carried
 }
 
 // simJob is one simulation handed to a slot.
@@ -152,6 +154,7 @@ func (s *Server) startSimulation(enf enforcer, start func(workerproc.Spec) (*wor
 		p := &simPool{
 			s:        s,
 			domainID: id,
+			chain:    c,
 			spec: workerproc.Spec{
 				Path:   s.simBinary[id],
 				UID:    uid,
@@ -223,8 +226,9 @@ func relaunchDelay(strikes int, base, max time.Duration) time.Duration {
 func (p *simPool) run(slot int) {
 	defer p.wg.Done()
 	var (
-		strikes    int
-		lastStrike time.Time
+		strikes      int
+		lastStrike   time.Time
+		waitedForPin bool
 	)
 	// strike counts one abnormal end of the slot's simulator and
 	// returns the wait before its replacement.
@@ -253,6 +257,16 @@ func (p *simPool) run(slot int) {
 	}
 
 	for {
+		if _, ok := p.chain.runtimeConfig(); !ok {
+			if !waitedForPin {
+				p.s.logf("gateway: domain %d: simulator %d waits for the gateway to read the domain record", p.domainID, slot)
+				waitedForPin = true
+			}
+			if !wait(p.timing.restartBase) {
+				return
+			}
+			continue
+		}
 		m, err := p.launch(slot)
 		if err != nil {
 			if p.ctx.Err() != nil {
@@ -310,6 +324,10 @@ func (p *simPool) run(slot int) {
 // after the process started returns m, so the deferred cleanup kills
 // and reaps it.
 func (p *simPool) launch(slot int) (m *simulator, err error) {
+	cfg, ok := p.chain.runtimeConfig()
+	if !ok {
+		return nil, fmt.Errorf("the gateway has not read domain %d's record yet", p.domainID)
+	}
 	gwEnd, wEnd, err := workerproc.Socketpair()
 	if err != nil {
 		return nil, err
@@ -338,7 +356,7 @@ func (p *simPool) launch(slot int) (m *simulator, err error) {
 	if err != nil {
 		return nil, err
 	}
-	m = &simulator{proc: proc, exited: make(chan struct{})}
+	m = &simulator{proc: proc, exited: make(chan struct{}), cfg: cfg}
 	go func() { m.exit = proc.Wait(); close(m.exited) }()
 	m.conn, err = p.fileConn(gwEnd)
 	gwEnd.Close()
@@ -349,7 +367,7 @@ func (p *simPool) launch(slot int) (m *simulator, err error) {
 
 	m.conn.SetDeadline(time.Now().Add(simStartTimeout))
 	stop := context.AfterFunc(p.ctx, func() { m.conn.SetDeadline(time.Now()) })
-	err = simipc.WriteMessage(m.conn, simipc.Config{DomainID: p.domainID, MemoryLimit: simMemoryLimit, NetworkName: p.s.networkName})
+	err = simipc.WriteMessage(m.conn, simipc.Config{DomainID: p.domainID, MemoryLimit: simMemoryLimit, NetworkName: p.s.networkName, RuntimeConfig: cfg})
 	if err != nil {
 		stop()
 		return m, err
@@ -453,8 +471,10 @@ func (p *simPool) serve(m *simulator, j *simJob) (out simOutcome, healthy bool, 
 			capsSeen = true
 			reply = p.answerCaps(j, f, deadline)
 		case simipc.Result:
-			er, err := codec.DecodeExecutionResult(f.ExecutionResult)
+			er, err := codec.DecodeExecutionResult(f.ExecutionResult, m.cfg)
 			switch {
+			case len(f.ExecutionResult) > int(m.cfg.MaxExecutionResult):
+				return broken(fmt.Errorf("the simulator's execution result is %d bytes, above the domain's max_execution_result %d", len(f.ExecutionResult), m.cfg.MaxExecutionResult))
 			case err != nil:
 				return broken(fmt.Errorf("the simulator's execution result does not decode: %w", err))
 			case er.GlobalInputIndex != j.req.GlobalInputIndex:

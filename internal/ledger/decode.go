@@ -1,7 +1,6 @@
 package ledger
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 
@@ -20,7 +19,7 @@ import (
 // a send that names another domain.
 var ErrAssignmentFault = errors.New("ledger: assignment consistency fault")
 
-// ABI argument structs for the eight input methods. The go-zenon ABI maps each argument to
+// ABI argument structs for the three input methods. The go-zenon ABI maps each argument to
 // the field named by capitalising its first letter, so the field names are load-bearing.
 type callL2Params struct {
 	DomainId       uint32
@@ -33,40 +32,6 @@ type depositParams struct {
 	DomainId       uint32
 	TargetContract types.Hash
 	PlasmaLimit    uint64
-}
-
-type deployStartParams struct {
-	DomainId     uint32
-	CodeHash     types.Hash
-	MetadataHash types.Hash
-	TotalSize    uint64
-	ChunkCount   uint32
-	Metadata     []byte
-}
-
-type deployChunkParams struct {
-	DomainId   uint32
-	CodeHash   types.Hash
-	ChunkIndex uint32
-	ChunkHash  types.Hash
-	ChunkData  []byte
-}
-
-type deployFinalizeParams struct {
-	DomainId uint32
-	CodeHash types.Hash
-}
-
-type upgradeParams struct {
-	DomainId    uint32
-	ContractId  types.Hash
-	NewCodeHash types.Hash
-}
-
-type transferOwnershipParams struct {
-	DomainId   uint32
-	ContractId types.Hash
-	NewOwner   types.Address
 }
 
 type buyStorageParams struct {
@@ -83,7 +48,7 @@ type buyStorageParams struct {
 // ToAddress and BlockType, which this function does not inspect, to the momentum content.
 //
 // Every error wraps ErrAssignmentFault, and the returned Input is then the zero value.
-func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputIndex uint64, sourceHash types.Hash) (Input, error) {
+func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputIndex uint64, sourceHash types.Hash, cfg codec.RuntimeConfig) (Input, error) {
 	fault := func(err error, format string, args ...any) (Input, error) {
 		prefix := fmt.Sprintf("%%w: send %s at momentum %d (global index %d): ", sourceHash, dm.Momentum.Height, globalInputIndex)
 		if err != nil {
@@ -104,7 +69,6 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 	var (
 		paramDomain uint32
 		args        codec.InputArgs
-		sourceData  []byte
 	)
 	unpack := func(p any) error {
 		return definition.ABISettlement.UnpackMethod(p, method.Name, b.Data)
@@ -133,42 +97,6 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 		}
 		paramDomain = p.DomainId
 		args = codec.DepositArgs{TargetContract: p.TargetContract, PlasmaLimit: p.PlasmaLimit, DepositAsset: asset, DepositAmount: amount}
-	case definition.SettlementDeployContractStartMethodName:
-		var p deployStartParams
-		if err := unpack(&p); err != nil {
-			return fault(err, "unpack %s", method.Name)
-		}
-		paramDomain = p.DomainId
-		args = codec.DeployStartArgs{CodeHash: p.CodeHash, MetadataHash: p.MetadataHash, TotalSize: p.TotalSize, ChunkCount: p.ChunkCount, Metadata: p.Metadata}
-	case definition.SettlementDeployContractChunkMethodName:
-		var p deployChunkParams
-		if err := unpack(&p); err != nil {
-			return fault(err, "unpack %s", method.Name)
-		}
-		paramDomain = p.DomainId
-		args = codec.DeployChunkArgs{CodeHash: p.CodeHash, ChunkIndex: p.ChunkIndex, ChunkHash: p.ChunkHash}
-		sourceData = bytes.Clone(p.ChunkData)
-	case definition.SettlementDeployContractFinalizeMethodName:
-		var p deployFinalizeParams
-		if err := unpack(&p); err != nil {
-			return fault(err, "unpack %s", method.Name)
-		}
-		paramDomain = p.DomainId
-		args = codec.DeployFinalizeArgs{CodeHash: p.CodeHash}
-	case definition.SettlementUpgradeContractMethodName:
-		var p upgradeParams
-		if err := unpack(&p); err != nil {
-			return fault(err, "unpack %s", method.Name)
-		}
-		paramDomain = p.DomainId
-		args = codec.UpgradeArgs{ContractID: p.ContractId, NewCodeHash: p.NewCodeHash}
-	case definition.SettlementTransferContractOwnershipMethodName:
-		var p transferOwnershipParams
-		if err := unpack(&p); err != nil {
-			return fault(err, "unpack %s", method.Name)
-		}
-		paramDomain = p.DomainId
-		args = codec.TransferOwnershipArgs{ContractID: p.ContractId, NewOwner: p.NewOwner}
 	case definition.SettlementBuyStorageMethodName:
 		var p buyStorageParams
 		if err := unpack(&p); err != nil {
@@ -183,7 +111,7 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 	if paramDomain != domainID {
 		return fault(nil, "names domain %d, not %d", paramDomain, domainID)
 	}
-	payload, err := codec.Input{SourceAccountBlockHash: sourceHash, Args: args}.Encode()
+	payload, err := codec.Input{SourceAccountBlockHash: sourceHash, Args: args}.Encode(cfg)
 	if err != nil {
 		return fault(err, "encode")
 	}
@@ -195,7 +123,6 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 			MomentumTime:     dm.Momentum.TimestampUnix,
 			MomentumHash:     dm.Momentum.Hash,
 			L1Sender:         b.Address,
-			SourceData:       sourceData,
 		},
 	}, nil
 }

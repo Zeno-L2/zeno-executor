@@ -34,7 +34,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 		return append(append(append([]byte{}, b[:i]...), ins...), b[i:]...)
 	}
 	encodedEvent := func(e codec.Event) []byte {
-		b, err := e.Encode()
+		b, err := e.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("Event.Encode: %v", err)
 		}

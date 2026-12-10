@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -71,7 +72,6 @@ func TestSettledWalk(t *testing.T) {
 	cases := []struct {
 		name    string
 		next    uint64
-		swept   uint64
 		final   []bool // finality by batch id; its length is the number of stored entries
 		wantOK  bool
 		wantIdx uint64
@@ -81,12 +81,12 @@ func TestSettledWalk(t *testing.T) {
 		{name: "0 and 1 finalized, 2 not", next: 3, final: []bool{true, true, false}, wantOK: true, wantIdx: 1},
 		{name: "1 finalized, 0 not", next: 2, final: []bool{false, true}},
 		{name: "0 finalized, 1 not, 2 finalized", next: 3, final: []bool{true, false, true}, wantOK: true, wantIdx: 0},
-		{name: "swept through 2, 2 and 3 unfinalized", next: 4, swept: 2, final: []bool{true, true, false, false}, wantOK: true, wantIdx: 1},
-		{name: "swept through 2, 2 finalized", next: 4, swept: 2, final: []bool{true, true, true, false}, wantOK: true, wantIdx: 2},
+		{name: "0 and 1 finalized, 2 and 3 not", next: 4, final: []bool{true, true, false, false}, wantOK: true, wantIdx: 1},
+		{name: "0 to 2 finalized, 3 not", next: 4, final: []bool{true, true, true, false}, wantOK: true, wantIdx: 2},
 	}
 	for _, tc := range cases {
 		f := &fakeBatches{
-			cur:     definition.InputSequenceCursor{DomainId: 1, NextBatchId: tc.next, RecordsSweptThrough: tc.swept},
+			cur:     definition.InputSequenceCursor{DomainId: 1, NextBatchId: tc.next},
 			entries: map[uint64]*definition.BatchEntry{},
 		}
 		for i, fin := range tc.final {
@@ -118,14 +118,6 @@ func TestSettledErrors(t *testing.T) {
 	}
 	if _, err := settled(missing, anchorHeight, 1); !errors.Is(err, recovery.ErrHalted) {
 		t.Fatalf("missing entry: err = %v, want ErrHalted", err)
-	}
-
-	sweptMissing := &fakeBatches{
-		cur:     definition.InputSequenceCursor{DomainId: 1, NextBatchId: 3, RecordsSweptThrough: 2},
-		entries: map[uint64]*definition.BatchEntry{2: batch(2, false)},
-	}
-	if _, err := settled(sweptMissing, anchorHeight, 1); !errors.Is(err, recovery.ErrHalted) {
-		t.Fatalf("missing swept entry: err = %v, want ErrHalted", err)
 	}
 
 	boom := errors.New("cursor read failed")
@@ -173,22 +165,54 @@ func TestAnchorSourceGolden(t *testing.T) {
 			t.Fatalf("no expected entry for batch %d", e.BatchId)
 		}
 		if e.ProtocolVersion != w.ProtocolVersion || e.FirstInputSeq != w.FirstInputSeq || e.LastInputSeq != w.LastInputSeq ||
-			e.PreStateRoot != w.PreStateRoot || e.PostStateRoot != w.PostStateRoot || e.InputRoot != w.InputRoot ||
-			e.ReceiptRoot != w.ReceiptRoot || e.EventRoot != w.EventRoot || e.OutboxRoot != w.OutboxRoot ||
+			e.PreStateRoot != w.PreStateRoot || e.PostStateRoot != w.PostStateRoot ||
+			e.ReceiptRoot != w.ReceiptRoot || e.OutboxRoot != w.OutboxRoot ||
 			e.DaHash != w.DaHash || e.DaMode != w.DaMode || !bytes.Equal(e.AssetFlowSummary, w.AssetFlowSummary) ||
 			!bytes.Equal(e.ProofData, w.ProofData) {
 			t.Fatalf("batch %d = %+v, want %+v", e.BatchId, e, w)
 		}
 	}
 
+	d, err := src.Domain(fx.DomainID)
+	if err != nil || d.Height != fx.ReadHeight || d.Record == nil {
+		t.Fatalf("Domain(%d) = %+v, %v; want the record at height %d", fx.DomainID, d, err, fx.ReadHeight)
+	}
+	if !bytes.Equal(d.Record.RuntimeConfig, fx.Expected.DomainRecord.RuntimeConfig) {
+		t.Fatalf("Domain runtimeConfig = %x, want %x", d.Record.RuntimeConfig, fx.Expected.DomainRecord.RuntimeConfig)
+	}
+	if d, err := src.Domain(fx.EmptyDomainID); err != nil || d.Record != nil {
+		t.Fatalf("Domain(%d) = %+v, %v; want no record", fx.EmptyDomainID, d, err)
+	}
+
 	srv.SetDown(true)
 	_, err = src.Settled(fx.DomainID)
 	mustPlain(t, "down", err)
+	_, err = src.Domain(fx.DomainID)
+	mustPlain(t, "Domain down", err)
 	srv.SetDown(false)
 
 	srv.TamperProof(func(p *znndtest.Proof) { p.Root[0] ^= 0x01 })
 	_, err = src.Settled(fx.DomainID)
 	mustHalt(t, "tampered root", err)
+	_, err = src.Domain(fx.DomainID)
+	mustHalt(t, "Domain tampered root", err)
+}
+
+func TestAtRejectsAHeaderThatDoesNotHashToItsHash(t *testing.T) {
+	fx, srv, r := newReader(t, 10)
+	h := fx.ReadHeight
+
+	bad := fx.DetailedMomentum(t, h)
+	bad.Momentum.StateRoot = types.Hash{0x07}
+	srv.SetMomentum(bad)
+
+	_, err := r.At(h)
+	mustPlain(t, "tampered header", err)
+	if !strings.Contains(err.Error(), "does not hash to") {
+		t.Fatalf("error %q lacks %q", err, "does not hash to")
+	}
+	_, err = NewAnchorSource(r, 10).Domain(fx.DomainID)
+	mustPlain(t, "Domain over a tampered header", err)
 }
 
 func TestAcceptedEntry(t *testing.T) {
@@ -311,9 +335,7 @@ func matchingPair() (*definition.BatchEntry, codec.BatchCommitment) {
 		LastInputSeq:     4,
 		PreStateRoot:     types.Hash{1},
 		PostStateRoot:    types.Hash{2},
-		InputRoot:        types.Hash{3},
 		ReceiptRoot:      types.Hash{4},
-		EventRoot:        types.Hash{5},
 		OutboxRoot:       types.Hash{6},
 		DaHash:           types.Hash{7},
 		DaMode:           1,
@@ -350,9 +372,7 @@ func TestEntryMatches(t *testing.T) {
 		"lastInputSeq":    func(e *definition.BatchEntry) { e.LastInputSeq++ },
 		"preStateRoot":    func(e *definition.BatchEntry) { e.PreStateRoot[0] ^= 1 },
 		"postStateRoot":   func(e *definition.BatchEntry) { e.PostStateRoot[0] ^= 1 },
-		"inputRoot":       func(e *definition.BatchEntry) { e.InputRoot[0] ^= 1 },
 		"receiptRoot":     func(e *definition.BatchEntry) { e.ReceiptRoot[0] ^= 1 },
-		"eventRoot":       func(e *definition.BatchEntry) { e.EventRoot[0] ^= 1 },
 		"outboxRoot":      func(e *definition.BatchEntry) { e.OutboxRoot[0] ^= 1 },
 		"daHash":          func(e *definition.BatchEntry) { e.DaHash[0] ^= 1 },
 		"daMode":          func(e *definition.BatchEntry) { e.DaMode++ },

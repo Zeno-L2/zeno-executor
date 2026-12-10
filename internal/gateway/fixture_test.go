@@ -99,7 +99,7 @@ func inputPayload(t *testing.T, index uint64, args codec.InputArgs) []byte {
 		}
 	}
 	in := codec.Input{SourceAccountBlockHash: hashOfIndex(index), Args: args}
-	b, err := in.Encode()
+	b, err := in.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("encode input: %v", err)
 	}
@@ -162,14 +162,15 @@ func buildFrom(t *testing.T, storage string, genesis []domain.StateDiffEntry, do
 		inputs = append(inputs, b...)
 	}
 	d, err := batch.New(batch.Config{
-		DomainID:     1,
-		ExecutorID:   types.Address{9},
-		Domain:       dom,
-		Store:        store,
-		Inputs:       &sliceSource{inputs: inputs},
-		Bundles:      bundles,
-		Receipts:     receipts,
-		FirstBatchID: 0,
+		RuntimeConfig: codec.Phase1RuntimeConfig,
+		DomainID:      1,
+		ExecutorID:    types.Address{9},
+		Domain:        dom,
+		Store:         store,
+		Inputs:        &sliceSource{inputs: inputs},
+		Bundles:       bundles,
+		Receipts:      receipts,
+		FirstBatchID:  0,
 	})
 	if err != nil {
 		t.Fatalf("batch.New: %v", err)
@@ -285,6 +286,8 @@ type fakeSettlement struct {
 	reads        map[uint64]int
 	// record is the domain record; nil makes it invisible.
 	record *definition.DomainRecord
+	// recordReads counts the DomainRecord reads.
+	recordReads int
 	// recordErr is returned by DomainRecord when set.
 	recordErr error
 	// heightErr is returned by ConfirmedHeight when set.
@@ -316,7 +319,7 @@ func newFakeSettlement() *fakeSettlement {
 		entries: make(map[uint64]definition.BatchEntry),
 		hidden:  make(map[uint64]bool),
 		reads:   make(map[uint64]int),
-		record:  &definition.DomainRecord{StfSpecHash: fixtureSTF},
+		record:  &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig.Encode()},
 	}
 }
 
@@ -342,6 +345,7 @@ func (v fakeView) InputSequenceCursor(domainID uint32) (*definition.InputSequenc
 func (v fakeView) DomainRecord(uint32) (*definition.DomainRecord, bool, error) {
 	v.f.mu.Lock()
 	defer v.f.mu.Unlock()
+	v.f.recordReads++
 	if v.f.recordErr != nil {
 		return nil, false, v.f.recordErr
 	}
@@ -407,9 +411,7 @@ func (f *fakeSettlement) accept(c codec.BatchCommitment, finalizeAt uint64) {
 		LastInputSeq:     c.LastInputSeq,
 		PreStateRoot:     c.PreStateRoot,
 		PostStateRoot:    c.PostStateRoot,
-		InputRoot:        c.InputRoot,
 		ReceiptRoot:      c.ReceiptRoot,
-		EventRoot:        c.EventRoot,
 		OutboxRoot:       c.OutboxRoot,
 		DaHash:           c.DAHash,
 		FinalizeAtHeight: finalizeAt,
@@ -482,13 +484,15 @@ func newTestChain(t *testing.T, storage string, s *fakeSettlement) *rig {
 	// The production layout, <storagePath>/<id>/snapshots, so the cache
 	// guard checks a storage path the test owns.
 	snaps := cachePathsFor(t.TempDir(), 1).snapshots
+	pin := codec.Phase1RuntimeConfig
 	c := NewChain(ChainConfig{
-		DomainID:   1,
-		Source:     NewLocalSource(storage, 1),
-		Settlement: s,
-		Final:      final,
-		Snapshots:  snaps,
-		Logf:       sink.logf,
+		DomainID:      1,
+		Source:        NewLocalSource(storage, 1),
+		Settlement:    s,
+		Final:         final,
+		Snapshots:     snaps,
+		RuntimeConfig: &pin,
+		Logf:          sink.logf,
 	})
 	return &rig{c: c, final: final, snaps: snaps, log: sink}
 }

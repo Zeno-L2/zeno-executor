@@ -22,9 +22,10 @@ type Withdrawal struct {
 // OutboxIndex) and that their Merkle root equals outboxRoot, and
 // returns every kind 1 leaf with its proof, in leaf order. Kind 0
 // leaves sit in the tree but are never returned. A batch with no kind 1
-// leaf returns nil.
-func Withdrawals(bundle []byte, outboxRoot types.Hash) ([]Withdrawal, error) {
-	records, err := codec.DecodeBundle(bundle)
+// leaf returns nil. cfg is the runtimeConfig the bundle was built
+// under.
+func Withdrawals(bundle []byte, outboxRoot types.Hash, cfg codec.RuntimeConfig) ([]Withdrawal, error) {
+	records, err := codec.DecodeBundle(bundle, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("batch: withdrawals: %w", err)
 	}
@@ -37,7 +38,7 @@ func Withdrawals(bundle []byte, outboxRoot types.Hash) ([]Withdrawal, error) {
 		prevOutbox  uint32
 	)
 	for _, rec := range records {
-		res, err := codec.DecodeExecutionResult(rec.ExecutionResult)
+		res, err := codec.DecodeExecutionResult(rec.ExecutionResult, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("batch: withdrawals: input %d: %w", rec.GlobalInputIndex, err)
 		}

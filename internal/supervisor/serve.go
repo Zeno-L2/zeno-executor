@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -82,6 +83,15 @@ type AnchorSource interface {
 	// Relay returns what the domain's relay and release sends check; q may
 	// be nil.
 	Relay(domainID uint32, q *settlement.RelayQuery) (settlement.RelayState, error)
+	// Domain returns the domain's record at the confirmed height.
+	Domain(domainID uint32) (settlement.DomainAt, error)
+}
+
+// RecordSource proves a domain's record at the momentum at height,
+// which must hash to hash. ok is false when the domain is not
+// registered there. *settlement.Reader implements it.
+type RecordSource interface {
+	DomainRecordAt(domainID uint32, height uint64, hash types.Hash) (*definition.DomainRecord, bool, error)
 }
 
 // Sources is what serve reads to answer a worker's requests. Run also reads it: it calls Ready
@@ -92,8 +102,11 @@ type Sources struct {
 	// Assignments is required once a worker sends an AssignmentRequest.
 	Assignments ledger.AssignmentSource
 	// Caps is required once a worker sends a CapRequest.
-	Caps  ledger.CapSource
-	Ready func(ctx context.Context) bool // nil: Run starts workers without waiting
+	Caps ledger.CapSource
+	// Records is required once a worker's AssignmentRequest is
+	// answered with entries.
+	Records RecordSource
+	Ready   func(ctx context.Context) bool // nil: Run starts workers without waiting
 	// Node is the node the submitter publishes through. nil: Run submits nothing and opens no
 	// submission log. New's key must be non-nil when it is set.
 	Node SendNode
@@ -115,6 +128,9 @@ type workerState struct {
 	// withdrawals is the domain's durable hand-off store; set by Run
 	// before any worker starts and never written after.
 	withdrawals *withdrawalStore
+	// runtimeConfig is the config the running worker was started
+	// with; runOnce sets it before serve starts.
+	runtimeConfig codec.RuntimeConfig
 	// verify is the retry schedule for unverified files; its settings
 	// are set by New.
 	verify verifyRetry
@@ -205,7 +221,7 @@ func serve(conn io.ReadWriter, w WorkerConfig, executor types.Address, src Sourc
 			}
 
 		case ipc.AssignmentRequest:
-			if !serveAssignment(conn, v, w, src) {
+			if !serveAssignment(conn, v, w, src, st) {
 				return nil
 			}
 
@@ -341,10 +357,15 @@ func raiseNext(st *workerState, read uint64) uint64 {
 
 // serveAssignment answers an AssignmentRequest for w's own domain. It returns false when the
 // reply write failed.
-func serveAssignment(conn io.ReadWriter, v ipc.AssignmentRequest, w WorkerConfig, src Sources) bool {
+func serveAssignment(conn io.ReadWriter, v ipc.AssignmentRequest, w WorkerConfig, src Sources, st *workerState) bool {
 	entries, err := src.Assignments.Assignment(w.DomainID, v.Height, v.Hash, v.NextOrdinal)
 	if err != nil {
 		return ipc.WriteMessage(conn, sourceError(err)) == nil
+	}
+	if len(entries) > 0 {
+		if reply, ok := checkRuntimeConfig(v, w, src, st); !ok {
+			return ipc.WriteMessage(conn, reply) == nil
+		}
 	}
 	b, err := ipc.Encode(ipc.Assignment{Entries: entries})
 	if err != nil {
@@ -353,6 +374,30 @@ func serveAssignment(conn io.ReadWriter, v ipc.AssignmentRequest, w WorkerConfig
 	}
 	_, err = conn.Write(b)
 	return err == nil
+}
+
+// checkRuntimeConfig proves the domain's record at the assignment's
+// momentum and compares its runtimeConfig with the one the worker runs
+// under. ok is false when the read failed or the two differ, and reply
+// is then the SourceError to send. A difference is also recorded as the
+// domain's consistency fault.
+func checkRuntimeConfig(v ipc.AssignmentRequest, w WorkerConfig, src Sources, st *workerState) (reply ipc.SourceError, ok bool) {
+	rec, found, err := src.Records.DomainRecordAt(w.DomainID, v.Height, v.Hash)
+	if err != nil {
+		return sourceError(err), false
+	}
+	st.mu.Lock()
+	want := st.runtimeConfig.Encode()
+	st.mu.Unlock()
+	var got []byte
+	if found {
+		got = rec.RuntimeConfig
+	}
+	if bytes.Equal(got, want) {
+		return ipc.SourceError{}, true
+	}
+	err = fault(st, fmt.Errorf("%w: domain %d runtimeConfig at height %d is %x, not %x, the one its worker runs under: the executor does not serve a domain across a runtimeConfig change", ErrInconsistent, w.DomainID, v.Height, got, want))
+	return ipc.SourceError{Kind: ipc.SourceHalted, Message: cut(err.Error())}, false
 }
 
 // serveCap answers a CapRequest for w's own domain. It returns false when the reply write

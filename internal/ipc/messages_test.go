@@ -95,6 +95,7 @@ func validTable() []msgCase {
 	wMsg, wProof := withdrawalFixture()
 	return []msgCase{
 		{"config", Supervisor, WorkerConfig{
+			RuntimeConfig:     codec.Phase1RuntimeConfig,
 			DomainID:          7,
 			ExecutorAddress:   types.Address{0x42},
 			STFSpecHash:       types.Hash{0xAA},
@@ -191,6 +192,7 @@ func TestStr16Overrun(t *testing.T) {
 	// Config with short strings, so a tampered length header for one field cannot be masked by
 	// another field's own limit check tripping first.
 	cfg := WorkerConfig{
+		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          1,
 		ExecutorAddress:   types.Address{0x01},
 		STFSpecHash:       types.Hash{0x02},
@@ -251,6 +253,7 @@ func TestStr16Overrun(t *testing.T) {
 
 func TestOverLimitStrings(t *testing.T) {
 	base := WorkerConfig{
+		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          1,
 		ExecutorAddress:   types.Address{0x01},
 		STFSpecHash:       types.Hash{0x02},
@@ -300,6 +303,7 @@ func handEncodeConfig(t *testing.T, c WorkerConfig) []byte {
 	w.str16(c.NetworkName)
 	w.str16(c.StoragePath)
 	w.u64(c.MaxPendingBatches)
+	w.raw(c.RuntimeConfig.Encode())
 	frame, err := assembleFrame(TypeConfig, w.buf, MaxFrame)
 	if err != nil {
 		t.Fatalf("assembleFrame: %v", err)
@@ -321,6 +325,7 @@ func handEncodeSourceError(t *testing.T, s SourceError) []byte {
 
 func TestConfigStringsAtLimitRoundTrip(t *testing.T) {
 	cfg := WorkerConfig{
+		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          1,
 		ExecutorAddress:   types.Address{0x01},
 		STFSpecHash:       types.Hash{0x02},
@@ -594,6 +599,31 @@ func TestEncodeMomentumOverMaxFrame(t *testing.T) {
 	}
 }
 
+func TestConfigRuntimeConfig(t *testing.T) {
+	cfg := WorkerConfig{DomainID: 1, NetworkName: "N", StoragePath: "S", RuntimeConfig: codec.Phase1RuntimeConfig}
+	cfg.RuntimeConfig.MaxCallPayload--
+
+	enc, err := Encode(cfg)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	m, err := ReadMessage(bytes.NewReader(enc), Supervisor)
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+	if got := m.(WorkerConfig).RuntimeConfig; got != cfg.RuntimeConfig {
+		t.Fatalf("RuntimeConfig = %+v, want %+v", got, cfg.RuntimeConfig)
+	}
+
+	// A frame carrying a value DecodeRuntimeConfig rejects is malformed.
+	cfg.RuntimeConfig = codec.Phase1RuntimeConfig
+	cfg.RuntimeConfig.MaxCallPayload = 0
+	frame := handEncodeConfig(t, cfg)
+	if _, err := ReadMessage(bytes.NewReader(frame), Supervisor); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("ReadMessage: err = %v, want ErrMalformed", err)
+	}
+}
+
 func TestDomainDir(t *testing.T) {
 	c := WorkerConfig{StoragePath: "/s", DomainID: 7}
 	if got, want := c.DomainDir(), "/s/7"; got != want {
@@ -635,7 +665,7 @@ func TestCursorRequestRejectsPayload(t *testing.T) {
 }
 
 func TestConfigCarriesMaxPendingBatches(t *testing.T) {
-	enc, err := Encode(WorkerConfig{DomainID: 1, NetworkName: "N", StoragePath: "S", MaxPendingBatches: 64})
+	enc, err := Encode(WorkerConfig{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, NetworkName: "N", StoragePath: "S", MaxPendingBatches: 64})
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
@@ -657,9 +687,7 @@ func acceptedEntry(id uint64, summaryLen int) *definition.BatchEntry {
 		LastInputSeq:    id*10 + 4,
 		PreStateRoot:    types.Hash{0x11, byte(id)},
 		PostStateRoot:   types.Hash{0x12, byte(id)},
-		InputRoot:       types.Hash{0x13, byte(id)},
 		ReceiptRoot:     types.Hash{0x14, byte(id)},
-		EventRoot:       types.Hash{0x15, byte(id)},
 		OutboxRoot:      types.Hash{0x16, byte(id)},
 		DaHash:          types.Hash{0x17, byte(id)},
 		DaMode:          1,
@@ -708,8 +736,8 @@ func TestAcceptedRoundTripCarriesEveryField(t *testing.T) {
 		}
 		for name, pair := range map[string][2]types.Hash{
 			"PreStateRoot": {e.PreStateRoot, w.PreStateRoot}, "PostStateRoot": {e.PostStateRoot, w.PostStateRoot},
-			"InputRoot": {e.InputRoot, w.InputRoot}, "ReceiptRoot": {e.ReceiptRoot, w.ReceiptRoot},
-			"EventRoot": {e.EventRoot, w.EventRoot}, "OutboxRoot": {e.OutboxRoot, w.OutboxRoot}, "DaHash": {e.DaHash, w.DaHash},
+			"ReceiptRoot": {e.ReceiptRoot, w.ReceiptRoot},
+			"OutboxRoot":  {e.OutboxRoot, w.OutboxRoot}, "DaHash": {e.DaHash, w.DaHash},
 		} {
 			if pair[0] != pair[1] {
 				t.Fatalf("entry %d %s = %x, want %x", i, name, pair[0], pair[1])

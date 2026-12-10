@@ -10,6 +10,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 )
 
 // rpcMaxCountSize mirrors upstream's RpcMaxCountSize (rpc/api/utils.go:14), the largest
@@ -69,6 +70,9 @@ type Config struct {
 	// lookup bound to DomainID and the momentum whose assignment emitted it, shared and memoised
 	// across that momentum's inputs. Nil leaves Ctx.Caps nil.
 	Caps CapSource
+	// RuntimeConfig is the domain's runtimeConfig, under which every
+	// input's canonical encoding is built.
+	RuntimeConfig codec.RuntimeConfig
 }
 
 // Input is one canonical input for the configured domain: the opaque payload plus the L1
@@ -142,6 +146,10 @@ func New(cfg Config) (*Follower, error) {
 	}
 	if cfg.StartHeight == 0 {
 		return nil, errors.New("ledger: Config.StartHeight must be at least 1")
+	}
+
+	if cfg.RuntimeConfig == (codec.RuntimeConfig{}) {
+		return nil, errors.New("ledger: Config.RuntimeConfig is zero")
 	}
 
 	return &Follower{
@@ -547,7 +555,7 @@ func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMoment
 		if err != nil {
 			return nil, err
 		}
-		in, err := DecodeAssignedInput(f.cfg.DomainID, sdm, e.GlobalInputIndex, e.SourceAccountBlockHash)
+		in, err := DecodeAssignedInput(f.cfg.DomainID, sdm, e.GlobalInputIndex, e.SourceAccountBlockHash, f.cfg.RuntimeConfig)
 		if err != nil {
 			return nil, err
 		}

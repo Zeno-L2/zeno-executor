@@ -34,7 +34,7 @@ func TestOpenFinalRefusesSymlinkedDomainDir(t *testing.T) {
 	if err := os.Symlink(other, filepath.Join(storage, "1")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("openFinal = %v, want a symlink refusal", err)
 	}
 	for _, f := range []string{"snapshots/a", "index/b"} {
@@ -52,7 +52,7 @@ func TestOpenFinalRefusesSymlinkedSnapshots(t *testing.T) {
 	if err := os.Symlink(other, filepath.Join(storage, "1", "snapshots")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("openFinal = %v, want a symlink refusal", err)
 	}
 	survives(t, filepath.Join(other, "keep"), "x")
@@ -88,7 +88,7 @@ func TestOpenFinalRefusesForeignOwner(t *testing.T) {
 	if err := os.Chown(filepath.Join(storage, "1", "index"), 12345, 12345); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "owned by uid") {
+	if _, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "owned by uid") {
 		t.Fatalf("openFinal = %v, want an ownership refusal", err)
 	}
 }
@@ -100,7 +100,7 @@ func TestOpenFinalRefusesSymlinkedStoragePath(t *testing.T) {
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := openFinal(context.Background(), link, 1, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, _, err := openFinal(context.Background(), link, 1, nil, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("openFinal = %v, want a symlink refusal", err)
 	}
 	survives(t, filepath.Join(real, "1", "snapshots", "a"), "x")
@@ -160,7 +160,7 @@ func TestOpenFinalRefusesExecutorMarkers(t *testing.T) {
 			snap := filepath.Join(storage, "1", "snapshots", "a")
 			mkfile(t, snap)
 			mkfile(t, filepath.Join(storage, "1", m, "x"))
-			if _, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), m) {
+			if _, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), m) {
 				t.Fatalf("openFinal = %v, want a refusal naming %s", err, m)
 			}
 			survives(t, snap, "x")
@@ -503,10 +503,10 @@ type swapView struct {
 	swap func()
 }
 
-func (v swapView) DomainRecord(id uint32) (*definition.DomainRecord, bool, error) {
-	rec, ok, err := v.fakeView.DomainRecord(id)
+func (v swapView) BatchEntry(domainID uint32, id uint64) (*definition.BatchEntry, bool, error) {
+	e, ok, err := v.fakeView.BatchEntry(domainID, id)
 	v.swap()
-	return rec, ok, err
+	return e, ok, err
 }
 
 func TestOpenFinalGuardsAgainBeforeOpeningSnapshot(t *testing.T) {
@@ -532,7 +532,7 @@ func TestOpenFinalGuardsAgainBeforeOpeningSnapshot(t *testing.T) {
 		swapped = true
 	}}
 	sink := &logSink{}
-	_, _, err := openFinal(context.Background(), storage, 1, ss, readTimeout, sink.logf)
+	_, _, err := openFinal(context.Background(), storage, 1, ss, s.record, readTimeout, sink.logf)
 	if !swapped {
 		t.Fatal("the swap never ran")
 	}
@@ -842,7 +842,7 @@ func TestOpenFinalRefusesSwappedLeaf(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			_, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog)
+			_, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog)
 			if err == nil || !strings.Contains(err.Error(), "symlink") {
 				t.Fatalf("openFinal = %v, want a symlink refusal", err)
 			}
@@ -865,7 +865,7 @@ func TestOpenFinalRefusesForeignLeaf(t *testing.T) {
 		// guardCache still sees the real uid, so the refusal comes from
 		// the descriptor check on the first leaf, <id>.
 		setEuid(t, os.Geteuid()+1)
-		_, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog)
+		_, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog)
 		if err == nil || !strings.Contains(err.Error(), "owned by uid") || !strings.Contains(err.Error(), filepath.Join(storage, "1")) {
 			t.Fatalf("openFinal = %v, want an ownership refusal naming the domain directory", err)
 		}
@@ -883,7 +883,7 @@ func TestOpenFinalRefusesForeignLeaf(t *testing.T) {
 			if err := os.Chown(dir, 12345, 12345); err != nil {
 				t.Fatal(err)
 			}
-			_, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog)
+			_, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog)
 			if err == nil || !strings.Contains(err.Error(), "owned by uid") {
 				t.Fatalf("openFinal = %v, want an ownership refusal", err)
 			}
@@ -901,7 +901,7 @@ func TestOpenFinalRefusesSymlinkedIndex(t *testing.T) {
 	if err := os.Symlink(other, filepath.Join(storage, "1", "index")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("openFinal = %v, want a symlink refusal", err)
 	}
 	survives(t, filepath.Join(other, "keep"), "x")
@@ -971,7 +971,7 @@ func TestOpenIndexRefusesExecutorTree(t *testing.T) {
 func TestOpenFinalIgnoresStateDirectory(t *testing.T) {
 	t.Run("a fresh cache has no state directory", func(t *testing.T) {
 		storage := t.TempDir()
-		store, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog)
+		store, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog)
 		if err != nil {
 			t.Fatalf("openFinal: %v", err)
 		}
@@ -990,7 +990,7 @@ func TestOpenFinalIgnoresStateDirectory(t *testing.T) {
 		if err := os.Symlink(other, filepath.Join(storage, "1", "state")); err != nil {
 			t.Fatal(err)
 		}
-		store, _, err := openFinal(context.Background(), storage, 1, nil, readTimeout, noLog)
+		store, _, err := openFinal(context.Background(), storage, 1, nil, nil, readTimeout, noLog)
 		if err != nil {
 			t.Fatalf("openFinal: %v", err)
 		}

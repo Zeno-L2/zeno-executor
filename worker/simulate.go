@@ -89,7 +89,7 @@ func simulate(ctx context.Context, r *bufio.Reader, conn io.ReadWriteCloser, new
 
 		ch := &simChannel{r: r, w: conn, values: map[domain.Path]simipc.Value{}}
 		cur = ch
-		out := runSimulation(plugin, ch, sim)
+		out := runSimulation(plugin, ch, sim, cfg.RuntimeConfig)
 		cur = nil
 		if ch.broken != nil {
 			log.Printf("channel: %v", ch.broken)
@@ -109,8 +109,8 @@ func simulate(ctx context.Context, r *bufio.Reader, conn io.ReadWriteCloser, new
 // runSimulation runs one input and returns the Result or Failed to
 // send. A broken channel is left on ch, and the returned message is
 // then not sent.
-func runSimulation(plugin domain.Domain, ch *simChannel, sim simipc.Simulate) simipc.Message {
-	in, err := codec.DecodeInput(sim.InputData)
+func runSimulation(plugin domain.Domain, ch *simChannel, sim simipc.Simulate, rc codec.RuntimeConfig) simipc.Message {
+	in, err := codec.DecodeInput(sim.InputData, rc)
 	if err != nil {
 		return simipc.Failed{Message: fmt.Sprintf("the input does not decode: %v", err)}
 	}
@@ -158,7 +158,7 @@ func runSimulation(plugin domain.Domain, ch *simChannel, sim simipc.Simulate) si
 		Outbox:           eff.OutboxMessages,
 		ReturnData:       eff.ReturnData,
 		ClaimedDeposit:   eff.ClaimedDeposit,
-	}.Encode()
+	}.Encode(rc)
 	if err != nil {
 		return simipc.Failed{Message: fmt.Sprintf("encode the execution result: %v", err)}
 	}

@@ -8,7 +8,6 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/vm/constants"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -18,6 +17,13 @@ import (
 // maxDeploysPage is the most contracts one contractsByDeployer page
 // holds.
 const maxDeploysPage = 100
+
+// maxChunkCount and maxCodeSize bound a staged deployment's chunk_count
+// and total_size, at the WASM runtime's values.
+const (
+	maxChunkCount = 18
+	maxCodeSize   = 256 << 10
+)
 
 // Views returns the views the domain serves, in order.
 func (r *Reader) Views() []domain.View {
@@ -229,11 +235,11 @@ func moduleView(rc domain.ReadContext, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if start.ChunkCount < 1 || start.ChunkCount > constants.MaxChunkCount {
-		return nil, fmt.Errorf("module %s: chunk_count %d is outside 1 to %d", h, start.ChunkCount, constants.MaxChunkCount)
+	if start.ChunkCount < 1 || start.ChunkCount > maxChunkCount {
+		return nil, fmt.Errorf("module %s: chunk_count %d is outside 1 to %d", h, start.ChunkCount, maxChunkCount)
 	}
-	if start.TotalSize < 1 || start.TotalSize > constants.MaxCodeSize {
-		return nil, fmt.Errorf("module %s: total_size %d is outside 1 to %d", h, start.TotalSize, constants.MaxCodeSize)
+	if start.TotalSize < 1 || start.TotalSize > maxCodeSize {
+		return nil, fmt.Errorf("module %s: total_size %d is outside 1 to %d", h, start.TotalSize, maxCodeSize)
 	}
 	module := make([]byte, 0, start.TotalSize)
 	for i := uint32(0); i < start.ChunkCount; i++ {
@@ -277,7 +283,7 @@ func stagedDeploy(rc domain.ReadContext, in domain.IndexedInput, codeHash types.
 	chunks = make(map[uint32]uint64)
 	found := false
 	err = rc.InputsBySender(in.Sender, in.GlobalInputIndex, func(x domain.IndexedInput) (bool, error) {
-		dec, err := codec.DecodeInput(x.InputData)
+		dec, err := codec.DecodeInput(x.InputData, rc.RuntimeConfig())
 		if err != nil {
 			return true, nil
 		}
@@ -319,7 +325,7 @@ func ownerOf(rc domain.ReadContext, contract, ownerCaller types.Hash) (types.Add
 	if !ok {
 		return types.Address{}, fmt.Errorf("owner of contract %s: no finalize or ownership transfer is indexed", contract)
 	}
-	dec, err := codec.DecodeInput(in.InputData)
+	dec, err := codec.DecodeInput(in.InputData, rc.RuntimeConfig())
 	if err != nil {
 		return types.Address{}, fmt.Errorf("owner of contract %s: input %d: %w", contract, in.GlobalInputIndex, err)
 	}

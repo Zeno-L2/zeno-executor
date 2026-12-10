@@ -57,6 +57,8 @@ type Engine struct {
 
 	compiles int // compiles since the last runtime rebuild
 
+	maxReturnData uint32 // the domain's max_return_data; set by New, never written after
+
 	// Tuning, seeded from the defaults above by New. Fields rather than bare constants so tests
 	// can exercise eviction and rebuild without building megabytes of fixtures.
 	maxCacheEntries    int
@@ -79,8 +81,9 @@ func newRuntime(ctx context.Context) (wazero.Runtime, api.Module, error) {
 }
 
 // New builds an Engine: the pinned runtime, one instantiation of the env host module, and an
-// empty cache seeded with the node-local defaults.
-func New() (*Engine, error) {
+// empty cache seeded with the node-local defaults. maxReturnData is the domain's
+// max_return_data, the longest revert data env.abort may pass.
+func New(maxReturnData uint32) (*Engine, error) {
 	rt, env, err := newRuntime(context.Background())
 	if err != nil {
 		return nil, err
@@ -90,6 +93,7 @@ func New() (*Engine, error) {
 		rt:                 rt,
 		env:                env,
 		cache:              make(map[types.Hash]cacheEntry),
+		maxReturnData:      maxReturnData,
 		maxCacheEntries:    defaultCacheEntries,
 		maxCacheBytes:      defaultCacheBytes,
 		compilesPerRebuild: defaultCompilesPerRebuild,
@@ -157,6 +161,7 @@ func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []
 	defer e.mu.Unlock()
 
 	hc.witnessed = make(map[domain.Path]struct{})
+	hc.maxReturnData = e.maxReturnData
 	ctx := withHostContext(context.Background(), hc)
 
 	budget := gasBudget

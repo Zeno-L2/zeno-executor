@@ -22,6 +22,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/types"
 
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/supervisor"
@@ -418,6 +419,10 @@ func runWithProbe(t *testing.T, marker string, keySource map[string]any, inherit
 	if !ok {
 		t.Fatalf("frame type = %T, want ipc.WorkerConfig", got)
 	}
+	wantRuntimeConfig, err := codec.DecodeRuntimeConfig(fx.Expected.DomainRecord.RuntimeConfig)
+	if err != nil {
+		t.Fatalf("DecodeRuntimeConfig: %v", err)
+	}
 	wantCfg := ipc.WorkerConfig{
 		DomainID:          1,
 		ExecutorAddress:   executorAddress,
@@ -426,6 +431,7 @@ func runWithProbe(t *testing.T, marker string, keySource map[string]any, inherit
 		NetworkName:       "test",
 		StoragePath:       storage,
 		MaxPendingBatches: 8,
+		RuntimeConfig:     wantRuntimeConfig,
 	}
 	if gotCfg != wantCfg {
 		t.Errorf("Config frame = %+v, want %+v", gotCfg, wantCfg)

@@ -30,7 +30,16 @@ type Config struct {
 	// FetchModule, when set, selects simulate mode: an in-memory code
 	// tier whose assembled-module misses call it.
 	FetchModule func(sourceCodeHash types.Hash) (module []byte, found bool, err error)
+	// RuntimeConfig is the domain's runtimeConfig. The plugin decodes
+	// inputs and effects under it and enforces its max_input_gas,
+	// max_return_data and max_execution_result. New rejects the zero
+	// value.
+	RuntimeConfig codec.RuntimeConfig
 }
+
+// minStateValueSize is the smallest max_state_value_size the plugin
+// serves: the widest leaf it writes itself, a 32-byte code-hash leaf.
+const minStateValueSize = 32
 
 // Plugin is the WASM domain.Domain implementation.
 type Plugin struct {
@@ -47,6 +56,12 @@ func New(cfg Config) (*Plugin, error) {
 	if cfg.NetworkName == "" {
 		return nil, fmt.Errorf("wasm: NetworkName is required")
 	}
+	if cfg.RuntimeConfig == (codec.RuntimeConfig{}) {
+		return nil, fmt.Errorf("wasm: RuntimeConfig is required")
+	}
+	if cfg.RuntimeConfig.MaxStateValueSize < minStateValueSize {
+		return nil, fmt.Errorf("wasm: RuntimeConfig.MaxStateValueSize %d is below %d, the widest leaf the plugin writes", cfg.RuntimeConfig.MaxStateValueSize, minStateValueSize)
+	}
 	var store codeTier
 	if cfg.FetchModule != nil {
 		if cfg.CodeStorePath != "" {
@@ -60,7 +75,7 @@ func New(cfg Config) (*Plugin, error) {
 		}
 		store = disk
 	}
-	eng, err := engine.New()
+	eng, err := engine.New(cfg.RuntimeConfig.MaxReturnData)
 	if err != nil {
 		return nil, fmt.Errorf("wasm: %w", err)
 	}
@@ -94,7 +109,7 @@ func (p *Plugin) Genesis() domain.StateInit {
 // Input{Unsupported: true} with a nil error, so Apply can emit the
 // deterministic UNSUPPORTED_OPERATION status.
 func (p *Plugin) DecodeInput(ctx domain.InputContext, payload []byte) (domain.Input, error) {
-	in, err := codec.DecodeInput(payload)
+	in, err := codec.DecodeInput(payload, p.cfg.RuntimeConfig)
 	if err != nil {
 		if errors.Is(err, codec.ErrInvalidKind) {
 			return Input{Ctx: ctx, Unsupported: true}, nil

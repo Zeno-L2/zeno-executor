@@ -54,6 +54,34 @@ type fakeAnchors struct {
 	gates    func(domainID uint32, pillarName string) (settlement.Gates, error)
 	// relay, when set, answers Relay; a nil relay reads as an idle domain.
 	relay func(domainID uint32, q *settlement.RelayQuery) (settlement.RelayState, error)
+	// domain, when set, answers Domain; a nil domain answers the
+	// Phase 1 record.
+	domain func(domainID uint32) (settlement.DomainAt, error)
+}
+
+// phase1Record is a domain record whose runtimeConfig is the Phase 1 one.
+func phase1Record() *definition.DomainRecord {
+	return &definition.DomainRecord{RuntimeConfig: codec.Phase1RuntimeConfig.Encode()}
+}
+
+func (f fakeAnchors) Domain(domainID uint32) (settlement.DomainAt, error) {
+	if f.domain == nil {
+		return settlement.DomainAt{Height: 1, Record: phase1Record()}, nil
+	}
+	return f.domain(domainID)
+}
+
+// fakeRecords serves DomainRecordAt from rec. A nil rec answers the
+// Phase 1 record.
+type fakeRecords struct {
+	rec func(domainID uint32, height uint64, hash types.Hash) (*definition.DomainRecord, bool, error)
+}
+
+func (f fakeRecords) DomainRecordAt(domainID uint32, height uint64, hash types.Hash) (*definition.DomainRecord, bool, error) {
+	if f.rec == nil {
+		return phase1Record(), true, nil
+	}
+	return f.rec(domainID, height, hash)
 }
 
 func (f fakeAnchors) Relay(domainID uint32, q *settlement.RelayQuery) (settlement.RelayState, error) {
@@ -1514,20 +1542,26 @@ func TestServeAssignment(t *testing.T) {
 		hash        types.Hash
 		nextOrdinal uint64
 	}
-	run := func(t *testing.T, reply func() ([]ledger.AssignmentEntry, error)) (*ipc.Client, *call) {
+	run := func(t *testing.T, reply func() ([]ledger.AssignmentEntry, error), records ...RecordSource) (*ipc.Client, *call) {
 		t.Helper()
 		sEnd, wEnd := newChannel(t)
 		w := WorkerConfig{DomainID: 9, STFSpecHash: types.Hash{0x01}, MemoryLimit: 1 << 30, CPULimit: 1}
 		cfg := Config{ExecutorAddress: types.Address{0x09}, NetworkName: "devnet", ConfirmationDepth: 10, StoragePath: "/var/lib/executor"}
-		if err := ipc.WriteMessage(sEnd, cfg.workerConfig(w)); err != nil {
+		wc := cfg.workerConfig(w)
+		wc.RuntimeConfig = codec.Phase1RuntimeConfig
+		if err := ipc.WriteMessage(sEnd, wc); err != nil {
 			t.Fatalf("WriteMessage config: %v", err)
 		}
 		got := new(call)
 		src := Sources{Assignments: fakeAssignments{assignment: func(d uint32, h uint64, hash types.Hash, n uint64) ([]ledger.AssignmentEntry, error) {
 			*got = call{d, h, hash, n}
 			return reply()
-		}}}
-		done := runServe(t, sEnd, w, types.Address{}, src, &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1)})
+		}}, Records: fakeRecords{}}
+		if len(records) > 0 {
+			src.Records = records[0]
+		}
+		st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1), runtimeConfig: codec.Phase1RuntimeConfig}
+		done := runServe(t, sEnd, w, types.Address{}, src, st)
 		client := ipc.NewClient(wEnd, nil)
 		if _, err := client.ReadConfig(); err != nil {
 			t.Fatalf("ReadConfig: %v", err)
@@ -1581,6 +1615,54 @@ func TestServeAssignment(t *testing.T) {
 			t.Fatalf("err = %v, want ErrHalted containing %q", err, "cannot be sent")
 		}
 	})
+
+	lowerPayload := codec.Phase1RuntimeConfig
+	lowerPayload.MaxCallPayload--
+
+	t.Run("runtimeConfig differs", func(t *testing.T) {
+		records := fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
+			return &definition.DomainRecord{RuntimeConfig: lowerPayload.Encode()}, true, nil
+		}}
+		client, _ := run(t, func() ([]ledger.AssignmentEntry, error) { return entries, nil }, records)
+		_, err := client.Assignment(9, 20, types.Hash{}, 0)
+		if !errors.Is(err, recovery.ErrHalted) || !strings.Contains(err.Error(), "runtimeConfig") {
+			t.Fatalf("err = %v, want ErrHalted containing %q", err, "runtimeConfig")
+		}
+	})
+
+	t.Run("record absent", func(t *testing.T) {
+		records := fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
+			return nil, false, nil
+		}}
+		client, _ := run(t, func() ([]ledger.AssignmentEntry, error) { return entries, nil }, records)
+		_, err := client.Assignment(9, 20, types.Hash{}, 0)
+		if !errors.Is(err, recovery.ErrHalted) || !strings.Contains(err.Error(), "runtimeConfig") {
+			t.Fatalf("err = %v, want ErrHalted containing %q", err, "runtimeConfig")
+		}
+	})
+
+	t.Run("record read fails", func(t *testing.T) {
+		records := fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
+			return nil, false, errors.New("node down")
+		}}
+		client, _ := run(t, func() ([]ledger.AssignmentEntry, error) { return entries, nil }, records)
+		_, err := client.Assignment(9, 20, types.Hash{}, 0)
+		if err == nil || errors.Is(err, recovery.ErrHalted) || errors.Is(err, ipc.ErrChannel) {
+			t.Fatalf("err = %v, want a plain error", err)
+		}
+	})
+
+	t.Run("no entries", func(t *testing.T) {
+		records := fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
+			t.Error("DomainRecordAt called for an assignment with no entries")
+			return nil, false, errors.New("unexpected")
+		}}
+		client, _ := run(t, func() ([]ledger.AssignmentEntry, error) { return nil, nil }, records)
+		out, err := client.Assignment(9, 20, types.Hash{}, 0)
+		if err != nil || len(out) != 0 {
+			t.Fatalf("Assignment = %v, %v; want no entries and no error", out, err)
+		}
+	})
 }
 
 func TestServeCap(t *testing.T) {
@@ -1597,7 +1679,9 @@ func TestServeCap(t *testing.T) {
 		sEnd, wEnd := newChannel(t)
 		w := WorkerConfig{DomainID: 9, STFSpecHash: types.Hash{0x01}, MemoryLimit: 1 << 30, CPULimit: 1}
 		cfg := Config{ExecutorAddress: types.Address{0x09}, NetworkName: "devnet", ConfirmationDepth: 10, StoragePath: "/var/lib/executor"}
-		if err := ipc.WriteMessage(sEnd, cfg.workerConfig(w)); err != nil {
+		wc := cfg.workerConfig(w)
+		wc.RuntimeConfig = codec.Phase1RuntimeConfig
+		if err := ipc.WriteMessage(sEnd, wc); err != nil {
 			t.Fatalf("WriteMessage config: %v", err)
 		}
 		got := new([]call)
@@ -1655,6 +1739,7 @@ func TestServeAgainstRealClient(t *testing.T) {
 	cfg := Config{ExecutorAddress: executor, NetworkName: "devnet", ConfirmationDepth: 10, StoragePath: "/var/lib/executor"}
 	w := WorkerConfig{DomainID: 1, STFSpecHash: types.Hash{0x01}, MemoryLimit: 1 << 30, CPULimit: 1}
 	wireCfg := cfg.workerConfig(w)
+	wireCfg.RuntimeConfig = codec.Phase1RuntimeConfig
 	if err := ipc.WriteMessage(sEnd, wireCfg); err != nil {
 		t.Fatalf("WriteMessage config: %v", err)
 	}

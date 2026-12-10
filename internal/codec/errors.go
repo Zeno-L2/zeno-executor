@@ -15,7 +15,7 @@ var (
 	// ErrOverflow is returned when a length or count prefix exceeds the remaining bytes.
 	ErrOverflow = errors.New("codec: length or count exceeds remaining bytes")
 	// ErrLimitExceeded is returned when a list or field exceeds one of
-	// the Max* limits.
+	// the Max* limits or a RuntimeConfig bound.
 	ErrLimitExceeded = errors.New("codec: limit exceeded")
 	// ErrNotSorted is returned when a list required to be ascending is not.
 	ErrNotSorted = errors.New("codec: not sorted")
@@ -47,9 +47,13 @@ var (
 	// ErrIndexMismatch is returned when an event or outbox message's input_index disagrees
 	// with the enclosing blob's globalInputIndex.
 	ErrIndexMismatch = errors.New("codec: index mismatch")
-	// ErrReservedLength is returned for a state value length in [MaxStateValueSize+1,
-	// 0xFFFFFFFE], which is neither a valid length nor the deletion sentinel.
+	// ErrReservedLength is returned for a state value length above the
+	// RuntimeConfig's MaxStateValueSize and below 0xFFFFFFFF, which is
+	// neither a valid length nor the deletion sentinel.
 	ErrReservedLength = errors.New("codec: reserved length")
+	// ErrRuntimeConfigOutOfBounds is returned when a decoded
+	// RuntimeConfig fails a bound Settlement applies at RegisterDomain.
+	ErrRuntimeConfigOutOfBounds = errors.New("codec: runtime config out of bounds")
 	// ErrRootsPresent is returned when bytes claiming to be a ContractEffects blob also parse
 	// as a 9-field ExecutionResult (i.e. carry preStateRoot/postStateRoot).
 	ErrRootsPresent = errors.New("codec: roots present")

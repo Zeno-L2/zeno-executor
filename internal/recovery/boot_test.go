@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -189,8 +190,9 @@ func TestBootAcceptsZeroRootAtNonzeroSeq(t *testing.T) {
 
 func TestBootRejectsAnotherIdentity(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
-		"executorId": func(c *Config) { c.ExecutorID = "someone-else" },
-		"domainId":   func(c *Config) { c.DomainID++ },
+		"executorId":    func(c *Config) { c.ExecutorID = "someone-else" },
+		"domainId":      func(c *Config) { c.DomainID++ },
+		"runtimeConfig": func(c *Config) { c.RuntimeConfig.MaxCallPayload-- },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := buildTree(t, 4, 2)
@@ -200,7 +202,7 @@ func TestBootRejectsAnotherIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			seeded := []byte(fmt.Sprintf(`{"executorId":%q,"domainId":%d}`, cfg.ExecutorID, cfg.DomainID))
+			seeded := []byte(fmt.Sprintf(`{"executorId":%q,"domainId":%d,"runtimeConfig":%q}`, cfg.ExecutorID, cfg.DomainID, hex.EncodeToString(cfg.RuntimeConfig.Encode())))
 			if bytes.Equal(created, seeded) {
 				t.Fatalf("seeded meta.json %q matches what boot writes; the write-once check would prove nothing", seeded)
 			}
@@ -219,6 +221,20 @@ func TestBootRejectsAnotherIdentity(t *testing.T) {
 	}
 }
 
+func TestBootRejectsATreeWithoutRuntimeConfig(t *testing.T) {
+	cfg := buildTree(t, 4, 2)
+	cfg.Momenta = newChainSource(6, 0)
+	mustBoot(t, cfg)
+	seeded := []byte(fmt.Sprintf(`{"executorId":%q,"domainId":%d}`, cfg.ExecutorID, cfg.DomainID))
+	if err := os.WriteFile(cfg.Layout.Meta, seeded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := mustHalt(t, cfg)
+	if !strings.Contains(err.Error(), "records no runtimeConfig") || !strings.Contains(err.Error(), cfg.Layout.Root) {
+		t.Fatalf("Boot error = %v, want the missing-runtimeConfig refusal naming %s", err, cfg.Layout.Root)
+	}
+}
+
 func TestBootWritesOnlyTheStorageIdentity(t *testing.T) {
 	cfg := buildTree(t, 4, 2)
 	cfg.Momenta = newChainSource(6, 0)
@@ -231,7 +247,7 @@ func TestBootWritesOnlyTheStorageIdentity(t *testing.T) {
 	if err := json.Unmarshal(raw, &keys); err != nil {
 		t.Fatalf("meta.json %q: %v", raw, err)
 	}
-	want := map[string]any{"domainId": float64(cfg.DomainID), "executorId": cfg.ExecutorID}
+	want := map[string]any{"domainId": float64(cfg.DomainID), "executorId": cfg.ExecutorID, "runtimeConfig": hex.EncodeToString(cfg.RuntimeConfig.Encode())}
 	if !reflect.DeepEqual(keys, want) {
 		t.Fatalf("meta.json holds %v, want exactly %v", keys, want)
 	}

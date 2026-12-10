@@ -20,17 +20,14 @@ import (
 
 type decodeVectorFile struct {
 	Vectors []struct {
-		ID                string `json:"id"`
-		ExpectedInputRoot string `json:"expected_input_root"`
-		Inputs            []struct {
+		ID     string `json:"id"`
+		Inputs []struct {
 			EncodedHex string `json:"encoded_hex"`
 		} `json:"inputs"`
 	} `json:"vectors"`
 }
 
-var chunkBytes = []byte("chunk-bytes")
-
-func loadInputRootVector(t *testing.T) (leaves [][]byte, root string) {
+func loadInputRootVector(t *testing.T) (leaves [][]byte) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "codec", "testdata", "serialization-conformance-v1.json"))
 	if err != nil {
@@ -51,10 +48,10 @@ func loadInputRootVector(t *testing.T) (leaves [][]byte, root string) {
 			}
 			leaves = append(leaves, b)
 		}
-		return leaves, v.ExpectedInputRoot
+		return leaves
 	}
 	t.Fatalf("vector CV-INPUTROOT-1 not found")
-	return nil, ""
+	return nil
 }
 
 func pack(t *testing.T, method string, args ...any) []byte {
@@ -96,18 +93,6 @@ func sendFor(t *testing.T, i int, in codec.Input) *nom.AccountBlock {
 		b.TokenStandard = zts
 		b.Amount = new(big.Int).SetBytes(a.DepositAmount[:])
 		b.Data = pack(t, definition.SettlementDepositMethodName, uint32(1), a.TargetContract, a.PlasmaLimit)
-	case codec.DeployStartArgs:
-		b.Data = pack(t, definition.SettlementDeployContractStartMethodName, uint32(1), a.CodeHash, a.MetadataHash, a.TotalSize, a.ChunkCount, a.Metadata)
-	case codec.DeployChunkArgs:
-		b.Data = pack(t, definition.SettlementDeployContractChunkMethodName, uint32(1), a.CodeHash, a.ChunkIndex, a.ChunkHash, chunkBytes)
-	case codec.DeployFinalizeArgs:
-		b.Amount = big.NewInt(5)
-		b.Data = pack(t, definition.SettlementDeployContractFinalizeMethodName, uint32(1), a.CodeHash)
-	case codec.UpgradeArgs:
-		b.Amount = big.NewInt(5)
-		b.Data = pack(t, definition.SettlementUpgradeContractMethodName, uint32(1), a.ContractID, a.NewCodeHash)
-	case codec.TransferOwnershipArgs:
-		b.Data = pack(t, definition.SettlementTransferContractOwnershipMethodName, uint32(1), a.ContractID, a.NewOwner)
 	case codec.BuyStorageArgs:
 		b.Amount = big.NewInt(5)
 		b.Data = pack(t, definition.SettlementBuyStorageMethodName, uint32(1), a.ContractID, a.Bytes)
@@ -118,28 +103,46 @@ func sendFor(t *testing.T, i int, in codec.Input) *nom.AccountBlock {
 }
 
 func TestDecodeAssignedInputVectors(t *testing.T) {
-	leaves, root := loadInputRootVector(t)
+	leaves := loadInputRootVector(t)
 	if len(leaves) < 8 {
 		t.Fatalf("vector has %d leaves, want at least 8", len(leaves))
 	}
 
-	// First pass: build every send and the momentum that holds them all.
+	// The momentum holds only the kinds Settlement admits as inputs:
+	// CallL2, Deposit and BuyStorage.
+	served := func(in codec.Input) bool {
+		switch in.Args.(type) {
+		case codec.CallL2Args, codec.DepositArgs, codec.BuyStorageArgs:
+			return true
+		}
+		return false
+	}
+
+	// First pass: build every served send and the momentum that holds
+	// them all.
 	inputs := make([]codec.Input, len(leaves))
-	sends := make([]*nom.AccountBlock, len(leaves))
+	var sends []*nom.AccountBlock
 	for i, leaf := range leaves {
-		in, err := codec.DecodeInput(leaf)
+		in, err := codec.DecodeInput(leaf, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("leaf %d: decode: %v", i, err)
 		}
 		inputs[i] = in
-		sends[i] = sendFor(t, i, in)
+		if served(in) {
+			sends = append(sends, sendFor(t, i, in))
+		}
+	}
+	if len(sends) != 3 {
+		t.Fatalf("vector has %d served leaves, want 3", len(sends))
 	}
 	dm := newMomentum(7, types.Hash{}, sends)
 
-	// Second pass: decode each leaf from that momentum.
-	payloads := make([][]byte, len(leaves))
+	// Second pass: decode each served leaf from that momentum.
 	for i, in := range inputs {
-		got, err := DecodeAssignedInput(1, dm, 100+uint64(i), in.SourceAccountBlockHash)
+		if !served(in) {
+			continue
+		}
+		got, err := DecodeAssignedInput(1, dm, 100+uint64(i), in.SourceAccountBlockHash, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("leaf %d: %v", i, err)
 		}
@@ -153,16 +156,9 @@ func TestDecodeAssignedInputVectors(t *testing.T) {
 			MomentumHash:     momHash(7),
 			L1Sender:         testAddr(byte(0x40 + i)),
 		}
-		if in.Args.Kind() == codec.DeployChunk {
-			want.SourceData = chunkBytes
-		}
 		if !reflect.DeepEqual(got.Ctx, want) {
 			t.Fatalf("leaf %d: ctx %+v, want %+v", i, got.Ctx, want)
 		}
-		payloads[i] = got.Payload
-	}
-	if got := codec.MerkleRoot(payloads); hex.EncodeToString(got[:]) != root {
-		t.Fatalf("input root %x, want %s", got, root)
 	}
 }
 
@@ -179,13 +175,13 @@ func TestDecodeAssignedInputZeroValueCallL2(t *testing.T) {
 		Data:          pack(t, definition.SettlementCallL2MethodName, uint32(1), target, uint64(9), []byte("p")),
 	}
 	dm := newMomentum(3, types.Hash{}, []*nom.AccountBlock{b})
-	got, err := DecodeAssignedInput(1, dm, 0, b.Hash)
+	got, err := DecodeAssignedInput(1, dm, 0, b.Hash, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want, err := codec.Input{SourceAccountBlockHash: b.Hash, Args: codec.CallL2Args{
 		TargetContract: target, PlasmaLimit: 9, DepositAsset: codec.AssetID{}, DepositAmount: codec.U256{}, Payload: []byte("p"),
-	}}.Encode()
+	}}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,6 +233,7 @@ func TestDecodeAssignedInputFaults(t *testing.T) {
 		{"non-input method", withData(submit)},
 		{"selector only", withData(callL2[:4])},
 		{"truncated arguments", withData(callL2[:len(callL2)-32])},
+		{"chunked input finalize", withData(pack(t, definition.SettlementChunkedInputFinalizeMethodName, uint32(1), testHash(0x08)))},
 		{"other domain", withData(pack(t, definition.SettlementDepositMethodName, uint32(2), target, uint64(9)))},
 	}
 	for _, tc := range cases {
@@ -244,7 +241,7 @@ func TestDecodeAssignedInputFaults(t *testing.T) {
 			b := mk(nil)
 			b.Amount = big.NewInt(1)
 			dm := tc.build(b)
-			got, err := DecodeAssignedInput(1, dm, 5, b.Hash)
+			got, err := DecodeAssignedInput(1, dm, 5, b.Hash, codec.Phase1RuntimeConfig)
 			if !errors.Is(err, ErrAssignmentFault) {
 				t.Fatalf("err = %v, want ErrAssignmentFault", err)
 			}

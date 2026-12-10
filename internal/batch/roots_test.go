@@ -136,7 +136,7 @@ func encodeEvents(t *testing.T, events []codec.Event) [][]byte {
 	t.Helper()
 	out := make([][]byte, len(events))
 	for i, e := range events {
-		b, err := e.Encode()
+		b, err := e.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("encode event %d: %v", i, err)
 		}

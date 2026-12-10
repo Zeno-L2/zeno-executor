@@ -46,6 +46,10 @@ type Config struct {
 	// implements. It tags every snapshot, and a snapshot tagged with
 	// another value is never loaded.
 	STFSpecHash types.Hash
+	// RuntimeConfig is the domain's runtimeConfig, proven by the
+	// supervisor at this worker's start. Every artifact this worker
+	// reads or writes is encoded under it.
+	RuntimeConfig codec.RuntimeConfig
 	// ConfirmationDepth is how many momenta behind the frontier are
 	// treated as confirmed. It has no default: every configuration
 	// field is required and validated, and the depth is the parameter
@@ -117,6 +121,9 @@ func (c Config) validate() error {
 	}
 	if c.STFSpecHash.IsZero() {
 		return fmt.Errorf("%w: stfSpecHash is required", ErrConfig)
+	}
+	if c.RuntimeConfig == (codec.RuntimeConfig{}) {
+		return fmt.Errorf("%w: runtimeConfig is required", ErrConfig)
 	}
 	if c.ConfirmationDepth < 1 || c.ConfirmationDepth > recovery.MaxConfirmationDepth {
 		return fmt.Errorf("%w: confirmationDepth %d is outside [1, %d] (recovery.MaxConfirmationDepth)", ErrConfig, c.ConfirmationDepth, recovery.MaxConfirmationDepth)
@@ -217,6 +224,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 		DomainID:          r.cfg.DomainID,
 		ExecutorID:        r.cfg.ExecutorID,
 		STFSpecHash:       r.cfg.STFSpecHash,
+		RuntimeConfig:     r.cfg.RuntimeConfig,
 		ConfirmationDepth: r.cfg.ConfirmationDepth,
 		Domain:            d,
 		Momenta:           r.cfg.Momenta,

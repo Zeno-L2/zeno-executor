@@ -205,7 +205,7 @@ func pipeSim(t *testing.T) (*simulator, net.Conn) {
 	t.Cleanup(func() { gw.Close(); sim.Close() })
 	exited := make(chan struct{})
 	close(exited)
-	return &simulator{conn: gw, exited: exited}, sim
+	return &simulator{conn: gw, exited: exited, cfg: codec.Phase1RuntimeConfig}, sim
 }
 
 // fakeEnforcer stands in for a host; it touches no cgroup.
@@ -592,7 +592,7 @@ func TestSimulateInputs(t *testing.T) {
 	startSims(t, r.srv, bin, SimulationConfig{MaxConcurrent: 1}, nil)
 	pathArg := func(p trie.Path) string { return "read:" + pathHex(p) }
 
-	echoWant, err := codec.Input{Args: codec.CallL2Args{TargetContract: simTarget, PlasmaLimit: 1000, Payload: []byte{}}}.Encode()
+	echoWant, err := codec.Input{Args: codec.CallL2Args{TargetContract: simTarget, PlasmaLimit: 1000, Payload: []byte{}}}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +624,7 @@ func TestSimulateInputs(t *testing.T) {
 	}
 
 	dep := fmt.Sprintf(`{"kind":"Deposit","sender":"%s","targetContract":"%s","deposit":{"asset":"%s","amount":"5"},"plasmaLimit":77}`, simSender, simTarget, types.Hash(fixtureAsset))
-	depWant, err := codec.Input{Args: codec.DepositArgs{TargetContract: simTarget, PlasmaLimit: 77, DepositAsset: fixtureAsset, DepositAmount: codec.U256{31: 5}}}.Encode()
+	depWant, err := codec.Input{Args: codec.DepositArgs{TargetContract: simTarget, PlasmaLimit: 77, DepositAsset: fixtureAsset, DepositAmount: codec.U256{31: 5}}}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -953,7 +953,7 @@ func TestSimulateCaps(t *testing.T) {
 // simRequest is a Simulate whose input is an echo.
 func simRequest(t *testing.T) simipc.Simulate {
 	t.Helper()
-	data, err := codec.Input{Args: codec.CallL2Args{TargetContract: simTarget, PlasmaLimit: 1, Payload: []byte{}}}.Encode()
+	data, err := codec.Input{Args: codec.CallL2Args{TargetContract: simTarget, PlasmaLimit: 1, Payload: []byte{}}}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -965,7 +965,7 @@ func simRequest(t *testing.T) simipc.Simulate {
 func pipePool(t *testing.T, timeout time.Duration) (*simPool, *logSink) {
 	t.Helper()
 	srv, sink, _ := newTestServer(t, nil, genesisChain(t))
-	return &simPool{s: srv, domainID: 1, timeout: timeout, ctx: context.Background()}, sink
+	return &simPool{s: srv, domainID: 1, chain: srv.chains[1], timeout: timeout, ctx: context.Background()}, sink
 }
 
 type serveResult struct {
@@ -1113,7 +1113,7 @@ func TestSimulateLaunchCleanup(t *testing.T) {
 		srv, _, _ := newTestServer(t, nil, genesisChain(t))
 		rec := &simRecorder{}
 		p := &simPool{
-			s: srv, domainID: 1, spec: workerproc.Spec{Path: bin}, timeout: time.Second, start: rec.start,
+			s: srv, domainID: 1, chain: srv.chains[1], spec: workerproc.Spec{Path: bin}, timeout: time.Second, start: rec.start,
 			fileConn: func(*os.File) (net.Conn, error) { return nil, errors.New("fileConn refused") },
 			jobs:     make(chan *simJob), ctx: context.Background(),
 		}
@@ -1143,7 +1143,7 @@ func TestSimulateLaunchCleanup(t *testing.T) {
 		srv, _, _ := newTestServer(t, nil, genesisChain(t))
 		rec := &simRecorder{}
 		p := &simPool{
-			s: srv, domainID: 1, spec: workerproc.Spec{Path: bin}, timeout: time.Second, start: rec.start,
+			s: srv, domainID: 1, chain: srv.chains[1], spec: workerproc.Spec{Path: bin}, timeout: time.Second, start: rec.start,
 			fileConn: func(*os.File) (net.Conn, error) { panic("fileConn exploded") },
 			jobs:     make(chan *simJob), ctx: context.Background(),
 		}
@@ -1485,7 +1485,7 @@ func TestSimulateHostileReads(t *testing.T) {
 	}
 	answered := func(i int) bool { return i <= simipc.MaxStateReads }
 	resultAt := func(t *testing.T, index uint64) simipc.Message {
-		data, err := codec.ExecutionResult{Version: codec.ExecutionResultVersion, GlobalInputIndex: index}.Encode()
+		data, err := codec.ExecutionResult{Version: codec.ExecutionResultVersion, GlobalInputIndex: index}.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1603,7 +1603,7 @@ func TestSimulateEqualsBatch(t *testing.T) {
 	execMod = bytes.ReplaceAll(execMod, index, binary.BigEndian.AppendUint64(nil, 11))
 	execMod = bytes.ReplaceAll(execMod, contract, c1[:])
 
-	plugin, err := wasm.New(wasm.Config{NetworkName: "test", CodeStorePath: t.TempDir()})
+	plugin, err := wasm.New(wasm.Config{NetworkName: "test", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("wasm.New: %v", err)
 	}
@@ -1614,7 +1614,7 @@ func TestSimulateEqualsBatch(t *testing.T) {
 	var g uint64
 	add := func(b int, sender types.Address, args codec.InputArgs, chunk []byte) {
 		g++
-		data, err := codec.Input{SourceAccountBlockHash: hashOfIndex(g), Args: args}.Encode()
+		data, err := codec.Input{SourceAccountBlockHash: hashOfIndex(g), Args: args}.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1671,11 +1671,11 @@ func TestSimulateEqualsBatch(t *testing.T) {
 			t.Fatalf("batch %d sidecar: %d receipts, err %v", k, len(receipts), err)
 		}
 		rc := receipts[0]
-		records, err := codec.DecodeBundle(readFile(t, recovery.BundlePath(l.Bundles, cs[k].DAHash)))
+		records, err := codec.DecodeBundle(readFile(t, recovery.BundlePath(l.Bundles, cs[k].DAHash)), codec.Phase1RuntimeConfig)
 		if err != nil || len(records) != 1 {
 			t.Fatalf("batch %d bundle: %d records, err %v", k, len(records), err)
 		}
-		want, err := codec.DecodeExecutionResult(records[0].ExecutionResult)
+		want, err := codec.DecodeExecutionResult(records[0].ExecutionResult, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1774,5 +1774,140 @@ func BenchmarkSimulateProve(b *testing.B) {
 				v.Prove(c.paths[i%len(c.paths)])
 			}
 		})
+	}
+}
+
+// pinTo replaces the runtimeConfig the chain has pinned.
+func pinTo(c *Chain, cfg codec.RuntimeConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pinned = &cfg
+}
+
+func TestSimulateDomainMaxInputGas(t *testing.T) {
+	bin := simBinaries(t)
+	r := simChain(t)
+	cfg := codec.Phase1RuntimeConfig
+	cfg.MaxInputGas = 500
+	pinTo(r.r.c, cfg)
+	startSims(t, r.srv, bin, SimulationConfig{MaxGas: 1000, MaxConcurrent: 1}, nil)
+	requireSimErr(t, r.srv, simCallJSON("", 501), "plasmaLimit 501 exceeds the domain's max_input_gas 500")
+	requireSimErr(t, r.srv, simCallJSON("", 1001), "plasmaLimit 1001 exceeds simulation.maxGas 1000")
+	if out := simulateOK(t, r.srv, simCallJSON("", 500), ""); out.Status != "SUCCESS" {
+		t.Fatalf("plasmaLimit 500: status = %s", out.Status)
+	}
+}
+
+func TestSimulateDomainMaxCallPayload(t *testing.T) {
+	bin := simBinaries(t)
+	payload := strings.Repeat("a", 8193)
+	t.Run("Phase 1 pin refuses", func(t *testing.T) {
+		r := simChain(t)
+		startSims(t, r.srv, bin, SimulationConfig{MaxConcurrent: 1}, nil)
+		requireRPCErr(t, r.srv, "zeno_simulate", simParams(simCallJSON(payload, 1), ""), -32602, "invalid params: input.payload must be hex of at most 8192 bytes")
+	})
+	t.Run("a wider pin accepts", func(t *testing.T) {
+		r := simChain(t)
+		cfg := codec.Phase1RuntimeConfig
+		cfg.MaxCallPayload = 8193
+		pinTo(r.r.c, cfg)
+		startSims(t, r.srv, bin, SimulationConfig{MaxConcurrent: 1}, nil)
+		if out := simulateOK(t, r.srv, simCallJSON(payload, 1), ""); out.Status != "SUCCESS" {
+			t.Fatalf("status = %s", out.Status)
+		}
+	})
+}
+
+func TestSimulateResultBound(t *testing.T) {
+	cfg := codec.Phase1RuntimeConfig
+	cfg.MaxExecutionResult = 4096
+	// resultOf returns a Result whose state-diff value makes the
+	// encoding n bytes, encoded under the Phase 1 config so a size above
+	// cfg.MaxExecutionResult still encodes.
+	resultOf := func(t *testing.T, n int) simipc.Message {
+		t.Helper()
+		er := func(size int) []byte {
+			data, err := codec.ExecutionResult{
+				Version: codec.ExecutionResultVersion, GlobalInputIndex: 9,
+				StateDiff: []codec.StateDiffEntry{{Value: make([]byte, size)}},
+			}.Encode(codec.Phase1RuntimeConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		data := er(n - len(er(0)))
+		if len(data) != n {
+			t.Fatalf("encoded %d bytes, want %d", len(data), n)
+		}
+		return simipc.Result{ExecutionResult: data}
+	}
+	run := func(t *testing.T, n int) (serveResult, *logSink) {
+		p, sink := pipePool(t, 30*time.Second)
+		m, end := pipeSim(t)
+		m.cfg = cfg
+		j := &simJob{req: simRequest(t), done: make(chan simOutcome, 1)}
+		res := serveAsync(p, m, j)
+		if _, err := simipc.ReadFromGateway(end); err != nil {
+			t.Fatal(err)
+		}
+		if err := simipc.WriteMessage(end, resultOf(t, n)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-res:
+			return got, sink
+		case <-time.After(10 * time.Second):
+			t.Fatal("serve did not return")
+			return serveResult{}, nil
+		}
+	}
+	t.Run("a result at the bound is served", func(t *testing.T) {
+		got, _ := run(t, 4096)
+		if !got.healthy || got.out.err != nil || got.cause != nil {
+			t.Fatalf("serve = %+v", got)
+		}
+	})
+	t.Run("a result one byte over replaces the simulator", func(t *testing.T) {
+		got, _ := run(t, 4097)
+		if got.healthy || got.cause == nil || !strings.Contains(got.cause.Error(), "above the domain's max_execution_result") {
+			t.Fatalf("serve = %+v", got)
+		}
+	})
+}
+
+func TestSimulateUnpinnedDomain(t *testing.T) {
+	bin := simBinaries(t)
+	r := simChain(t)
+	r.r.c.mu.Lock()
+	r.r.c.pinned = nil
+	r.r.c.mu.Unlock()
+	rec := startSims(t, r.srv, bin, SimulationConfig{MaxConcurrent: 1}, func(s *Server) { s.simTiming.restartBase = 10 * time.Millisecond })
+	const waitLine = "waits for the gateway to read the domain record"
+	eventually(t, 5*time.Second, "the wait line", func() bool { return r.sink.count(waitLine) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	if n := rec.tried(); n != 0 {
+		t.Fatalf("%d start attempts while unpinned", n)
+	}
+	if n := r.sink.count(waitLine); n != 1 {
+		t.Fatalf("%d wait lines, want 1", n)
+	}
+	if n := r.sink.count("did not start"); n != 0 {
+		t.Fatalf("%d launch failures logged, want 0", n)
+	}
+	requireRPCErr(t, r.srv, "zeno_simulate", simParams(simCallJSON("", 1), ""), -32002, fmt.Sprintf("domain %d: the gateway holds no usable domain record", 1))
+	pinTo(r.r.c, codec.Phase1RuntimeConfig)
+	eventually(t, 10*time.Second, "a simulator start", func() bool { return rec.started() == 1 })
+}
+
+func TestSimulateWasmWorkerRunsUnderPin(t *testing.T) {
+	r := simChain(t)
+	cfg := codec.Phase1RuntimeConfig
+	cfg.MaxCallPayload = 8193
+	pinTo(r.r.c, cfg)
+	startSims(t, r.srv, simWasmBinary(t), SimulationConfig{MaxConcurrent: 1, TimeoutMs: 5_000}, nil)
+	out := simulateOK(t, r.srv, simCallJSON(strings.Repeat("a", 8193), 1), "")
+	if out.Status == "" || !out.Simulated {
+		t.Fatalf("simulation = %+v, want a result under the wider pin", out)
 	}
 }

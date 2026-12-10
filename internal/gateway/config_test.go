@@ -230,6 +230,9 @@ func TestLoadConfigSimulation(t *testing.T) {
 	if err != nil || ok.Simulation.MaxGas != 100_000_000 || ok.Simulation.TimeoutMs != 5_000 || ok.Simulation.MaxConcurrent != 8 {
 		t.Fatalf("upper bounds: %+v, %v", ok.Simulation, err)
 	}
+	if _, err := LoadConfig(writeCfg(t, body(`{"maxGas":9223372036854775806}`, domain(bin)))); err != nil {
+		t.Fatalf("maxGas 9223372036854775806: %v", err)
+	}
 	ok, err = LoadConfig(writeCfg(t, body(`{"maxGas":1,"timeoutMs":1,"maxConcurrent":1}`, domain(bin))))
 	if err != nil || ok.Simulation.MaxGas != 1 || ok.Simulation.TimeoutMs != 1 || ok.Simulation.MaxConcurrent != 1 {
 		t.Fatalf("lower bounds: %+v, %v", ok.Simulation, err)
@@ -240,7 +243,7 @@ func TestLoadConfigSimulation(t *testing.T) {
 	}
 
 	cases := []struct{ name, body, sub string }{
-		{"maxGas too high", body(`{"maxGas":100000001}`, domain(bin)), "simulation.maxGas 100000001 is outside [1, 100000000]"},
+		{"maxGas too high", body(`{"maxGas":9223372036854775807}`, domain(bin)), "simulation.maxGas 9223372036854775807 is outside [1, 9223372036854775806]"},
 		{"timeout too high", body(`{"timeoutMs":5001}`, domain(bin)), "simulation.timeoutMs 5001 is outside [1, 5000]"},
 		{"concurrency too high", body(`{"maxConcurrent":9}`, domain(bin)), "simulation.maxConcurrent 9 is outside [1, 8]"},
 		{"concurrency negative", body(`{"maxConcurrent":-1}`, domain(bin)), "simulation.maxConcurrent -1 is outside [1, 8]"},

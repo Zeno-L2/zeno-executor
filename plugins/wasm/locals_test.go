@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/engine"
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/module"
 
@@ -78,7 +79,7 @@ func TestLocalsEntryCharge(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Encode: %v", err)
 			}
-			eng, err := engine.New()
+			eng, err := engine.New(codec.MaxReturnData)
 			if err != nil {
 				t.Fatalf("engine.New: %v", err)
 			}

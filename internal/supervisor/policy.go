@@ -59,6 +59,17 @@ type RunEnd struct {
 	Ran          time.Duration // start to exit
 	Progressed   bool          // workerState.progressed when the run ended
 	Inconsistent bool          // the run ended on a consistency fault; HALTED
+	// Refused: the supervisor refused the domain before starting a
+	// worker, because its runtimeConfig failed to decode or failed a
+	// Settlement bound, or because its max_outbox_per_execution is
+	// above the bound this build hands off. CONFIG_ERROR. Exit, Ran
+	// and Progressed are ignored.
+	Refused bool
+	// Unavailable: the supervisor could not read the domain record
+	// before starting a worker, or the domain is not registered at the
+	// confirmed height. Restarted like exit 75. Exit, Ran and
+	// Progressed are ignored.
+	Unavailable bool
 }
 
 // Backoff is the restart state carried from one run to the next. The zero value is a fresh
@@ -78,6 +89,13 @@ func (p Policy) Next(b Backoff, end RunEnd) (action Action, wait time.Duration, 
 	}
 	if d > p.BackoffMax {
 		d = p.BackoffMax
+	}
+
+	if end.Refused {
+		return ActionConfigError, 0, Backoff{Failures: b.Failures, Delay: d}
+	}
+	if end.Unavailable {
+		return ActionRestart, d, Backoff{Failures: b.Failures, Delay: double(d, p)}
 	}
 
 	// Progress resets the failure count and the delay: a run that committed past its high-water

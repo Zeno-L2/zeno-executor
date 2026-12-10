@@ -45,7 +45,8 @@ func TestClientReadConfig(t *testing.T) {
 	c := NewClient(a, nil)
 
 	want := WorkerConfig{
-		DomainID: 1, ExecutorAddress: types.Address{0x42}, STFSpecHash: types.Hash{0xAA},
+		RuntimeConfig: codec.Phase1RuntimeConfig,
+		DomainID:      1, ExecutorAddress: types.Address{0x42}, STFSpecHash: types.Hash{0xAA},
 		ConfirmationDepth: 2, NetworkName: "test", StoragePath: "/x",
 	}
 	go sendFrom(t, b, want)
@@ -125,7 +126,7 @@ func TestClientAnchor(t *testing.T) {
 		defer a.Close()
 		defer b.Close()
 		c := NewClient(a, nil)
-		go sendFrom(t, b, WorkerConfig{DomainID: 1})
+		go sendFrom(t, b, WorkerConfig{DomainID: 1, RuntimeConfig: codec.Phase1RuntimeConfig})
 		if _, err := c.ReadConfig(); err != nil {
 			t.Fatalf("ReadConfig: %v", err)
 		}
@@ -147,7 +148,7 @@ func TestClientAnchor(t *testing.T) {
 		defer a.Close()
 		defer b.Close()
 		c := NewClient(a, nil)
-		go sendFrom(t, b, WorkerConfig{DomainID: 1})
+		go sendFrom(t, b, WorkerConfig{DomainID: 1, RuntimeConfig: codec.Phase1RuntimeConfig})
 		if _, err := c.ReadConfig(); err != nil {
 			t.Fatalf("ReadConfig: %v", err)
 		}
@@ -279,7 +280,7 @@ func readyClient(t *testing.T) (*Client, net.Conn) {
 	t.Helper()
 	a, b := net.Pipe()
 	c := NewClient(a, nil)
-	go sendFrom(t, b, WorkerConfig{DomainID: 1})
+	go sendFrom(t, b, WorkerConfig{DomainID: 1, RuntimeConfig: codec.Phase1RuntimeConfig})
 	if _, err := c.ReadConfig(); err != nil {
 		t.Fatalf("ReadConfig: %v", err)
 	}
@@ -452,7 +453,7 @@ func TestChannelFailures(t *testing.T) {
 			defer b.Close()
 			var broken int
 			c := NewClient(a, func() { broken++ })
-			go sendFrom(t, b, WorkerConfig{DomainID: 1})
+			go sendFrom(t, b, WorkerConfig{DomainID: 1, RuntimeConfig: codec.Phase1RuntimeConfig})
 			if _, err := c.ReadConfig(); err != nil {
 				t.Fatalf("ReadConfig: %v", err)
 			}

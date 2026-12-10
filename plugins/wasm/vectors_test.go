@@ -436,7 +436,7 @@ func toVectorReceipt(rec codec.Receipt) vectorReceipt {
 
 // generateVector runs one call-path vector through the real Plugin.DecodeInput/Plugin.Apply
 // seam against a file-backed state.Store and returns its JSON row.
-func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSON {
+func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec.RuntimeConfig) vectorJSON {
 	t.Helper()
 
 	if err := module.Validate(spec.Module, moduleLimits()); err != nil {
@@ -449,7 +449,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 	codeHash := CodeHash(spec.Module)
 	instrumentedCodeHash := CodeHash(instrumented)
 
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: cfg})
 	if err != nil {
 		t.Fatalf("%s: New: %v", spec.ID, err)
 	}
@@ -487,7 +487,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 	}
 	acc := store.Accessor()
 
-	canonical, err := codec.Input{SourceAccountBlockHash: spec.SourceAccountBlockHash, Args: spec.Args}.Encode()
+	canonical, err := codec.Input{SourceAccountBlockHash: spec.SourceAccountBlockHash, Args: spec.Args}.Encode(cfg)
 	if err != nil {
 		t.Fatalf("%s: encode canonical input: %v", spec.ID, err)
 	}
@@ -552,7 +552,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 	var derivedPaths []domain.Path
 	growth := false
 	if haveBlob && len(out.ResultBlob) <= MaxResultBlob {
-		if decodedBlob, err := codec.DecodeContractEffects(out.ResultBlob); err == nil {
+		if decodedBlob, err := codec.DecodeContractEffects(out.ResultBlob, cfg); err == nil {
 			var delta int64
 			for _, e := range decodedBlob.StateDiff {
 				path := derive(spec.ContractID, e.LocalKey)
@@ -573,7 +573,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 	}
 	switch eff.Status {
 	case codec.StatusSuccess:
-		decodedBlob, err := codec.DecodeContractEffects(out.ResultBlob)
+		decodedBlob, err := codec.DecodeContractEffects(out.ResultBlob, cfg)
 		if err != nil {
 			t.Fatalf("%s: DecodeContractEffects: %v", spec.ID, err)
 		}
@@ -616,7 +616,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 		t.Fatalf("%s: post store.Apply: %v", spec.ID, err)
 	}
 
-	ref := refDerive(t, eff, acc, spec.Ctx.GlobalInputIndex, spec.BatchID, preStateRoot, postStateRoot, inputHash)
+	ref := refDeriveUnder(t, cfg, eff, acc, spec.Ctx.GlobalInputIndex, spec.BatchID, preStateRoot, postStateRoot, inputHash)
 
 	// The witness set the driver proves must equal the set the gas charged: the two runtime
 	// reads, the keys the contract accessed, and, once the post-execution steps ran, the
@@ -702,7 +702,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash) vectorJSO
 func generateUnsupportedVector(t *testing.T, spec vectorSpec, kind uint8, chainID types.Hash) vectorJSON {
 	t.Helper()
 
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("%s: New: %v", spec.ID, err)
 	}
@@ -801,7 +801,7 @@ func generateUnsupportedVector(t *testing.T, spec vectorSpec, kind uint8, chainI
 func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 	t.Helper()
 
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("%s: New: %v", spec.ID, err)
 	}
@@ -891,7 +891,7 @@ func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 	}
 	acc := store.Accessor()
 
-	canonical, err := codec.Input{SourceAccountBlockHash: spec.SourceAccountBlockHash, Args: spec.Args}.Encode()
+	canonical, err := codec.Input{SourceAccountBlockHash: spec.SourceAccountBlockHash, Args: spec.Args}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("%s: encode canonical input: %v", spec.ID, err)
 	}
@@ -1010,6 +1010,68 @@ func assertUniqueIdentities(t *testing.T, specs []vectorSpec) {
 	}
 }
 
+// TestEventsBoundFollowsRuntimeConfig runs CV-LIMIT-5, a result with exactly 64 events,
+// through the real plugin: it succeeds under the Phase 1 bound and faults under a bound one
+// below it.
+func TestEventsBoundFollowsRuntimeConfig(t *testing.T) {
+	chainID := hashOf(crypto.Hash([]byte("ZENON_WASM_L2:"), []byte("testnet")))
+
+	var spec vectorSpec
+	found := false
+	for _, s := range callVectors(t) {
+		if s.ID == "CV-LIMIT-5" {
+			spec, found = s, true
+		}
+	}
+	if !found {
+		t.Fatal("CV-LIMIT-5 is not among the call vectors")
+	}
+	spec.SourceAccountBlockHash = sourceHash(spec.ID)
+
+	spec.WantStatus = codec.StatusSuccess
+	if got := generateVector(t, spec, chainID, codec.Phase1RuntimeConfig).Receipt.EventCount; got != 64 {
+		t.Fatalf("EventCount under the Phase 1 bound = %d, want 64", got)
+	}
+
+	cfg := codec.Phase1RuntimeConfig
+	cfg.MaxEventsPerExecution = codec.MaxEventsPerExecution - 1
+	spec.WantStatus = codec.StatusRuntimeFault
+	if got := generateVector(t, spec, chainID, cfg).Receipt.EventCount; got != 0 {
+		t.Fatalf("EventCount under max_events_per_execution %d = %d, want 0", cfg.MaxEventsPerExecution, got)
+	}
+}
+
+// TestAbortBoundFollowsRuntimeConfig runs a contract that aborts with revert data through
+// the real plugin: the longest revert data env.abort accepts is the config's max_return_data.
+func TestAbortBoundFollowsRuntimeConfig(t *testing.T) {
+	chainID := hashOf(crypto.Hash([]byte("ZENON_WASM_L2:"), []byte("testnet")))
+
+	var spec vectorSpec
+	found := false
+	for _, s := range callVectors(t) {
+		if s.ID == "CV-ABORT-3" {
+			spec, found = s, true
+		}
+	}
+	if !found {
+		t.Fatal("CV-ABORT-3 is not among the call vectors")
+	}
+	spec.SourceAccountBlockHash = sourceHash(spec.ID)
+
+	raised := codec.Phase1RuntimeConfig
+	raised.MaxReturnData = codec.MaxReturnData + 1
+	longer := spec
+	longer.Module = buildWasmModule(runModuleSpec([]string{"abort"}, 1, []byte{0x00},
+		abortCallBody(7, blobOffset, int32(raised.MaxReturnData)), []dataSeg{{offset: blobOffset, bytes: revertPattern(int(raised.MaxReturnData))}}))
+	longer.WantStatus = codec.StatusRevert
+	generateVector(t, longer, chainID, raised)
+
+	lowered := codec.Phase1RuntimeConfig
+	lowered.MaxReturnData = codec.MaxReturnData - 1
+	spec.WantStatus = codec.StatusResultTooLarge
+	generateVector(t, spec, chainID, lowered)
+}
+
 // TestGenerateVectors rebuilds the whole artifact by running every vector end to end and
 // compares it against the checked-in file, writing the file instead when -update is set.
 func TestGenerateVectors(t *testing.T) {
@@ -1029,7 +1091,7 @@ func TestGenerateVectors(t *testing.T) {
 
 	vectors := make([]vectorJSON, 0, len(specs)+len(deploySpecs)+1)
 	for _, spec := range specs {
-		vectors = append(vectors, generateVector(t, spec, chainID))
+		vectors = append(vectors, generateVector(t, spec, chainID, codec.Phase1RuntimeConfig))
 	}
 	for _, spec := range deploySpecs {
 		vectors = append(vectors, generateDeployVector(t, spec))

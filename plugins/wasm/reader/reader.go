@@ -120,8 +120,8 @@ type buyStorageInput struct {
 
 // DescribeInput decodes a canonical input into its JSON object. Any
 // decode error, including an unknown kind, is returned.
-func (r *Reader) DescribeInput(inputData []byte) (any, error) {
-	in, err := codec.DecodeInput(inputData)
+func (r *Reader) DescribeInput(inputData []byte, cfg codec.RuntimeConfig) (any, error) {
+	in, err := codec.DecodeInput(inputData, cfg)
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -105,6 +106,7 @@ type Config struct {
 	DomainID          uint32
 	ExecutorID        string
 	STFSpecHash       types.Hash
+	RuntimeConfig     codec.RuntimeConfig // the domain's runtimeConfig; pinned in meta.json
 	ConfirmationDepth uint64
 	Domain            domain.Domain
 	Momenta           ledger.MomentumSource
@@ -199,7 +201,7 @@ func boot(cfg Config) (Ready, error) {
 	var rdy Ready
 
 	enter("BOOT")
-	if err := OpenMeta(cfg.Layout, Meta{DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID}); err != nil {
+	if err := OpenMeta(cfg.Layout, Meta{DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID, RuntimeConfig: hex.EncodeToString(cfg.RuntimeConfig.Encode())}); err != nil {
 		return rdy, err
 	}
 
@@ -472,7 +474,7 @@ func verifyAgainstRecord(cfg Config, anchor Anchor) error {
 	if err != nil {
 		return halted("bundle of batch %d covering finalized input %d: %v", rec.BatchID, anchor.LastInputSeq, err)
 	}
-	inputs, err := codec.DecodeBundle(bundle)
+	inputs, err := codec.DecodeBundle(bundle, cfg.RuntimeConfig)
 	if err != nil {
 		return halted("bundle of batch %d does not decode: %v", rec.BatchID, err)
 	}
@@ -480,7 +482,7 @@ func verifyAgainstRecord(cfg Config, anchor Anchor) error {
 		if in.GlobalInputIndex != anchor.LastInputSeq {
 			continue
 		}
-		result, err := codec.DecodeExecutionResult(in.ExecutionResult)
+		result, err := codec.DecodeExecutionResult(in.ExecutionResult, cfg.RuntimeConfig)
 		if err != nil {
 			return halted("execution result at input %d does not decode: %v", in.GlobalInputIndex, err)
 		}

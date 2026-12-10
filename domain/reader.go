@@ -12,7 +12,9 @@ import (
 // gateway state; it never executes.
 type Reader interface {
 	ChainID() any // JSON-encodable chain_id
-	DescribeInput(inputData []byte) (any, error)
+	// DescribeInput decodes inputData. cfg is the runtimeConfig of the
+	// domain that holds the input.
+	DescribeInput(inputData []byte, cfg codec.RuntimeConfig) (any, error)
 	Profiles() []Profile
 	Views() []View
 }
@@ -66,6 +68,8 @@ type IndexedInput struct {
 // Visitors run newest first, over inputs whose global index is
 // below before, and stop when fn returns false.
 type ReadContext interface {
+	// RuntimeConfig is the runtimeConfig of the domain read.
+	RuntimeConfig() codec.RuntimeConfig
 	Read(path Path) (value []byte, present bool, err error)
 	InputsBySender(sender types.Address, before uint64, fn func(IndexedInput) (bool, error)) error
 	Deploys(deployer types.Address, before uint64, fn func(IndexedInput) (bool, error)) error

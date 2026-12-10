@@ -54,6 +54,9 @@ type Session struct {
 	// gasLeft, which finished inputs draw down by their gas used.
 	budgeted bool
 	gasLeft  uint64
+	// cfg is the runtimeConfig the session runs under: the Phase 1 WASM
+	// domain's, since a session has no domain record to read one from.
+	cfg codec.RuntimeConfig
 }
 
 // NewSession opens a plugin for network over an empty state. The input
@@ -63,7 +66,8 @@ func NewSession(network string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, err := wasm.New(wasm.Config{NetworkName: network, CodeStorePath: dir})
+	cfg := codec.Phase1RuntimeConfig
+	p, err := wasm.New(wasm.Config{NetworkName: network, CodeStorePath: dir, RuntimeConfig: cfg})
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
@@ -78,6 +82,7 @@ func NewSession(network string) (*Session, error) {
 		state: &mapState{values: map[domain.Path][]byte{}},
 		index: 1,
 		caps:  capLookup{max: max},
+		cfg:   cfg,
 	}, nil
 }
 
@@ -101,7 +106,7 @@ func (e *execError) Error() string { return e.msg }
 // apply encodes, decodes and applies one input, checks its effects, and
 // then applies its StateDiff to the state.
 func (s *Session) apply(args codec.InputArgs, sender types.Address, sourceData []byte) (domain.Effects, *execError) {
-	payload, err := codec.Input{Args: args}.Encode()
+	payload, err := codec.Input{Args: args}.Encode(s.cfg)
 	if err != nil {
 		return domain.Effects{}, &execError{"bad_command", err.Error()}
 	}
@@ -264,15 +269,15 @@ func (s *Session) applyReceipt(args codec.InputArgs, sender types.Address) (any,
 }
 
 // reserveGas refuses a plasmaLimit above the session's remaining gas
-// budget, and in a budgeted session above wasm.MaxInputGas, the ceiling
-// the plugin halts on. A session without a budget accepts any
-// plasmaLimit.
+// budget, and in a budgeted session above the session's max_input_gas,
+// the ceiling the plugin halts on. A session without a budget accepts
+// any plasmaLimit.
 func (s *Session) reserveGas(plasmaLimit uint64) *execError {
 	if s.budgeted && plasmaLimit > s.gasLeft {
 		return &execError{"bad_command", fmt.Sprintf("plasmaLimit %d exceeds the %d gas left in this session's budget; lower plasmaLimit, or use zeno-exec run for a larger one", plasmaLimit, s.gasLeft)}
 	}
-	if s.budgeted && plasmaLimit > wasm.MaxInputGas {
-		return &execError{"bad_command", fmt.Sprintf("plasmaLimit %d exceeds MaxInputGas %d, the most one call can use", plasmaLimit, uint64(wasm.MaxInputGas))}
+	if s.budgeted && plasmaLimit > s.cfg.MaxInputGas {
+		return &execError{"bad_command", fmt.Sprintf("plasmaLimit %d exceeds max_input_gas %d, the most one call can use", plasmaLimit, s.cfg.MaxInputGas)}
 	}
 	return nil
 }
@@ -294,8 +299,8 @@ func (s *Session) setStorage(c command) (any, *execError) {
 	if len(c.localKey) > codec.MaxStateKeySize {
 		return bad("localKey: longer than %d bytes", codec.MaxStateKeySize)
 	}
-	if len(c.value) > codec.MaxStateValueSize {
-		return bad("value: longer than %d bytes", codec.MaxStateValueSize)
+	if len(c.value) > int(s.cfg.MaxStateValueSize) {
+		return bad("value: longer than %d bytes", s.cfg.MaxStateValueSize)
 	}
 
 	path := keys.Derive(c.contractID, c.localKey)

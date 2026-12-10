@@ -146,20 +146,22 @@ func (l *loop) build(rdy recovery.Ready) error {
 		Source:            l.cfg.Momenta,
 		Assignments:       l.cfg.Assignments,
 		Caps:              l.cfg.Caps,
+		RuntimeConfig:     l.cfg.RuntimeConfig,
 	})
 	if err != nil {
 		return err
 	}
 	boundary := &commitBoundary{follower: follower}
 	driver, err := batch.New(batch.Config{
-		DomainID:     l.cfg.DomainID,
-		ExecutorID:   l.executor,
-		Domain:       l.dom,
-		Store:        rdy.Store,
-		Inputs:       boundary,
-		Bundles:      l.bundles,
-		Receipts:     l.receipts,
-		FirstBatchID: rdy.Position.NextBatchID,
+		DomainID:      l.cfg.DomainID,
+		ExecutorID:    l.executor,
+		Domain:        l.dom,
+		Store:         rdy.Store,
+		Inputs:        boundary,
+		Bundles:       l.bundles,
+		Receipts:      l.receipts,
+		FirstBatchID:  rdy.Position.NextBatchID,
+		RuntimeConfig: l.cfg.RuntimeConfig,
 	})
 	if err != nil {
 		return err
@@ -339,7 +341,7 @@ func (l *loop) withdrawals(c codec.BatchCommitment) ([]batch.Withdrawal, error) 
 	bundle, err := l.bundles.Get(c.DAHash)
 	if err == nil {
 		var ws []batch.Withdrawal
-		if ws, err = batch.Withdrawals(bundle, c.OutboxRoot); err == nil {
+		if ws, err = batch.Withdrawals(bundle, c.OutboxRoot, l.cfg.RuntimeConfig); err == nil {
 			return ws, nil
 		}
 	}
@@ -476,7 +478,7 @@ func (l *loop) checkAnchor(b batch.Batch) error {
 		// canonical stream itself.
 		return halt(fmt.Errorf("finalized anchor's input %d is not in the derived stream (next batch starts at %d)", seq, b.Commitment.FirstInputSeq))
 	}
-	inputs, err := codec.DecodeBundle(b.Bundle)
+	inputs, err := codec.DecodeBundle(b.Bundle, l.cfg.RuntimeConfig)
 	if err != nil {
 		return halt(fmt.Errorf("decode bundle of batch %d: %w", b.Commitment.BatchID, err))
 	}
@@ -484,7 +486,7 @@ func (l *loop) checkAnchor(b batch.Batch) error {
 		if in.GlobalInputIndex != seq {
 			continue
 		}
-		result, err := codec.DecodeExecutionResult(in.ExecutionResult)
+		result, err := codec.DecodeExecutionResult(in.ExecutionResult, l.cfg.RuntimeConfig)
 		if err != nil {
 			return halt(fmt.Errorf("decode execution result at input %d: %w", seq, err))
 		}

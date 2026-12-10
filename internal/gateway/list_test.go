@@ -918,3 +918,17 @@ func TestListParams(t *testing.T) {
 	check("zeno_getOutbox", fmt.Sprintf(`[{"domainId":1,"recipient":%q}]`, types.Address{1}.String()), 0, "")
 	check("zeno_getOutbox", `[{"domainId":1,"contractId":"x"}]`, -32602, filterMsg+outboxMembers)
 }
+
+func TestTopicsParamBound(t *testing.T) {
+	five := json.RawMessage(`[null,null,null,null,null]`)
+	six := json.RawMessage(`[null,null,null,null,null,null]`)
+	if got, err := topicsParam(five, 5); err != nil || len(got) != 5 {
+		t.Fatalf("topicsParam(five, 5) = %v, %v, want five entries", got, err)
+	}
+	if _, err := topicsParam(six, 5); err == nil || !strings.Contains(err.Error(), "at most 5 entries") {
+		t.Fatalf("topicsParam(six, 5) = %v, want at most 5 entries", err)
+	}
+	if _, err := topicsParam(five, 4); err == nil || !strings.Contains(err.Error(), "at most 4 entries") {
+		t.Fatalf("topicsParam(five, 4) = %v, want at most 4 entries", err)
+	}
+}

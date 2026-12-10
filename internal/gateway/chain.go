@@ -211,6 +211,10 @@ type ChainConfig struct {
 	Snapshots string
 	// Index is the domain's on-disk index; nil indexes nothing.
 	Index *Index
+	// RuntimeConfig is the domain's runtimeConfig as OpenChain read it
+	// at boot; nil when the record was not visible then, and Poll pins
+	// it on first sight.
+	RuntimeConfig *codec.RuntimeConfig
 	// Logf receives operator log lines; nil selects log.Printf.
 	Logf func(format string, args ...any)
 }
@@ -238,6 +242,12 @@ type Chain struct {
 	inconsistentAt uint64
 	// record is the domain record Poll last found; nil until then.
 	record *definition.DomainRecord
+	// boot finishes a boot that could not read the domain record; Poll
+	// runs it first and clears it on success. Nil once the boot is done.
+	boot func(ctx context.Context) error
+	// pinned is the runtimeConfig every check and decode uses; nil
+	// until pinned, and never changed after.
+	pinned *codec.RuntimeConfig
 	// view is the raw Settlement view of the newest poll; nil until a
 	// poll reads one.
 	view SettlementView
@@ -383,7 +393,32 @@ func NewChain(cfg ChainConfig) *Chain {
 		start := *cfg.Start
 		c.finalized = &start
 	}
+	if cfg.RuntimeConfig != nil {
+		pin := *cfg.RuntimeConfig
+		c.pinned = &pin
+	}
 	return c
+}
+
+// runtimeConfig returns the pinned runtimeConfig; ok is false until
+// the chain has pinned one.
+func (c *Chain) runtimeConfig() (cfg codec.RuntimeConfig, ok bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.pinned == nil {
+		return codec.RuntimeConfig{}, false
+	}
+	return *c.pinned, true
+}
+
+// limits returns the pinned runtimeConfig, or a -32002 rpcError
+// "domain N: the gateway holds no usable domain record".
+func (c *Chain) limits() (codec.RuntimeConfig, error) {
+	cfg, ok := c.runtimeConfig()
+	if !ok {
+		return codec.RuntimeConfig{}, &rpcError{codeNotAvailable, fmt.Sprintf("domain %d: the gateway holds no usable domain record", c.cfg.DomainID)}
+	}
+	return cfg, nil
 }
 
 // base returns the id of the first retained batch: 0 before
@@ -448,6 +483,31 @@ func (c *Chain) markInconsistent(id uint64, err error) {
 	c.cfg.Logf("gateway: ALARM: domain %d is INCONSISTENT at batch %d: %v; it stops advancing and serves only the batches it already held", c.cfg.DomainID, id, err)
 }
 
+// index returns the domain's index, nil until a deferred boot opens it
+// and when the engine has none.
+func (c *Chain) index() *Index {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg.Index
+}
+
+// indexView returns a view of the domain's index, or a -32002 error
+// while the boot has not finished.
+func (c *Chain) indexView() (*indexView, error) {
+	x := c.index()
+	if x == nil {
+		return nil, &rpcError{codeNotAvailable, fmt.Sprintf("domain %d: the gateway has not finished booting; retry later", c.cfg.DomainID)}
+	}
+	return x.view()
+}
+
+// notBooted reports whether err is indexView's error for a chain whose
+// boot has not finished.
+func notBooted(err error) bool {
+	var re *rpcError
+	return errors.As(err, &re) && re.Code == codeNotAvailable && strings.HasSuffix(re.Message, "has not finished booting; retry later")
+}
+
 // remote reports whether the domain's source is a REMOTE one.
 func (c *Chain) remote() bool {
 	_, ok := c.cfg.Source.(*RemoteSource)
@@ -486,6 +546,11 @@ func (p *poll) block(reason string) {
 // also refreshes the cached domain record; a failed record read
 // returns after the poll publishes its status, like a snapshot error.
 func (c *Chain) Poll(ctx context.Context) error {
+	if c.boot != nil {
+		if err := c.boot(ctx); err != nil {
+			return err
+		}
+	}
 	if c.inconsistent() {
 		return nil
 	}
@@ -519,6 +584,13 @@ func (c *Chain) Poll(ctx context.Context) error {
 	var recErr error
 	if err := c.refreshRecord(tv); err != nil {
 		recErr = fmt.Errorf("gateway: domain %d: settlement: %w", id, err)
+	}
+	if c.inconsistent() {
+		return recErr
+	}
+	if _, ok := c.runtimeConfig(); !ok {
+		c.setStatus(StatusSyncing)
+		return recErr
 	}
 	p := &poll{ctx: ctx, h: h, view: tv, next: cur.NextBatchId}
 	if c.latestNext() < p.next {
@@ -577,7 +649,10 @@ func (c *Chain) Poll(ctx context.Context) error {
 
 // refreshRecord reads the domain record for the chain-info method when
 // none is cached or recordInterval has passed since the last read that
-// found it. An invisible record leaves the cache as it is.
+// found it. An invisible record leaves the cache as it is. The first
+// record it reads pins the domain's runtimeConfig; a later record with
+// another runtimeConfig, or a first one that does not decode, marks the
+// domain INCONSISTENT.
 func (c *Chain) refreshRecord(v SettlementView) error {
 	if !c.recordAt.IsZero() && c.now().Sub(c.recordAt) < recordInterval {
 		return nil
@@ -586,11 +661,30 @@ func (c *Chain) refreshRecord(v SettlementView) error {
 	if err != nil || !ok {
 		return err
 	}
+	if c.pinned == nil {
+		cfg, err := codec.DecodeRuntimeConfig(rec.RuntimeConfig)
+		if err != nil {
+			c.markInconsistent(c.latestNext(), fmt.Errorf("the domain's runtimeConfig is refused: %w", err))
+			return nil
+		}
+		c.mu.Lock()
+		c.pinned = &cfg
+		c.mu.Unlock()
+	} else if pin := c.pinned.Encode(); !bytes.Equal(rec.RuntimeConfig, pin) {
+		c.markInconsistent(c.latestNext(), changedErr(rec.RuntimeConfig, pin))
+		return nil
+	}
 	c.mu.Lock()
 	c.record = rec
 	c.mu.Unlock()
 	c.recordAt = c.now()
 	return nil
+}
+
+// changedErr is the error for a record whose runtimeConfig differs from
+// the pin.
+func changedErr(rec, pin []byte) error {
+	return fmt.Errorf("the domain's runtimeConfig is now %x, not the %x this gateway serves it under: the gateway does not serve a domain across a runtimeConfig change", rec, pin)
 }
 
 // settlementView returns the raw Settlement view of the newest poll,
@@ -611,7 +705,9 @@ func (c *Chain) domainRecord() *definition.DomainRecord {
 
 // snapshot saves the finalized state when a batch has finalized since
 // the last save, the throttle allows it and the poll left Final at the
-// finalized batch's root.
+// finalized batch's root. A record whose runtimeConfig differs from the
+// pin saves nothing and marks the domain INCONSISTENT, so no snapshot is
+// tagged with an stfSpecHash the pin does not match.
 func (c *Chain) snapshot(p *poll) error {
 	if !c.snapshotDue || p.finalizeHeld {
 		return nil
@@ -633,6 +729,10 @@ func (c *Chain) snapshot(p *poll) error {
 	}
 	if !ok {
 		return fmt.Errorf("gateway: domain %d: the domain record is not visible, so the snapshot waits", id)
+	}
+	if pin := c.pinned.Encode(); !bytes.Equal(rec.RuntimeConfig, pin) {
+		c.markInconsistent(c.latestNext(), changedErr(rec.RuntimeConfig, pin))
+		return nil
 	}
 	if err := writeSnapshot(c.cfg.Final, c.cfg.Snapshots, *c.finalized, rec.StfSpecHash); err != nil {
 		return fmt.Errorf("gateway: domain %d: save the finalized state at batch %d: %w", id, c.finalized.BatchID, err)
@@ -757,7 +857,7 @@ func (c *Chain) accept(p *poll, id uint64) (stop bool, err error) {
 		return false, err
 	}
 
-	ck, err := checkBatch(c.baseVersion(id), want, bundle, sidecar, math.MaxInt64)
+	ck, err := checkBatch(c.baseVersion(id), want, bundle, sidecar, math.MaxInt64, *c.pinned)
 	if err != nil {
 		c.markInconsistent(id, err)
 		return true, nil
@@ -1012,9 +1112,15 @@ func (c *Chain) extend(id uint64, rec recovery.BatchRecord, bundle, sidecar []by
 		return checked{}, expect{}, fmt.Errorf("batch record %s does not match its commitment", field)
 	}
 	want := commitmentExpect(cm)
-	ck, err := checkBatch(c.baseVersion(id), want, bundle, sidecar, limit)
+	ck, err := checkBatch(c.baseVersion(id), want, bundle, sidecar, limit, *c.pinned)
 	if err != nil {
 		return checked{}, expect{}, err
+	}
+	if ck.inputRoot != cm.InputRoot {
+		return checked{}, expect{}, fmt.Errorf("inputRoot %s is not the bundle's input root %s", cm.InputRoot, ck.inputRoot)
+	}
+	if ck.eventRoot != cm.EventRoot {
+		return checked{}, expect{}, fmt.Errorf("eventRoot %s is not the bundle's event root %s", cm.EventRoot, ck.eventRoot)
 	}
 	return ck, want, nil
 }
@@ -1036,7 +1142,10 @@ func (c *Chain) indexAdd(p *poll, id uint64, want expect, ck checked, accepted b
 		id:           id,
 		want:         want,
 		preStateRoot: c.baseVersion(id).Root(),
+		inputRoot:    ck.inputRoot,
+		eventRoot:    ck.eventRoot,
 		inputs:       ck.inputs,
+		cfg:          *c.pinned,
 	}, accepted)
 	return c.indexErr(id, err)
 }
@@ -1240,12 +1349,13 @@ func (c *Chain) readTag(t tag) tagRead {
 // cannot match batch 0's pre-state or post-state root.
 var errGenesisNotEmpty = errors.New("the domain's genesis state is not empty; the gateway serves only domains with an empty genesis")
 
-// expect is what one batch's published data must match: an accepted
-// batch's Settlement entry, or a pending batch's record commitment.
+// expect is what one batch's published data must match: the fields an
+// accepted batch's Settlement entry and a pending batch's record
+// commitment both carry.
 type expect struct {
 	batchID, firstInputSeq, lastInputSeq uint64
-	daHash, inputRoot, receiptRoot       types.Hash
-	eventRoot, outboxRoot, postStateRoot types.Hash
+	daHash, receiptRoot, outboxRoot      types.Hash
+	postStateRoot                        types.Hash
 }
 
 // entryExpect returns the fields of e, the entry for batch id.
@@ -1255,9 +1365,7 @@ func entryExpect(id uint64, e *definition.BatchEntry) expect {
 		firstInputSeq: e.FirstInputSeq,
 		lastInputSeq:  e.LastInputSeq,
 		daHash:        e.DaHash,
-		inputRoot:     e.InputRoot,
 		receiptRoot:   e.ReceiptRoot,
-		eventRoot:     e.EventRoot,
 		outboxRoot:    e.OutboxRoot,
 		postStateRoot: e.PostStateRoot,
 	}
@@ -1270,9 +1378,7 @@ func commitmentExpect(cm codec.BatchCommitment) expect {
 		firstInputSeq: cm.FirstInputSeq,
 		lastInputSeq:  cm.LastInputSeq,
 		daHash:        cm.DAHash,
-		inputRoot:     cm.InputRoot,
 		receiptRoot:   cm.ReceiptRoot,
-		eventRoot:     cm.EventRoot,
 		outboxRoot:    cm.OutboxRoot,
 		postStateRoot: cm.PostStateRoot,
 	}
@@ -1293,6 +1399,9 @@ type checked struct {
 	// inputs holds each record's data for the index, in record order.
 	// Poll hands it to the index and keeps none of it.
 	inputs []batchInput
+	// the bundle's input root and batch event root, which checkBatch
+	// computes and does not compare
+	inputRoot, eventRoot types.Hash
 }
 
 // batchInput is one record's data as the index stores it. Its slices
@@ -1309,18 +1418,21 @@ type batchInput struct {
 	chunk     []byte   // a DeployContractChunk record's chunk bytes
 }
 
+// maxContractMetadataSize is the longest DeployContractStart metadata.
+const maxContractMetadataSize = 256
+
 // maxInputData returns the longest canonical input encoding of kind:
 // input_kind(1) and source_account_block_hash(32), then the kind's
-// tail, with a CallL2 payload at MaxCallPayload and DeployContractStart
-// metadata at MaxContractMetadataSize, the limit Settlement enforces at
-// receive. Any other kind has no tail.
-func maxInputData(kind byte) int {
+// tail, with a CallL2 payload at the domain's max_call_payload and
+// DeployContractStart metadata at maxContractMetadataSize. Any other
+// kind has no tail.
+func maxInputData(kind byte, cfg codec.RuntimeConfig) int {
 	const prefix = 1 + 32
 	switch codec.InputKind(kind) {
 	case codec.CallL2:
 		// target_contract, plasma_limit, deposit_asset,
 		// deposit_amount, payload
-		return prefix + 32 + 8 + 32 + 32 + 4 + codec.MaxCallPayload
+		return prefix + 32 + 8 + 32 + 32 + 4 + int(cfg.MaxCallPayload)
 	case codec.Deposit:
 		// target_contract, plasma_limit, deposit_asset,
 		// deposit_amount
@@ -1328,7 +1440,7 @@ func maxInputData(kind byte) int {
 	case codec.DeployStart:
 		// code_hash, metadata_hash, total_size, chunk_count,
 		// metadata
-		return prefix + 32 + 32 + 8 + 4 + 4 + constants.MaxContractMetadataSize
+		return prefix + 32 + 32 + 8 + 4 + 4 + maxContractMetadataSize
 	case codec.DeployChunk:
 		// code_hash, chunk_index, chunk_hash
 		return prefix + 32 + 4 + 32
@@ -1348,19 +1460,30 @@ func maxInputData(kind byte) int {
 	return prefix
 }
 
+// maxBundleInput returns the longest input data of any kind under cfg.
+func maxBundleInput(cfg codec.RuntimeConfig) int {
+	return max(maxInputData(byte(codec.CallL2), cfg), maxInputData(byte(codec.DeployStart), cfg))
+}
+
 // checkBatch runs the four batch checks, the receipt-to-record match
 // and the commitment binding over one batch's bundle and sidecar,
 // applying its StateDiffs to base. It bounds each record's input data
-// by maxInputData, its deploy chunk data by MaxDeployChunkData and its
-// execution result by MaxExecutionResult. Every error it returns is a
+// by maxInputData, its deploy chunk data by MaxChunkData and its
+// execution result by max_execution_result, and the input data and
+// execution result bounds are the domain's. The bundle decode rejects
+// an input longer than the longest canonical input of any kind, or an
+// execution result above max_execution_result, before it allocates
+// either. Every error it returns is a
 // failed check, except errOverBudget. It returns errOverBudget, after
 // every check but check 3, when the batch costs more than limit. It
-// also returns each record's data for the index.
-func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit int64) (checked, error) {
+// also returns each record's data for the index. It returns the
+// bundle's input root and batch event root without comparing them to
+// anything.
+func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit int64, cfg codec.RuntimeConfig) (checked, error) {
 	if !bytes.Equal(crypto.Hash(bundle), want.daHash[:]) {
 		return checked{}, fmt.Errorf("check 1: bundle does not hash to daHash %s", want.daHash)
 	}
-	records, err := codec.DecodeBundle(bundle)
+	records, err := codec.DecodeBundleBounded(bundle, cfg, uint32(min(maxBundleInput(cfg), math.MaxUint32)), cfg.MaxExecutionResult)
 	if err != nil {
 		return checked{}, fmt.Errorf("bundle does not decode: %v", err)
 	}
@@ -1391,9 +1514,7 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 	for i, rec := range records {
 		inputs[i] = rec.InputData
 	}
-	if root := codec.MerkleRoot(inputs); root != want.inputRoot {
-		return checked{}, fmt.Errorf("inputRoot %s is not the bundle's input root %s", want.inputRoot, root)
-	}
+	inputRoot := codec.MerkleRoot(inputs)
 
 	var diff []domain.StateDiffEntry
 	var events, outbox [][]byte
@@ -1403,14 +1524,11 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 		if len(rec.InputData) < 33 {
 			return checked{}, fmt.Errorf("record %d: input data is %d bytes, shorter than its kind and send hash", i, len(rec.InputData))
 		}
-		if n, most := len(rec.InputData), maxInputData(rec.InputData[0]); n > most {
+		if n, most := len(rec.InputData), maxInputData(rec.InputData[0], cfg); n > most {
 			return checked{}, fmt.Errorf("record %d: input data is %d bytes, longer than the %d bytes of the longest canonical input of kind %d", i, n, most, rec.InputData[0])
 		}
-		if n := len(rec.DeployChunkData); n > constants.MaxDeployChunkData {
-			return checked{}, fmt.Errorf("record %d: deploy chunk data is %d bytes, longer than MaxDeployChunkData (%d bytes)", i, n, constants.MaxDeployChunkData)
-		}
-		if n := len(rec.ExecutionResult); n > constants.MaxExecutionResult {
-			return checked{}, fmt.Errorf("record %d: execution result is %d bytes, longer than MaxExecutionResult (%d bytes)", i, n, constants.MaxExecutionResult)
+		if n := len(rec.DeployChunkData); n > constants.MaxChunkData {
+			return checked{}, fmt.Errorf("record %d: deploy chunk data is %d bytes, longer than MaxChunkData (%d bytes)", i, n, constants.MaxChunkData)
 		}
 		r := receipts[i]
 		if r.InputIndex != rec.GlobalInputIndex {
@@ -1423,7 +1541,7 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 			return checked{}, fmt.Errorf("receipt %d: batchId %d, want %d", i, r.BatchID, want.batchID)
 		}
 
-		er, err := codec.DecodeExecutionResult(rec.ExecutionResult)
+		er, err := codec.DecodeExecutionResult(rec.ExecutionResult, cfg)
 		if err != nil {
 			return checked{}, fmt.Errorf("record %d: execution result does not decode: %v", i, err)
 		}
@@ -1433,7 +1551,7 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 
 		evs := make([][]byte, len(er.Events))
 		for j, ev := range er.Events {
-			if evs[j], err = ev.Encode(); err != nil {
+			if evs[j], err = ev.Encode(cfg); err != nil {
 				return checked{}, fmt.Errorf("record %d: %v", i, err)
 			}
 		}
@@ -1443,7 +1561,7 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 				return checked{}, fmt.Errorf("record %d: %v", i, err)
 			}
 		}
-		sdh, err := codec.StateDiffHash(er.StateDiff)
+		sdh, err := codec.StateDiffHash(er.StateDiff, cfg)
 		if err != nil {
 			return checked{}, fmt.Errorf("record %d: %v", i, err)
 		}
@@ -1474,9 +1592,7 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 		diff = append(diff, stateDiff(er.StateDiff)...)
 	}
 
-	if root := codec.MerkleRoot(events); root != want.eventRoot {
-		return checked{}, fmt.Errorf("eventRoot %s is not the bundle's event root %s", want.eventRoot, root)
-	}
+	eventRoot := codec.MerkleRoot(events)
 	if root := codec.MerkleRoot(outbox); root != want.outboxRoot {
 		return checked{}, fmt.Errorf("outboxRoot %s is not the bundle's outbox root %s", want.outboxRoot, root)
 	}
@@ -1490,7 +1606,7 @@ func checkBatch(base state.Version, want expect, bundle, sidecar []byte, limit i
 		}
 		return checked{}, fmt.Errorf("check 3: post-state root %s is not postStateRoot %s", root, want.postStateRoot)
 	}
-	return checked{version: v, diff: diff, held: held, inputs: batchInputs}, nil
+	return checked{version: v, diff: diff, held: held, inputs: batchInputs, inputRoot: inputRoot, eventRoot: eventRoot}, nil
 }
 
 // stateDiff returns entries as applier entries. It copies every

@@ -632,7 +632,7 @@ func TestApplyDeployFinalizeRecordBounds(t *testing.T) {
 
 func TestApplyDeployFinalizeAbsurdChunkCountNeverTouchesChunkStore(t *testing.T) {
 	root := t.TempDir()
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: root})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: root, RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -795,7 +795,7 @@ func TestApplyDeployFinalizeStoreFaultHalts(t *testing.T) {
 			t.Skip("root bypasses directory permissions")
 		}
 		root := t.TempDir()
-		p, err := New(Config{NetworkName: "testnet", CodeStorePath: root})
+		p, err := New(Config{NetworkName: "testnet", CodeStorePath: root, RuntimeConfig: codec.Phase1RuntimeConfig})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -820,7 +820,7 @@ func TestApplyDeployFinalizeStoreFaultHalts(t *testing.T) {
 			t.Skip("root bypasses directory permissions")
 		}
 		root := t.TempDir()
-		p, err := New(Config{NetworkName: "testnet", CodeStorePath: root})
+		p, err := New(Config{NetworkName: "testnet", CodeStorePath: root, RuntimeConfig: codec.Phase1RuntimeConfig})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
