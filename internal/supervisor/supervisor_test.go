@@ -155,14 +155,14 @@ func supervisorConfig(storage string, workers ...WorkerConfig) Config {
 		ConfirmationDepth: 2,
 		MaxPendingBatches: defaultMaxPendingBatches,
 		StoragePath:       storage,
+		WorkerBinaries:    map[uint8]string{definition.RuntimeKindWASM: workerBinary},
 		Workers:           workers,
 	}
 }
 
-func workerConfig(id uint32, binary string, memoryLimit int64, cpuLimit float64) WorkerConfig {
+func workerConfig(id uint32, memoryLimit int64, cpuLimit float64) WorkerConfig {
 	return WorkerConfig{
 		DomainID:    id,
-		Binary:      binary,
 		STFSpecHash: types.Hash{0xAA},
 		MemoryLimit: memoryLimit,
 		CPULimit:    cpuLimit,
@@ -259,7 +259,7 @@ func TestKillMidBatchRestartsOnlyThatWorker(t *testing.T) {
 	chain := killMidBatchChain(t)
 	frontier := newFrontier(6)
 	src := chainSources(chain, frontier)
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1), workerConfig(2, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1))
 	sup, cancel, done := startSupervisor(t, cfg, src, policy)
 
 	waitFor(t, 30*time.Second, "both cursors at height 4 with worker 1's LastCommitted caught up", func() bool {
@@ -334,7 +334,7 @@ func TestKillMidBatchRestartsOnlyThatWorker(t *testing.T) {
 	refChain := killMidBatchChain(t)
 	refFrontier := newFrontier(6)
 	refSrc := chainSources(refChain, refFrontier)
-	refCfg := supervisorConfig(refStorage, workerConfig(1, workerBinary, 1<<30, 1), workerConfig(2, workerBinary, 1<<30, 1))
+	refCfg := supervisorConfig(refStorage, workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1))
 	refSup, refCancel, refDone := startSupervisor(t, refCfg, refSrc, policy)
 	_ = refSup
 
@@ -397,8 +397,8 @@ func TestMemoryLimitRestartsOnlyThatWorker(t *testing.T) {
 	frontier := newFrontier(4)
 	src := chainSources(chain, frontier)
 	cfg := supervisorConfig(storage,
-		workerConfig(1, workerBinary, 128<<20, 1),
-		workerConfig(2, workerBinary, 256<<20, 1),
+		workerConfig(1, 128<<20, 1),
+		workerConfig(2, 256<<20, 1),
 	)
 	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 
@@ -437,7 +437,7 @@ func TestLivenessTimeoutKillsHungWorker(t *testing.T) {
 	})
 	frontier := newFrontier(4)
 	src := chainSources(chain, frontier)
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 	policy := Policy{Liveness: 2 * time.Second, BackoffMin: 10 * time.Millisecond, BackoffMax: 50 * time.Millisecond}
 	sup, _, _ := startSupervisor(t, cfg, src, policy)
 
@@ -458,9 +458,9 @@ func TestHaltedWorkerIsNotRestarted(t *testing.T) {
 		}
 		return recovery.Anchor{}, false, nil
 	}}
-	badHash := workerConfig(3, workerBinary, 1<<30, 1)
+	badHash := workerConfig(3, 1<<30, 1)
 	badHash.STFSpecHash = types.Hash{}
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1), workerConfig(2, workerBinary, 1<<30, 1), badHash)
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1), badHash)
 	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "worker 1 HALTED", func() bool { return statusFor(sup, 1).State == StateHalted })
@@ -542,7 +542,7 @@ func TestRefusedRuntimeConfigIsConfigError(t *testing.T) {
 			return settlement.DomainAt{Height: 1, Record: &definition.DomainRecord{RuntimeConfig: bad.Encode()}}, nil
 		},
 	}
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "domain 1 CONFIG_ERROR", func() bool { return statusFor(sup, 1).State == StateConfigError })
@@ -555,6 +555,75 @@ func TestRefusedRuntimeConfigIsConfigError(t *testing.T) {
 	}
 }
 
+// recordSources serves domain 1 a Phase 1 record with the given kind and
+// genesis root.
+func recordSources(t *testing.T, kind uint8, root types.Hash) Sources {
+	t.Helper()
+	chain := buildChain(t, 6, func(uint64, byte) string { return "" })
+	src := chainSources(chain, newFrontier(6))
+	rec := phase1Record()
+	rec.RuntimeKind = kind
+	rec.GenesisStateRoot = root
+	src.Anchors = fakeAnchors{
+		anchor: func(uint32) (recovery.Anchor, bool, error) { return recovery.Anchor{}, false, nil },
+		domain: func(uint32) (settlement.DomainAt, error) {
+			return settlement.DomainAt{Height: 1, Record: rec}, nil
+		},
+	}
+	return src
+}
+
+func TestDispatchByRuntimeKind(t *testing.T) {
+	storage := openTempDir(t)
+	src := recordSources(t, definition.RuntimeKindEVM, types.Hash{})
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	cfg.WorkerBinaries = map[uint8]string{
+		definition.RuntimeKindWASM: "/bin/true",
+		definition.RuntimeKindEVM:  workerBinary,
+	}
+	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
+
+	waitFor(t, 30*time.Second, "domain 1 cursor reaches height 4", func() bool {
+		p, ok := readCursor(storage, 1)
+		return ok && p.MomentumHeight == 4
+	})
+	if st := statusFor(sup, 1); st.State == StateConfigError {
+		t.Fatalf("status = %+v, want the kind-1 binary started", st)
+	}
+}
+
+func TestUnknownRuntimeKindIsRefused(t *testing.T) {
+	storage := openTempDir(t)
+	src := recordSources(t, definition.RuntimeKindEVM, types.Hash{})
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
+
+	waitFor(t, 30*time.Second, "domain 1 CONFIG_ERROR", func() bool { return statusFor(sup, 1).State == StateConfigError })
+	st := statusFor(sup, 1)
+	if want := "no worker binary is registered for runtimeKind 1"; st.Restarts != 0 || st.PID != 0 || st.LastExit != want {
+		t.Fatalf("status = %+v, want 0 restarts, PID 0 and LastExit %q", st, want)
+	}
+	if p, ok := readCursor(storage, 1); ok {
+		t.Fatalf("cursor %+v exists, want none: no worker ran", p)
+	}
+}
+
+func TestGenesisRootMismatchRefusesDomain(t *testing.T) {
+	storage := openTempDir(t)
+	src := recordSources(t, definition.RuntimeKindWASM, types.Hash{0x01})
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
+
+	waitFor(t, 30*time.Second, "domain 1 CONFIG_ERROR", func() bool { return statusFor(sup, 1).State == StateConfigError })
+	st := statusFor(sup, 1)
+	if st.Restarts != 0 || st.LastExit != "exit status 78" {
+		t.Fatalf("status = %+v, want 0 restarts and LastExit %q", st, "exit status 78")
+	}
+	if p, ok := readCursor(storage, 1); ok {
+		t.Fatalf("cursor %+v exists, want none: the worker never booted", p)
+	}
+}
+
 func TestUnregisteredDomainKeepsRetrying(t *testing.T) {
 	storage := openTempDir(t)
 	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
@@ -563,7 +632,7 @@ func TestUnregisteredDomainKeepsRetrying(t *testing.T) {
 		anchor: func(uint32) (recovery.Anchor, bool, error) { return recovery.Anchor{}, false, nil },
 		domain: func(uint32) (settlement.DomainAt, error) { return settlement.DomainAt{Height: 5}, nil },
 	}
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "domain 1 restarted 3 times", func() bool {
@@ -590,7 +659,7 @@ func TestRuntimeConfigChangeHaltsTheDomain(t *testing.T) {
 		}
 		return &definition.DomainRecord{RuntimeConfig: changed.Encode()}, true, nil
 	}}
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "domain 1 HALTED", func() bool { return statusFor(sup, 1).State == StateHalted })
@@ -619,7 +688,7 @@ func TestWorkerStartsUnderTheRecordsRuntimeConfig(t *testing.T) {
 	src.Records = fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
 		return rec, true, nil
 	}}
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "domain 1 cursor reaches height 2", func() bool {
@@ -648,7 +717,7 @@ func TestHeldDomainLockNeverHalts(t *testing.T) {
 	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
 	frontier := newFrontier(4)
 	src := chainSources(chain, frontier)
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 
 	domainDir := filepath.Join(storage, "1")
 	if err := os.MkdirAll(domainDir, 0o755); err != nil {
@@ -691,7 +760,8 @@ func TestStartFailureCountsTowardCrashLoop(t *testing.T) {
 	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
 	frontier := newFrontier(4)
 	src := chainSources(chain, frontier)
-	cfg := supervisorConfig(storage, workerConfig(1, bin, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	cfg.WorkerBinaries[definition.RuntimeKindWASM] = bin
 	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "worker 1 RUNNING", func() bool { return statusFor(sup, 1).State == StateRunning })
@@ -715,7 +785,7 @@ func TestSecondSupervisorFailsOnLease(t *testing.T) {
 	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
 	frontier := newFrontier(4)
 	src := chainSources(chain, frontier)
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 
 	supA, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 	waitFor(t, 30*time.Second, "worker 1 RUNNING", func() bool { return statusFor(supA, 1).State == StateRunning })
@@ -771,7 +841,7 @@ func TestReadyGatesWorkerStart(t *testing.T) {
 				return false
 			}
 		}
-		cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+		cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 
 		sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 		select {
@@ -804,7 +874,7 @@ func TestReadyGatesWorkerStart(t *testing.T) {
 		storage := openTempDir(t)
 		src := chainSources(chain, frontier)
 		src.Ready = func(context.Context) bool { return false }
-		cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1), workerConfig(2, workerBinary, 1<<30, 1))
+		cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1))
 
 		sup, _, done := startSupervisor(t, cfg, src, shrunkPolicy)
 		select {
@@ -828,7 +898,7 @@ func TestShutdownStopsWorkers(t *testing.T) {
 	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
 	frontier := newFrontier(4)
 	src := chainSources(chain, frontier)
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1), workerConfig(2, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1))
 	sup, cancel, done := startSupervisor(t, cfg, src, shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "both workers RUNNING", func() bool {
@@ -861,7 +931,7 @@ func TestShutdownStopsWorkers(t *testing.T) {
 
 func TestWorkerAccessChecks(t *testing.T) {
 	t.Run("domainId too large", func(t *testing.T) {
-		cfg := Config{StoragePath: "/", Workers: []WorkerConfig{{DomainID: math.MaxInt32 - 10000 + 1, Binary: "/bin/sh"}}}
+		cfg := Config{StoragePath: "/", Workers: []WorkerConfig{{DomainID: math.MaxInt32 - 10000 + 1}}, WorkerBinaries: map[uint8]string{0: "/bin/sh"}}
 		err := checkWorkerAccess(cfg)
 		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "domainId") {
 			t.Fatalf("err = %v, want ErrConfig naming domainId", err)
@@ -873,7 +943,7 @@ func TestWorkerAccessChecks(t *testing.T) {
 		if err := os.Chmod(dir, 0o700); err != nil {
 			t.Fatalf("Chmod: %v", err)
 		}
-		cfg := Config{StoragePath: dir, Workers: []WorkerConfig{{DomainID: 1, Binary: "/bin/sh"}}}
+		cfg := Config{StoragePath: dir, Workers: []WorkerConfig{{DomainID: 1}}, WorkerBinaries: map[uint8]string{0: "/bin/sh"}}
 		err := checkWorkerAccess(cfg)
 		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), dir) {
 			t.Fatalf("err = %v, want ErrConfig naming %s", err, dir)
@@ -886,7 +956,7 @@ func TestWorkerAccessChecks(t *testing.T) {
 		if err := os.WriteFile(bin, []byte("x"), 0o750); err != nil {
 			t.Fatalf("WriteFile: %v", err)
 		}
-		cfg := Config{StoragePath: "/", Workers: []WorkerConfig{{DomainID: 1, Binary: bin}}}
+		cfg := Config{StoragePath: "/", Workers: []WorkerConfig{{DomainID: 1}}, WorkerBinaries: map[uint8]string{0: bin}}
 		err := checkWorkerAccess(cfg)
 		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), bin) {
 			t.Fatalf("err = %v, want ErrConfig naming %s", err, bin)
@@ -916,7 +986,8 @@ func TestWorkerAccessChecks(t *testing.T) {
 		cfg := Config{
 			StoragePath:         dir,
 			SubmissionKeySource: KeySource{Kind: "FILE", Path: keyPath},
-			Workers:             []WorkerConfig{{DomainID: 1, Binary: "/bin/sh"}},
+			Workers:             []WorkerConfig{{DomainID: 1}},
+			WorkerBinaries:      map[uint8]string{0: "/bin/sh"},
 		}
 		accessErr := checkWorkerAccess(cfg)
 		if !errors.Is(accessErr, ErrConfig) || !strings.Contains(accessErr.Error(), keyPath) {
@@ -946,7 +1017,8 @@ func TestWorkerAccessChecks(t *testing.T) {
 		cfg := Config{
 			StoragePath:         dir,
 			SubmissionKeySource: KeySource{Kind: "FILE", Path: keyPath},
-			Workers:             []WorkerConfig{{DomainID: 1, Binary: "/bin/sh"}},
+			Workers:             []WorkerConfig{{DomainID: 1}},
+			WorkerBinaries:      map[uint8]string{0: "/bin/sh"},
 		}
 		accessErr := checkWorkerAccess(cfg)
 		if !errors.Is(accessErr, ErrConfig) || !strings.Contains(accessErr.Error(), keyPath) {
@@ -988,7 +1060,7 @@ func firstPhaseCommitments(t *testing.T, ids ...uint32) (string, []*nom.Detailed
 	src := chainSources(chain, frontier)
 	var workers []WorkerConfig
 	for _, id := range ids {
-		workers = append(workers, workerConfig(id, workerBinary, 1<<30, 1))
+		workers = append(workers, workerConfig(id, 1<<30, 1))
 	}
 	sup, cancel, done := startSupervisor(t, supervisorConfig(storage, workers...), src, shrunkPolicy)
 
@@ -1028,7 +1100,7 @@ func TestSupervisorRestartRecoversCommitments(t *testing.T) {
 	storage, chain, frontier, copies := firstPhaseCommitments(t, 1)
 
 	src := chainSources(chain, frontier)
-	sup, _, _ := startSupervisor(t, supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1)), src, shrunkPolicy)
+	sup, _, _ := startSupervisor(t, supervisorConfig(storage, workerConfig(1, 1<<30, 1)), src, shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "the held commitments refilled from the worker's boot report", func() bool {
 		return reflect.DeepEqual(heldCommitments(sup, 1), copies[1])
@@ -1046,7 +1118,7 @@ func TestConsistencyFaultHaltsOnlyThatDomain(t *testing.T) {
 	storage, chain, frontier, copies := firstPhaseCommitments(t, 1, 2)
 
 	src := chainSources(chain, frontier)
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1), workerConfig(2, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1))
 	sup := New(cfg, nil, src, shrunkPolicy)
 
 	flipped := map[uint64]codec.BatchCommitment{}
@@ -1103,7 +1175,7 @@ func TestConsistencyFaultHaltsOnlyThatDomain(t *testing.T) {
 var haltErr = fmt.Errorf("%w: domain 1 test halt", ErrInconsistent)
 
 func TestHaltDomainRecordsOnce(t *testing.T) {
-	cfg := supervisorConfig(openTempDir(t), workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(openTempDir(t), workerConfig(1, 1<<30, 1))
 	st := New(cfg, nil, Sources{}, Policy{}).slots[0].st
 
 	if !haltDomain(st, haltErr) {
@@ -1144,7 +1216,7 @@ func TestHaltDomainHaltsRunningDomain(t *testing.T) {
 	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
 	frontier := newFrontier(4)
 	src := chainSources(chain, frontier)
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1), workerConfig(2, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1))
 	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "both cursors at height 2 and both RUNNING", func() bool {
@@ -1179,7 +1251,7 @@ func TestHaltDomainDuringBackoff(t *testing.T) {
 	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
 	frontier := newFrontier(4)
 	src := chainSources(chain, frontier)
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 
 	domainDir := filepath.Join(storage, "1")
 	if err := os.MkdirAll(domainDir, 0o755); err != nil {
@@ -1221,7 +1293,9 @@ func TestFaultAfterRunHalts(t *testing.T) {
 			storage := openTempDir(t)
 			chain := buildChain(t, 4, func(uint64, byte) string { return "" })
 			src := chainSources(chain, newFrontier(4))
-			sup := New(supervisorConfig(storage, workerConfig(1, bin, 1<<30, 1)), nil, src, tc.policy)
+			cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+			cfg.WorkerBinaries[definition.RuntimeKindWASM] = bin
+			sup := New(cfg, nil, src, tc.policy)
 			st := slotFor(sup, 1).st
 			st.mu.Lock()
 			st.fault = preset
@@ -1251,7 +1325,8 @@ func TestFaultAfterRunHalts(t *testing.T) {
 }
 
 func TestStatusReportsSubmitError(t *testing.T) {
-	cfg := supervisorConfig(t.TempDir(), workerConfig(1, "/bin/true", 1<<30, 1), workerConfig(2, "/bin/true", 1<<30, 1))
+	cfg := supervisorConfig(t.TempDir(), workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1))
+	cfg.WorkerBinaries[definition.RuntimeKindWASM] = "/bin/true"
 	sup := New(cfg, nil, Sources{Anchors: fakeAnchors{}}, shrunkPolicy)
 	st := sup.slots[1].st
 	st.mu.Lock()
@@ -1269,7 +1344,8 @@ func TestStatusReportsSubmitError(t *testing.T) {
 }
 
 func TestSubmitterStatus(t *testing.T) {
-	cfg := supervisorConfig(t.TempDir(), workerConfig(1, "/bin/true", 1<<30, 1))
+	cfg := supervisorConfig(t.TempDir(), workerConfig(1, 1<<30, 1))
+	cfg.WorkerBinaries[definition.RuntimeKindWASM] = "/bin/true"
 	sup := New(cfg, nil, Sources{Anchors: fakeAnchors{}}, shrunkPolicy)
 
 	if got := sup.SubmitterStatus(); got.Last != nil || got.Error != "" {
@@ -1323,7 +1399,8 @@ type logRun struct {
 func newLogRun(t *testing.T, withNode bool) logRun {
 	t.Helper()
 	storage := t.TempDir()
-	cfg := supervisorConfig(storage, workerConfig(1, "/bin/true", 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	cfg.WorkerBinaries[definition.RuntimeKindWASM] = "/bin/true"
 	var ready int32
 	src := Sources{Ready: func(context.Context) bool { atomic.AddInt32(&ready, 1); return false }}
 	if withNode {
@@ -1459,7 +1536,7 @@ func withdrawalDir(storage string, executor types.Address, id uint32) string {
 func TestRunFailsOnADamagedWithdrawalFile(t *testing.T) {
 	storage := openTempDir(t)
 	chain := buildChain(t, 12, func(uint64, byte) string { return "" })
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 	dir := withdrawalDir(storage, cfg.ExecutorAddress, 1)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -1482,7 +1559,7 @@ func TestRunFailsOnADamagedWithdrawalFile(t *testing.T) {
 func TestWithdrawalStoreFailureKillsTheWorker(t *testing.T) {
 	storage := openTempDir(t)
 	chain := buildChain(t, 12, func(uint64, byte) string { return "" })
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1), workerConfig(2, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1))
 	sup, _, _ := startSupervisor(t, cfg, chainSources(chain, newFrontier(6)), shrunkPolicy)
 
 	waitFor(t, 30*time.Second, "domain 1 LastCommitted", func() bool { return statusFor(sup, 1).LastCommitted != nil })
@@ -1506,7 +1583,7 @@ func TestWithdrawalStoreFailureKillsTheWorker(t *testing.T) {
 func TestWithdrawalStoreSurvivesRestarts(t *testing.T) {
 	storage, chain, frontier, copies := firstPhaseCommitments(t, 1)
 
-	cfg := supervisorConfig(storage, workerConfig(1, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 	s, err := openWithdrawalStore(withdrawalDir(storage, cfg.ExecutorAddress, 1), 1)
 	if err != nil {
 		t.Fatalf("open the store after shutdown: %v", err)
@@ -1533,7 +1610,7 @@ func TestWithdrawalStoreSurvivesRestarts(t *testing.T) {
 }
 
 func TestNewSetsAFreshRetrySchedule(t *testing.T) {
-	cfg := supervisorConfig(t.TempDir(), workerConfig(1, workerBinary, 1<<30, 1), workerConfig(2, workerBinary, 1<<30, 1))
+	cfg := supervisorConfig(t.TempDir(), workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1))
 	sup := New(cfg, nil, Sources{Anchors: fakeAnchors{}}, shrunkPolicy)
 	want := verifyRetry{base: time.Second, max: time.Minute, timeout: 2 * time.Second, delay: time.Second}
 	for _, sl := range sup.slots {

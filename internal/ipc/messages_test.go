@@ -103,6 +103,7 @@ func validTable() []msgCase {
 			NetworkName:       "test",
 			StoragePath:       "/data",
 			MaxPendingBatches: 8,
+			GenesisStateRoot:  types.Hash{0x5A},
 		}},
 		{"frontier", Supervisor, Frontier{Height: 12}},
 		{"momentum", Supervisor, testMomentum()},
@@ -304,6 +305,7 @@ func handEncodeConfig(t *testing.T, c WorkerConfig) []byte {
 	w.str16(c.StoragePath)
 	w.u64(c.MaxPendingBatches)
 	w.raw(c.RuntimeConfig.Encode())
+	w.raw(c.GenesisStateRoot[:])
 	frame, err := assembleFrame(TypeConfig, w.buf, MaxFrame)
 	if err != nil {
 		t.Fatalf("assembleFrame: %v", err)
@@ -333,6 +335,7 @@ func TestConfigStringsAtLimitRoundTrip(t *testing.T) {
 		NetworkName:       strings.Repeat("n", maxNetworkNameLen),
 		StoragePath:       strings.Repeat("s", maxStoragePathLen),
 		MaxPendingBatches: 7,
+		GenesisStateRoot:  types.Hash{0x03},
 	}
 	enc, err := Encode(cfg)
 	if err != nil {

@@ -26,6 +26,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/trie"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -172,11 +173,24 @@ func startAs(uid int, srv *Server, enf enforcer, start func(workerproc.Spec) (*w
 	return srv.startSimulation(enf, start)
 }
 
+// noReader is a domain.Reader that is not a domain.CodeSource.
+type noReader struct{}
+
+func (noReader) ChainID() any { return nil }
+func (noReader) DescribeInput([]byte, codec.RuntimeConfig) (any, error) {
+	return nil, errors.New("noReader: no input description")
+}
+func (noReader) Profiles() []domain.Profile { return nil }
+func (noReader) Views() []domain.View       { return nil }
+
 func startSimsWith(t *testing.T, srv *Server, bin string, cfg SimulationConfig, adjust func(*Server), rec *simRecorder) {
 	t.Helper()
 	on := true
 	cfg.Enabled = &on
 	srv.sim = cfg.withDefaults()
+	if srv.readers == nil {
+		srv.readers = map[uint8]domain.Reader{definition.RuntimeKindWASM: noReader{}}
+	}
 	for id := range srv.chains {
 		srv.simBinary[id] = bin
 	}
@@ -407,6 +421,19 @@ func TestSimulateBodyBudget(t *testing.T) {
 			t.Fatalf("response %d = %+v, want %d %q", i, resps[i].Error, want.code, want.msg)
 		}
 	}
+}
+
+func TestSimulateUnsupportedRuntimeKind(t *testing.T) {
+	dir, cs := buildA(t)
+	set := newFakeSettlement()
+	set.height = 10
+	set.accept(cs[0], 5)
+	set.record.RuntimeKind = 1
+	rig := newIndexedChain(t, dir, set)
+	srv, _, _ := newTestServer(t, nil, rig.c)
+	doPoll(t, rig)
+	startSims(t, srv, simBinaries(t), SimulationConfig{MaxConcurrent: 1}, nil)
+	requireSimErr(t, srv, simCallJSON("", 0), "simulation is unsupported for runtimeKind 1: this gateway has no reader for it")
 }
 
 func TestSimulateMaxGas(t *testing.T) {

@@ -296,6 +296,17 @@ func openGenesis(cfg Config) (*state.Store, error) {
 	return store, nil
 }
 
+// GenesisRoot returns the state root of d's genesis StateInit: the
+// root a fresh boot seeds the store with.
+func GenesisRoot(d domain.Domain) (types.Hash, error) {
+	store, err := openGenesis(Config{Domain: d})
+	if err != nil {
+		return types.Hash{}, err
+	}
+	defer store.Close()
+	return store.Root()
+}
+
 // loadSnapshot opens the store for pos from the snapshot whose input sequence is pos's, whose
 // stfSpecHash tag is the configured one and whose leaf set hashes to pos.PostStateRoot. It halts
 // naming why the candidate failed: missing, tagged for another stfSpecHash, or rooted

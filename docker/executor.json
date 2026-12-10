@@ -6,10 +6,10 @@
   "confirmationDepth": 10,
   "storagePath": "/var/lib/executor",
   "submissionKeySource": { "kind": "FILE", "path": "/run/secrets/executor_key" },
+  "workerBinaries": { "0": "/usr/local/bin/worker-wasm" },
   "workers": [
     {
       "domainId": 1,
-      "binary": "/usr/local/bin/worker-wasm",
       "stfSpecHash": "0000000000000000000000000000000000000000000000000000000000000001",
       "memoryLimit": 1073741824,
       "cpuLimit": 1.0

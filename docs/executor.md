@@ -17,9 +17,9 @@ go build -o <dir>/ ./cmd/...
 | `maxPendingBatches` | integer | Optional, default 8; 1 to 64. A worker stops sealing batches once this many sit above Settlement's `nextBatchId`, committed or pending, and resumes as the chain accepts them. |
 | `storagePath` | absolute path | Required; see [On-disk layout](storage.md). |
 | `submissionKeySource` | object | Required; see [Submission key](#submission-key) below. |
+| `workerBinaries` | object | Required, non-empty; maps a runtimeKind ordinal as a decimal string (`"0"` WASM, `"1"` EVM) to the absolute path of the worker binary for domains of that kind; each must be an executable regular file. Before each start the supervisor reads the domain's runtimeKind from its record; a kind with no entry stops that domain in CONFIG_ERROR, and its last exit names the kind. |
 | `workers` | array | Required, non-empty; one entry per domain. |
 | `workers[].domainId` | integer | Unique within the file; also sets the worker's uid (`10000 + domainId`) when uids are separated. |
-| `workers[].binary` | absolute path | Required; must be an executable regular file. |
 | `workers[].stfSpecHash` | 32-byte hex hash | Required. |
 | `workers[].memoryLimit` | integer, bytes | Required, positive; sets the worker's `GOMEMLIMIT` (90% of this value) and, where enforced, its cgroup `memory.max`. |
 | `workers[].cpuLimit` | number, CPUs | Required, 0.01 to 1024; sets the worker's cgroup `cpu.max` where enforced. |
@@ -34,7 +34,7 @@ go build -o <dir>/ ./cmd/...
 
 The key is the 32-byte ed25519 seed as 64 hex characters, with no `0x` prefix; surrounding whitespace is trimmed. For a go-zenon wallet account it is `KeyPair.Private.Seed()`, not a mnemonic or a BIP-39 seed. A seed whose address is not `executorAddress` fails boot with exit status 78.
 
-No worker ever receives the key, its source kind, or its path or variable name: a worker's channel `Config` frame carries only its `domainId`, the executor address, its `stfSpecHash`, `confirmationDepth`, `networkName`, `storagePath`, `maxPendingBatches` and the domain's runtimeConfig, which the supervisor proves at the confirmed height before each start.
+No worker ever receives the key, its source kind, or its path or variable name: a worker's channel `Config` frame carries only its `domainId`, the executor address, its `stfSpecHash`, `confirmationDepth`, `networkName`, `storagePath`, `maxPendingBatches`, the domain's runtimeConfig and the domain record's `genesisStateRoot`, which the supervisor proves at the confirmed height before each start.
 
 ## Isolation
 
@@ -51,11 +51,11 @@ A worker's exit status, from `internal/ipc/exit.go`, drives the supervisor's res
 | 2 (or any other code) | anything not listed below | Same as 0. |
 | 3 (`ipc.ExitHalted`) | consistency fault | HALTED; never restarted. |
 | 75 (`ipc.ExitTempFail`) | source unavailable, or the domain lock is already held | Restarted with backoff; not counted toward the crash loop. |
-| 78 (`ipc.ExitConfig`) | the worker rejected its configuration | CONFIG_ERROR; never restarted. |
+| 78 (`ipc.ExitConfig`) | the worker rejected its configuration, including a plugin whose genesis root differs from the domain record's `genesisStateRoot` (it logs both roots) | CONFIG_ERROR; never restarted. |
 | killed by a signal | a liveness timeout, a malformed frame, a withdrawal store write failure, an OOM kill, or (during shutdown) the supervisor's own SIGTERM/SIGKILL | Same bucket as 0/1/2, except during the supervisor's own shutdown, when the worker simply stops. |
 | no worker started | the start read failed, or the domain is not registered at the confirmed height | Restarted with backoff; not counted toward the crash loop. |
 | no worker started | the start read's proof does not verify | HALTED; never restarted. |
-| no worker started | the domain's runtimeConfig fails Settlement's bounds, or its max_outbox_per_execution is above 32, which this build does not serve | CONFIG_ERROR; never restarted. |
+| no worker started | the domain's runtimeConfig fails Settlement's bounds, or its max_outbox_per_execution is above 32, which this build does not serve, or `workerBinaries` has no entry for its runtimeKind (the last exit names the kind) | CONFIG_ERROR; never restarted. |
 
 A worker that reports a batch whose commitment differs from the one the supervisor already holds for that batchId, without retracting it first, is a consistency fault for that domain: it is killed and HALTED, never restarted, and its last exit reads "consistency fault". Other domains continue.
 

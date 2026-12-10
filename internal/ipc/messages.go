@@ -87,6 +87,7 @@ type WorkerConfig struct {
 	StoragePath       string
 	MaxPendingBatches uint64
 	RuntimeConfig     codec.RuntimeConfig
+	GenesisStateRoot  types.Hash
 }
 
 func (WorkerConfig) Type() Type { return TypeConfig }
@@ -487,6 +488,7 @@ func encodeConfig(c WorkerConfig) ([]byte, error) {
 	w.str16(c.StoragePath)
 	w.u64(c.MaxPendingBatches)
 	w.raw(c.RuntimeConfig.Encode())
+	w.raw(c.GenesisStateRoot[:])
 	return w.buf, nil
 }
 
@@ -529,10 +531,15 @@ func decodeConfig(p []byte) (Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	genesis, err := r.fixed(32)
+	if err != nil {
+		return nil, err
+	}
 	if err := r.end(); err != nil {
 		return nil, err
 	}
 	c.RuntimeConfig = rc
+	copy(c.GenesisStateRoot[:], genesis)
 	c.DomainID = domainID
 	copy(c.ExecutorAddress[:], addr)
 	copy(c.STFSpecHash[:], hash)

@@ -196,10 +196,11 @@ func newSubmitHarness(t *testing.T, domains ...uint32) *submitHarness {
 	}
 	var ws []WorkerConfig
 	for _, d := range domains {
-		ws = append(ws, workerConfig(d, "/bin/true", 1<<30, 1))
+		ws = append(ws, workerConfig(d, 1<<30, 1))
 		h.setTip(d, 0)
 	}
 	cfg := supervisorConfig(t.TempDir(), ws...)
+	cfg.WorkerBinaries[definition.RuntimeKindWASM] = "/bin/true"
 	cfg.ExecutorAddress = harnessExecutor
 	cfg.ConfirmationDepth = harnessDepth
 	cfg.PillarName = "pillar-a"

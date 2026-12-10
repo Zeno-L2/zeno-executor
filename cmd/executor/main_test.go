@@ -281,10 +281,10 @@ func runWithProbe(t *testing.T, marker string, keySource map[string]any, inherit
 		"confirmationDepth":   float64(2),
 		"storagePath":         storage,
 		"submissionKeySource": keySource,
+		"workerBinaries":      map[string]any{"0": probeBin},
 		"workers": []any{
 			map[string]any{
 				"domainId":    float64(1),
-				"binary":      probeBin,
 				"stfSpecHash": validHash,
 				"memoryLimit": float64(268435456),
 				"cpuLimit":    1.0,
@@ -432,6 +432,7 @@ func runWithProbe(t *testing.T, marker string, keySource map[string]any, inherit
 		StoragePath:       storage,
 		MaxPendingBatches: 8,
 		RuntimeConfig:     wantRuntimeConfig,
+		GenesisStateRoot:  fx.Expected.DomainRecord.GenesisStateRoot,
 	}
 	if gotCfg != wantCfg {
 		t.Errorf("Config frame = %+v, want %+v", gotCfg, wantCfg)
@@ -664,10 +665,10 @@ func TestBootRejectsMismatchedKey(t *testing.T) {
 			"kind": "ENV",
 			"name": "EXECUTOR_KEY",
 		},
+		"workerBinaries": map[string]any{"0": probeBin},
 		"workers": []any{
 			map[string]any{
 				"domainId":    float64(1),
-				"binary":      probeBin,
 				"stfSpecHash": validHash,
 				"memoryLimit": float64(268435456),
 				"cpuLimit":    1.0,

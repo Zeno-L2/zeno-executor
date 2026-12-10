@@ -98,6 +98,16 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 		return ipc.ExitConfig
 	}
 
+	root, err := recovery.GenesisRoot(plugin)
+	if err != nil {
+		log.Printf("genesis: %v", err)
+		return ipc.ExitConfig
+	}
+	if root != cfg.GenesisStateRoot {
+		log.Printf("genesis: the plugin's genesis root %s is not the domain record's genesisStateRoot %s; refusing the domain", root, cfg.GenesisStateRoot)
+		return ipc.ExitConfig
+	}
+
 	rt := runtime.New(runtime.Config{
 		DomainID:          cfg.DomainID,
 		ExecutorID:        cfg.ExecutorAddress.String(),

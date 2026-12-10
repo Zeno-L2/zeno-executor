@@ -574,10 +574,10 @@ func writeConfig(t *testing.T, dir, workerBin string) (configPath, storagePath s
 		"confirmationDepth":   confirmationDepth,
 		"storagePath":         storagePath,
 		"submissionKeySource": map[string]any{"kind": "FILE", "path": keyPath},
+		"workerBinaries":      map[string]any{"0": workerBin},
 		"workers": []any{
 			map[string]any{
 				"domainId":    domainID,
-				"binary":      workerBin,
 				"stfSpecHash": stfSpecHash.String(),
 				"memoryLimit": 1073741824,
 				"cpuLimit":    1.0,
