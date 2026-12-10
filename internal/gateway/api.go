@@ -75,8 +75,8 @@ func (s *Server) domainOf(raw json.RawMessage) (*Chain, error) {
 
 // tagHead is one tag of zeno_getHead.
 type tagHead struct {
-	BatchID       uint64     `json:"batchId"`
-	LastInputSeq  uint64     `json:"lastInputSeq"`
+	BatchID       domain.U64 `json:"batchId"`
+	LastInputSeq  domain.U64 `json:"lastInputSeq"`
 	PostStateRoot types.Hash `json:"postStateRoot"`
 	Verified      bool       `json:"verified"`
 }
@@ -84,12 +84,12 @@ type tagHead struct {
 // headResult is zeno_getHead's result. A tag no batch has reached is
 // null.
 type headResult struct {
-	DomainID       uint32   `json:"domainId"`
-	Status         Status   `json:"status"`
-	InconsistentAt *uint64  `json:"inconsistentAt"`
-	Pending        *tagHead `json:"pending"`
-	Latest         *tagHead `json:"latest"`
-	Finalized      *tagHead `json:"finalized"`
+	DomainID       uint32      `json:"domainId"`
+	Status         Status      `json:"status"`
+	InconsistentAt *domain.U64 `json:"inconsistentAt"`
+	Pending        *tagHead    `json:"pending"`
+	Latest         *tagHead    `json:"latest"`
+	Finalized      *tagHead    `json:"finalized"`
 }
 
 // chainInfoResult is zeno_chainInfo's result.
@@ -100,9 +100,18 @@ type chainInfoResult struct {
 	RuntimeKind    *string          `json:"runtimeKind"`
 	StfSpecHash    *types.Hash      `json:"stfSpecHash"`
 	Status         Status           `json:"status"`
-	InconsistentAt *uint64          `json:"inconsistentAt"`
+	InconsistentAt *domain.U64      `json:"inconsistentAt"`
 	Profiles       []domain.Profile `json:"profiles"`
 	Views          []domain.View    `json:"views"`
+}
+
+// u64Ptr returns p as a wire u64, nil when p is nil.
+func u64Ptr(p *uint64) *domain.U64 {
+	if p == nil {
+		return nil
+	}
+	u := domain.U64(*p)
+	return &u
 }
 
 // headTag returns b as a tag of h, nil when b is nil.
@@ -111,8 +120,8 @@ func headTag(b *BatchHead, h Head) *tagHead {
 		return nil
 	}
 	return &tagHead{
-		BatchID:       b.BatchID,
-		LastInputSeq:  b.LastInputSeq,
+		BatchID:       domain.U64(b.BatchID),
+		LastInputSeq:  domain.U64(b.LastInputSeq),
 		PostStateRoot: b.PostStateRoot,
 		Verified:      isVerified(h, b.BatchID),
 	}
@@ -138,7 +147,7 @@ func headResultOf(c *Chain, h Head) headResult {
 	return headResult{
 		DomainID:       c.cfg.DomainID,
 		Status:         h.Status,
-		InconsistentAt: h.InconsistentAt,
+		InconsistentAt: u64Ptr(h.InconsistentAt),
 		Pending:        pending,
 		Latest:         headTag(h.Latest, h),
 		Finalized:      headTag(h.Finalized, h),
@@ -158,7 +167,7 @@ func (s *Server) chainInfo(params []json.RawMessage, _ *budget) (any, error) {
 		DomainID:       c.cfg.DomainID,
 		NetworkName:    s.networkName,
 		Status:         h.Status,
-		InconsistentAt: h.InconsistentAt,
+		InconsistentAt: u64Ptr(h.InconsistentAt),
 		Profiles:       []domain.Profile{},
 		Views:          []domain.View{},
 	}
@@ -183,20 +192,21 @@ type tag struct {
 	id   uint64
 }
 
-var errBadTag = &rpcError{codeInvalidParams, `invalid params: tag must be "pending", "latest", "finalized" or a batch id`}
+var errBadTag = &rpcError{codeInvalidParams, `invalid params: tag must be "pending", "latest", "finalized" or a batch id as a decimal string`}
 
 // parseTag decodes raw as a tag.
 func parseTag(raw json.RawMessage) (tag, error) {
 	switch {
 	case startsWith(raw, '"'):
 		var name string
-		if json.Unmarshal(raw, &name) != nil || (name != "pending" && name != "latest" && name != "finalized") {
+		if json.Unmarshal(raw, &name) != nil {
 			return tag{}, errBadTag
 		}
-		return tag{name: name}, nil
-	case len(raw) > 0 && raw[0] >= '0' && raw[0] <= '9':
-		var id uint64
-		if json.Unmarshal(raw, &id) != nil {
+		if name == "pending" || name == "latest" || name == "finalized" {
+			return tag{name: name}, nil
+		}
+		id, err := domain.ParseU64(name)
+		if err != nil {
 			return tag{}, errBadTag
 		}
 		return tag{id: id}, nil
@@ -343,13 +353,13 @@ func (b hexBytes) MarshalText() ([]byte, error) { return []byte(hex.EncodeToStri
 
 // receiptJSON is one receipt.
 type receiptJSON struct {
-	InputIndex    uint64     `json:"inputIndex"`
+	InputIndex    domain.U64 `json:"inputIndex"`
 	InputHash     types.Hash `json:"inputHash"`
-	BatchID       uint64     `json:"batchId"`
+	BatchID       domain.U64 `json:"batchId"`
 	ContractID    types.Hash `json:"contractId"`
 	CodeHash      types.Hash `json:"codeHash"`
 	Status        string     `json:"status"`
-	GasUsed       uint64     `json:"gasUsed"`
+	GasUsed       domain.U64 `json:"gasUsed"`
 	AbortCode     int32      `json:"abortCode"`
 	StateDiffHash types.Hash `json:"stateDiffHash"`
 	ReturnHash    types.Hash `json:"returnHash"`
@@ -362,7 +372,7 @@ type receiptJSON struct {
 // eventJSON is one event.
 type eventJSON struct {
 	ContractID types.Hash   `json:"contractId"`
-	InputIndex uint64       `json:"inputIndex"`
+	InputIndex domain.U64   `json:"inputIndex"`
 	EventIndex uint32       `json:"eventIndex"`
 	Topics     []types.Hash `json:"topics"`
 	Data       hexBytes     `json:"data"`
@@ -373,7 +383,7 @@ type eventJSON struct {
 type outboxJSON struct {
 	OutboxID       types.Hash     `json:"outboxId"`
 	SourceContract types.Hash     `json:"sourceContract"`
-	InputIndex     uint64         `json:"inputIndex"`
+	InputIndex     domain.U64     `json:"inputIndex"`
 	OutboxIndex    uint32         `json:"outboxIndex"`
 	Kind           string         `json:"kind"`
 	TargetContract *types.Hash    `json:"targetContract"`
@@ -385,13 +395,13 @@ type outboxJSON struct {
 
 func receiptJSONOf(rc codec.Receipt) receiptJSON {
 	return receiptJSON{
-		InputIndex:    rc.InputIndex,
+		InputIndex:    domain.U64(rc.InputIndex),
 		InputHash:     rc.InputHash,
-		BatchID:       rc.BatchID,
+		BatchID:       domain.U64(rc.BatchID),
 		ContractID:    rc.ContractID,
 		CodeHash:      rc.CodeHash,
 		Status:        rc.Status.String(),
-		GasUsed:       rc.GasUsed,
+		GasUsed:       domain.U64(rc.GasUsed),
 		AbortCode:     rc.AbortCode,
 		StateDiffHash: rc.StateDiffHash,
 		ReturnHash:    rc.ReturnHash,
@@ -421,7 +431,7 @@ func eventJSONOf(ev codec.Event) eventJSON {
 	}
 	return eventJSON{
 		ContractID: ev.ContractID,
-		InputIndex: ev.InputIndex,
+		InputIndex: domain.U64(ev.InputIndex),
 		EventIndex: ev.EventIndex,
 		Topics:     topics,
 		Data:       ev.Data,
@@ -445,7 +455,7 @@ func outboxOf(domainID uint32, batchID uint64, enc []byte) (outboxJSON, error) {
 func outboxJSONOf(m codec.OutboxMessage) (outboxJSON, error) {
 	out := outboxJSON{
 		SourceContract: m.SourceContract,
-		InputIndex:     m.InputIndex,
+		InputIndex:     domain.U64(m.InputIndex),
 		OutboxIndex:    m.OutboxIndex,
 		Payload:        m.Payload,
 	}
@@ -472,10 +482,10 @@ func outboxJSONOf(m codec.OutboxMessage) (outboxJSON, error) {
 // batchResult is zeno_getBatch's result.
 type batchResult struct {
 	DomainID      uint32      `json:"domainId"`
-	BatchID       uint64      `json:"batchId"`
+	BatchID       domain.U64  `json:"batchId"`
 	Verified      bool        `json:"verified"`
-	FirstInputSeq uint64      `json:"firstInputSeq"`
-	LastInputSeq  uint64      `json:"lastInputSeq"`
+	FirstInputSeq domain.U64  `json:"firstInputSeq"`
+	LastInputSeq  domain.U64  `json:"lastInputSeq"`
 	PreStateRoot  types.Hash  `json:"preStateRoot"`
 	PostStateRoot types.Hash  `json:"postStateRoot"`
 	ReceiptRoot   types.Hash  `json:"receiptRoot"`
@@ -486,7 +496,7 @@ type batchResult struct {
 
 // batchItem is one input of zeno_getBatch.
 type batchItem struct {
-	GlobalInputIndex uint64     `json:"globalInputIndex"`
+	GlobalInputIndex domain.U64 `json:"globalInputIndex"`
 	SendHash         types.Hash `json:"sendHash"`
 	Status           string     `json:"status"`
 }
@@ -495,10 +505,10 @@ type batchItem struct {
 // reader's decoded input, or null.
 type receiptResult struct {
 	DomainID         uint32        `json:"domainId"`
-	BatchID          uint64        `json:"batchId"`
+	BatchID          domain.U64    `json:"batchId"`
 	Verified         bool          `json:"verified"`
 	Tag              string        `json:"tag"`
-	GlobalInputIndex uint64        `json:"globalInputIndex"`
+	GlobalInputIndex domain.U64    `json:"globalInputIndex"`
 	SendHash         types.Hash    `json:"sendHash"`
 	Sender           types.Address `json:"sender"`
 	Receipt          receiptJSON   `json:"receipt"`
@@ -512,7 +522,7 @@ type receiptResult struct {
 // path is absent and "" when it is present and empty.
 type stateResult struct {
 	DomainID      uint32     `json:"domainId"`
-	BatchID       uint64     `json:"batchId"`
+	BatchID       domain.U64 `json:"batchId"`
 	Verified      bool       `json:"verified"`
 	PostStateRoot types.Hash `json:"postStateRoot"`
 	Path          types.Hash `json:"path"`
@@ -523,7 +533,7 @@ type stateResult struct {
 // proofResult is zeno_getProof's result.
 type proofResult struct {
 	DomainID      uint32      `json:"domainId"`
-	BatchID       uint64      `json:"batchId"`
+	BatchID       domain.U64  `json:"batchId"`
 	Verified      bool        `json:"verified"`
 	PostStateRoot types.Hash  `json:"postStateRoot"`
 	Proofs        []pathProof `json:"proofs"`
@@ -569,14 +579,14 @@ func (s *Server) getBatch(params []json.RawMessage, _ *budget) (any, error) {
 		if err != nil {
 			return nil, damaged(key, err)
 		}
-		items = append(items, batchItem{g, in.SendHash, rc.Status.String()})
+		items = append(items, batchItem{domain.U64(g), in.SendHash, rc.Status.String()})
 	}
 	return batchResult{
 		DomainID:      c.cfg.DomainID,
-		BatchID:       r.id,
+		BatchID:       domain.U64(r.id),
 		Verified:      isVerified(r.head, r.id),
-		FirstInputSeq: bv.FirstInputSeq,
-		LastInputSeq:  bv.LastInputSeq,
+		FirstInputSeq: domain.U64(bv.FirstInputSeq),
+		LastInputSeq:  domain.U64(bv.LastInputSeq),
 		PreStateRoot:  bv.PreStateRoot,
 		PostStateRoot: bv.PostStateRoot,
 		ReceiptRoot:   bv.ReceiptRoot,
@@ -675,10 +685,10 @@ func (s *Server) receiptFrom(c *Chain, v *indexView, h types.Hash) (*receiptResu
 	}
 	return &receiptResult{
 		DomainID:         c.cfg.DomainID,
-		BatchID:          r.id,
+		BatchID:          domain.U64(r.id),
 		Verified:         isVerified(r.head, r.id),
 		Tag:              reached(r.head, r.id),
-		GlobalInputIndex: g,
+		GlobalInputIndex: domain.U64(g),
 		SendHash:         in.SendHash,
 		Sender:           in.Sender,
 		Receipt:          receiptJSONOf(rc),
@@ -693,10 +703,10 @@ func (s *Server) receiptFrom(c *Chain, v *indexView, h types.Hash) (*receiptResu
 // input and its events against its batch's receiptRoot.
 type receiptProofResult struct {
 	DomainID         uint32       `json:"domainId"`
-	BatchID          uint64       `json:"batchId"`
+	BatchID          domain.U64   `json:"batchId"`
 	Verified         bool         `json:"verified"`
 	Tag              string       `json:"tag"`
-	GlobalInputIndex uint64       `json:"globalInputIndex"`
+	GlobalInputIndex domain.U64   `json:"globalInputIndex"`
 	ReceiptRoot      types.Hash   `json:"receiptRoot"`
 	InputData        hexBytes     `json:"inputData"`      // canonical input encoding
 	Receipt          hexBytes     `json:"receipt"`        // canonical encoding
@@ -810,10 +820,10 @@ func (s *Server) receiptProofIn(c *Chain, h types.Hash) (*receiptProofResult, er
 	}
 	return &receiptProofResult{
 		DomainID:         c.cfg.DomainID,
-		BatchID:          r.id,
+		BatchID:          domain.U64(r.id),
 		Verified:         isVerified(r.head, r.id),
 		Tag:              reached(r.head, r.id),
-		GlobalInputIndex: g,
+		GlobalInputIndex: domain.U64(g),
 		ReceiptRoot:      bv.ReceiptRoot,
 		InputData:        in.InputData,
 		Receipt:          leaves[idx],
@@ -857,7 +867,7 @@ func (s *Server) getStateAt(params []json.RawMessage, _ *budget) (any, error) {
 	present, value, _ := r.version.Prove(trie.Path(path))
 	res := stateResult{
 		DomainID:      c.cfg.DomainID,
-		BatchID:       r.id,
+		BatchID:       domain.U64(r.id),
 		Verified:      isVerified(r.head, r.id),
 		PostStateRoot: r.root,
 		Path:          path,
@@ -905,7 +915,7 @@ func (s *Server) getProof(params []json.RawMessage, _ *budget) (any, error) {
 	}
 	return proofResult{
 		DomainID:      c.cfg.DomainID,
-		BatchID:       r.id,
+		BatchID:       domain.U64(r.id),
 		Verified:      isVerified(r.head, r.id),
 		PostStateRoot: r.root,
 		Proofs:        proofs,
@@ -1036,7 +1046,7 @@ func visibleBatch(c *Chain, v *indexView, id uint64) (r tagRead, bv batchValue, 
 
 // rawPrefix returns a raw file result's bytes before the file's hex.
 func rawPrefix(c *Chain, r tagRead, h types.Hash, key string) []byte {
-	return fmt.Appendf(nil, `{"domainId":%d,"batchId":%d,"verified":%t,"daHash":"%s","%s":"`,
+	return fmt.Appendf(nil, `{"domainId":%d,"batchId":"%d","verified":%t,"daHash":"%s","%s":"`,
 		c.cfg.DomainID, r.id, isVerified(r.head, r.id), h, key)
 }
 
@@ -1064,7 +1074,7 @@ var errOutboxBusy = errors.New("processedOutbox reads are at their cap")
 // arguments for one outbox message and its processedOutbox state.
 type outboxProofResult struct {
 	DomainID        uint32     `json:"domainId"`
-	BatchID         uint64     `json:"batchId"`
+	BatchID         domain.U64 `json:"batchId"`
 	Verified        bool       `json:"verified"`
 	Tag             string     `json:"tag"`
 	OutboxID        types.Hash `json:"outboxId"`
@@ -1173,7 +1183,7 @@ func (s *Server) outboxProofIn(c *Chain, id types.Hash, b *budget) (*outboxProof
 	}
 	return &outboxProofResult{
 		DomainID:        c.cfg.DomainID,
-		BatchID:         r.id,
+		BatchID:         domain.U64(r.id),
 		Verified:        isVerified(r.head, r.id),
 		Tag:             reached(r.head, r.id),
 		OutboxID:        id,

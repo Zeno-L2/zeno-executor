@@ -28,11 +28,12 @@ import (
 // against Settlement and whose call matches its simulation, and then the
 // deploy and payable call of a contract that burns part of its claimed
 // deposit, whose custody balance both gateways prove and whose burn the
-// executor relays and the Token contract receives, and then a
-// second executor from pillar dev2, each following the other's
-// accepted batches with a re-cut across a fee-epoch change, while
-// relays of the other's batches wait for its own and are taken over
-// once it stops.
+// executor relays and the Token contract receives, and then a live
+// change of the domain's runtimeConfig through Settlement's time
+// challenge, and then a second executor from pillar dev2, each
+// following the other's accepted batches with a re-cut across a
+// fee-epoch change, while relays of the other's batches wait for its
+// own and are taken over once it stops.
 func TestSubmissionOnDevnet(t *testing.T) {
 	t.Logf("phase 1: setup")
 	d := newDevnet(t)
@@ -212,7 +213,9 @@ func TestSubmissionOnDevnet(t *testing.T) {
 	t.Logf("phase 6: a contract's state, proofs and simulation, and a contract's burn")
 	d.contractPhase(local, remote, last+1)
 	d.burnPhase(local, remote, storage)
-	t.Logf("phase 7: two executors that follow each other's batches across a fee-epoch change")
+	t.Logf("phase 7: a live runtimeConfig change")
+	d.reconfigPhase(local, remote, e5)
+	t.Logf("phase 8: two executors that follow each other's batches across a fee-epoch change")
 	running := d.followPhase(&runner{pillar: pillarName, address: executorAddress, config: configPath, storage: storage, prefix: "executor", starts: 5, exec: e5, local: local}, remote, executorBin, workerBin, gatewayBin)
 	remote.stop()
 	local.stop()

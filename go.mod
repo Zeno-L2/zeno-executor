@@ -10,7 +10,7 @@ require (
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
 	github.com/tetratelabs/wazero v1.8.2
-	github.com/zenon-network/go-zenon v0.0.0-20261203180159-6acff84af6e0
+	github.com/zenon-network/go-zenon v0.0.0-20261210093545-1622f4339e3a
 	golang.org/x/crypto v0.59.0
 )
 
@@ -46,5 +46,5 @@ require (
 
 // The go-zenon checkout must be at this commit with an unmodified
 // tree; scripts/check-go-zenon.sh checks it on every build path.
-// go-zenon-commit: 6acff84af6e01764b69cf32ec654fcc39bc53edf
+// go-zenon-commit: 1622f4339e3aa6729714234dab002cdc5d946d0c
 replace github.com/zenon-network/go-zenon => ../../zenon-network/go-zenon

@@ -23,6 +23,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/simipc"
+	"github.com/Zeno-L2/zeno-executor/internal/znnd"
 	"github.com/Zeno-L2/zeno-executor/runtime"
 )
 
@@ -91,6 +92,10 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 		return ipc.ExitConfig
 	}
 	log.SetPrefix(fmt.Sprintf("worker %d: ", cfg.DomainID))
+	if err := znnd.CheckBuildNetwork(cfg.NetworkName); err != nil {
+		log.Printf("config: %v", err)
+		return ipc.ExitConfig
+	}
 
 	plugin, err := newPlugin(cfg)
 	if err != nil {

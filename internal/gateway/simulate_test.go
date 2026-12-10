@@ -314,41 +314,41 @@ var (
 
 // simCallJSON is a CallL2 input whose payload is cmd.
 func simCallJSON(cmd string, plasma uint64) string {
-	return fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s","payload":"%x","plasmaLimit":%d}`, simSender, simTarget, cmd, plasma)
+	return fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s","payload":"%x","plasmaLimit":"%d"}`, simSender, simTarget, cmd, plasma)
 }
 
 // simOut decodes zeno_simulate's result.
 type simOut struct {
-	DomainID       uint32 `json:"domainId"`
-	BatchID        uint64 `json:"batchId"`
-	PostStateRoot  string `json:"postStateRoot"`
-	Verified       bool   `json:"verified"`
-	Simulated      bool   `json:"simulated"`
-	InputIndex     uint64 `json:"inputIndex"`
-	MomentumHeight uint64 `json:"momentumHeight"`
-	MomentumTime   uint64 `json:"momentumTime"`
-	MomentumHash   string `json:"momentumHash"`
-	Status         string `json:"status"`
-	GasUsed        uint64 `json:"gasUsed"`
-	AbortCode      int32  `json:"abortCode"`
-	ContractID     string `json:"contractId"`
-	CodeHash       string `json:"codeHash"`
-	ReturnData     string `json:"returnData"`
+	DomainID       uint32     `json:"domainId"`
+	BatchID        domain.U64 `json:"batchId"`
+	PostStateRoot  string     `json:"postStateRoot"`
+	Verified       bool       `json:"verified"`
+	Simulated      bool       `json:"simulated"`
+	InputIndex     domain.U64 `json:"inputIndex"`
+	MomentumHeight domain.U64 `json:"momentumHeight"`
+	MomentumTime   domain.U64 `json:"momentumTime"`
+	MomentumHash   string     `json:"momentumHash"`
+	Status         string     `json:"status"`
+	GasUsed        domain.U64 `json:"gasUsed"`
+	AbortCode      int32      `json:"abortCode"`
+	ContractID     string     `json:"contractId"`
+	CodeHash       string     `json:"codeHash"`
+	ReturnData     string     `json:"returnData"`
 	Events         []struct {
-		ContractID string   `json:"contractId"`
-		InputIndex uint64   `json:"inputIndex"`
-		EventIndex uint32   `json:"eventIndex"`
-		Topics     []string `json:"topics"`
-		Data       string   `json:"data"`
+		ContractID string     `json:"contractId"`
+		InputIndex domain.U64 `json:"inputIndex"`
+		EventIndex uint32     `json:"eventIndex"`
+		Topics     []string   `json:"topics"`
+		Data       string     `json:"data"`
 	} `json:"events"`
 	Outbox []struct {
-		OutboxID       *string `json:"outboxId"`
-		SourceContract string  `json:"sourceContract"`
-		InputIndex     uint64  `json:"inputIndex"`
-		OutboxIndex    uint32  `json:"outboxIndex"`
-		Kind           string  `json:"kind"`
-		TargetContract *string `json:"targetContract"`
-		Payload        string  `json:"payload"`
+		OutboxID       *string    `json:"outboxId"`
+		SourceContract string     `json:"sourceContract"`
+		InputIndex     domain.U64 `json:"inputIndex"`
+		OutboxIndex    uint32     `json:"outboxIndex"`
+		Kind           string     `json:"kind"`
+		TargetContract *string    `json:"targetContract"`
+		Payload        string     `json:"payload"`
 	} `json:"outbox"`
 	StateDiff []struct {
 		Path  string  `json:"path"`
@@ -755,7 +755,7 @@ func TestSimulateInputs(t *testing.T) {
 		t.Fatalf("outbox = %+v", out.Outbox)
 	}
 
-	for _, tag := range []string{"", `null`, `"pending"`, `2`, `1`} {
+	for _, tag := range []string{"", `null`, `"pending"`, `"2"`, `"1"`} {
 		if got := simulateOK(t, r.srv, simCallJSON("", 1), tag); got.InputIndex != 9 {
 			t.Fatalf("tag %q: inputIndex = %d, want 9 whatever the tag", tag, got.InputIndex)
 		}
@@ -764,7 +764,7 @@ func TestSimulateInputs(t *testing.T) {
 		t.Fatalf("pending: batch %d root %s", got.BatchID, got.PostStateRoot)
 	}
 
-	dep := fmt.Sprintf(`{"kind":"Deposit","sender":"%s","targetContract":"%s","deposit":{"asset":"%s","amount":"5"},"plasmaLimit":77}`, simSender, simTarget, types.Hash(fixtureAsset))
+	dep := fmt.Sprintf(`{"kind":"Deposit","sender":"%s","targetContract":"%s","deposit":{"asset":"%s","amount":"5"},"plasmaLimit":"77"}`, simSender, simTarget, types.Hash(fixtureAsset))
 	depWant, err := codec.Input{Args: codec.DepositArgs{TargetContract: simTarget, PlasmaLimit: 77, DepositAsset: fixtureAsset, DepositAmount: codec.U256{31: 5}}}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -835,9 +835,10 @@ func TestSimulateInputErrors(t *testing.T) {
 	kindMsg := `invalid params: input.kind must be "CallL2" or "Deposit"`
 	send, tgt := simSender.String(), simTarget.String()
 	call := func(extra string) string {
-		return fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s","plasmaLimit":1%s}`, send, tgt, extra)
+		return fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s","plasmaLimit":"1"%s}`, send, tgt, extra)
 	}
 	badAmount := "invalid params: input.deposit.amount must be a decimal string below 2^256"
+	badLimit := `invalid params: input.plasmaLimit must be a decimal string from "0" to "18446744073709551615"`
 	asset := types.Hash(fixtureAsset).String()
 	dep := func(amount string) string {
 		return call(fmt.Sprintf(`,"deposit":{"asset":"%s","amount":%s}`, asset, amount))
@@ -880,9 +881,11 @@ func TestSimulateInputErrors(t *testing.T) {
 		{"amount 2^256", dep(`"115792089237316195423570985008687907853269984665640564039457584007913129639936"`), badAmount},
 		{"asset not canonical", call(fmt.Sprintf(`,"deposit":{"asset":"%s","amount":"1"}`, noncanon)), "invalid params: input does not encode:"},
 		{"plasmaLimit missing", fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s"}`, send, tgt), "invalid params: input.plasmaLimit is required"},
-		{"plasmaLimit negative", strings.Replace(call(""), `"plasmaLimit":1`, `"plasmaLimit":-1`, 1), "invalid params: input.plasmaLimit must be an integer from 0 to 18446744073709551615"},
-		{"plasmaLimit string", strings.Replace(call(""), `"plasmaLimit":1`, `"plasmaLimit":"1"`, 1), "invalid params: input.plasmaLimit must be an integer from 0 to 18446744073709551615"},
-		{"plasmaLimit fraction", strings.Replace(call(""), `"plasmaLimit":1`, `"plasmaLimit":1.5`, 1), "invalid params: input.plasmaLimit must be an integer from 0 to 18446744073709551615"},
+		{"plasmaLimit negative", strings.Replace(call(""), `"plasmaLimit":"1"`, `"plasmaLimit":"-1"`, 1), badLimit},
+		{"plasmaLimit number", strings.Replace(call(""), `"plasmaLimit":"1"`, `"plasmaLimit":1`, 1), badLimit},
+		{"plasmaLimit fraction", strings.Replace(call(""), `"plasmaLimit":"1"`, `"plasmaLimit":"1.5"`, 1), badLimit},
+		{"plasmaLimit leading zero", strings.Replace(call(""), `"plasmaLimit":"1"`, `"plasmaLimit":"01"`, 1), badLimit},
+		{"plasmaLimit 2^64", strings.Replace(call(""), `"plasmaLimit":"1"`, `"plasmaLimit":"18446744073709551616"`, 1), badLimit},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -894,7 +897,7 @@ func TestSimulateInputErrors(t *testing.T) {
 	}
 	requireRPCErr(t, r.srv, "zeno_simulate", simParams(call(""), `"bogus"`), -32602, "")
 	requireRPCErr(t, r.srv, "zeno_simulate", simParams(call(""), `"finalized"`), -32006, "no simulator is free; retry later")
-	requireRPCErr(t, r.srv, "zeno_simulate", simParams(call(""), `9`), -32004, "")
+	requireRPCErr(t, r.srv, "zeno_simulate", simParams(call(""), `"9"`), -32004, "")
 }
 
 // simAsync runs a simulation on its own goroutine.
@@ -1717,7 +1720,7 @@ func TestSimulateHostileReads(t *testing.T) {
 
 // simModuleCall is a CallL2 simulation input for target c from X.
 func simModuleCall(x types.Address, c types.Hash) string {
-	return fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s","plasmaLimit":10000000}`, x, c)
+	return fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s","plasmaLimit":"10000000"}`, x, c)
 }
 
 func TestSimulateEqualsBatch(t *testing.T) {
@@ -1813,8 +1816,8 @@ func TestSimulateEqualsBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if out.Status != rc.Status.String() || out.GasUsed != rc.GasUsed || out.AbortCode != rc.AbortCode ||
-			out.ContractID != rc.ContractID.String() || out.CodeHash != rc.CodeHash.String() || out.InputIndex != rc.InputIndex || out.InputIndex != g {
+		if out.Status != rc.Status.String() || out.GasUsed != domain.U64(rc.GasUsed) || out.AbortCode != rc.AbortCode ||
+			out.ContractID != rc.ContractID.String() || out.CodeHash != rc.CodeHash.String() || out.InputIndex != domain.U64(rc.InputIndex) || out.InputIndex != domain.U64(g) {
 			t.Errorf("preview %+v differs from receipt %+v", out, rc)
 		}
 		expected, err := simResultOf(r.c, tagRead{}, &simJob{}, simOutcome{exec: want})
@@ -1833,7 +1836,7 @@ func TestSimulateEqualsBatch(t *testing.T) {
 			!reflect.DeepEqual(out.Outbox, exp.Outbox) || !reflect.DeepEqual(out.StateDiff, exp.StateDiff) {
 			t.Errorf("preview effects differ from the bundle record:\npreview %+v\nbatch   %+v", out, exp)
 		}
-		if out.BatchID != uint64(k-1) || out.PostStateRoot != cs[k-1].PostStateRoot.String() || out.MomentumHeight != 10 ||
+		if out.BatchID != domain.U64(uint64(k-1)) || out.PostStateRoot != cs[k-1].PostStateRoot.String() || out.MomentumHeight != 10 ||
 			out.MomentumTime != simMomentumTime || out.MomentumHash != simMomentumHash.String() || out.Verified || !out.Simulated {
 			t.Errorf("preview context = %+v", out)
 		}

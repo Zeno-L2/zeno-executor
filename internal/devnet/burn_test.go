@@ -101,13 +101,13 @@ func bigU256(v uint64) codec.U256 {
 // burnOutboxView is one message of a receipt's outbox, as the gateway
 // serves it.
 type burnOutboxView struct {
-	OutboxID       string `json:"outboxId"`
-	SourceContract string `json:"sourceContract"`
-	InputIndex     uint64 `json:"inputIndex"`
-	OutboxIndex    uint32 `json:"outboxIndex"`
-	Kind           string `json:"kind"`
-	AssetID        string `json:"assetId"`
-	Amount         string `json:"amount"`
+	OutboxID       string      `json:"outboxId"`
+	SourceContract string      `json:"sourceContract"`
+	InputIndex     json.Number `json:"inputIndex"` // a string from the gateway, a number from zeno-exec
+	OutboxIndex    uint32      `json:"outboxIndex"`
+	Kind           string      `json:"kind"`
+	AssetID        string      `json:"assetId"`
+	Amount         string      `json:"amount"`
 }
 
 // burnPhase deploys burnModule as a one-chunk chunked input, calls it
@@ -190,7 +190,7 @@ func (d *devnet) burnPhase(local, remote *gatewayProc, storage string) {
 	}
 	outboxID := codec.OutboxID(domainID, rv.BatchID, rv.GlobalInputIndex, 0)
 	want := burnOutboxView{
-		OutboxID: outboxID.String(), SourceContract: cid.String(), InputIndex: rv.GlobalInputIndex, OutboxIndex: 0,
+		OutboxID: outboxID.String(), SourceContract: cid.String(), InputIndex: json.Number(fmt.Sprint(rv.GlobalInputIndex)), OutboxIndex: 0,
 		Kind: "L1_BURN", AssetID: hex.EncodeToString(znn[:]), Amount: fmt.Sprint(burnAmount),
 	}
 	if len(outbox) != 1 || outbox[0] != want {
@@ -202,7 +202,7 @@ func (d *devnet) burnPhase(local, remote *gatewayProc, storage string) {
 	_, entry := d.acceptedEntry(rv.BatchID)
 	path := contractPath(cid, custodyKey(znn))
 	var pr proofResult
-	both(t, local, remote, "zeno_getProof", fmt.Sprintf(`[1,["%s"],%d]`, path, rv.BatchID), &pr)
+	both(t, local, remote, "zeno_getProof", fmt.Sprintf(`[1,["%s"],"%d"]`, path, rv.BatchID), &pr)
 	custody := bigU256(burnDeposit - burnAmount)
 	if pr.BatchID != rv.BatchID || !pr.Verified || pr.PostStateRoot != entry.PostStateRoot.String() || len(pr.Proofs) != 1 {
 		t.Fatalf("zeno_getProof result is %+v, want batch %d, verified, root %s and one proof", pr, rv.BatchID, entry.PostStateRoot)
@@ -349,7 +349,7 @@ func TestBurnContract(t *testing.T) {
 		t.Fatalf("call status %s with claimed deposit %s, want SUCCESS and %d", call.Status, call.ClaimedDeposit, burnDeposit)
 	}
 	wantBurn := burnOutboxView{
-		OutboxID: "", SourceContract: cid.String(), InputIndex: 2, OutboxIndex: 0,
+		OutboxID: "", SourceContract: cid.String(), InputIndex: "2", OutboxIndex: 0,
 		Kind: "L1_BURN", AssetID: hex.EncodeToString(znn[:]), Amount: fmt.Sprint(burnAmount),
 	}
 	if len(call.Outbox) != 1 || call.Outbox[0] != wantBurn {

@@ -611,7 +611,7 @@ func TestRunStartsSimulators(t *testing.T) {
 		t.Fatalf("a simulator did not start:\n%s", logs.String())
 	}
 
-	input := fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s","plasmaLimit":1}`, types.Address{1}, types.Hash{2})
+	input := fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s","plasmaLimit":"1"}`, types.Address{1}, types.Hash{2})
 	code, body := rpcPost(t, addr, `{"jsonrpc":"2.0","method":"zeno_simulate","params":[1,`+input+`],"id":1}`)
 	if code != 200 || strings.Contains(body, "simulation is disabled") || !strings.Contains(body, `"error"`) {
 		t.Fatalf("zeno_simulate: status %d body %s", code, body)

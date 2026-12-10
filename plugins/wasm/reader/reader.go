@@ -65,7 +65,7 @@ type inputHead struct {
 type callInput struct {
 	inputHead
 	TargetContract types.Hash `json:"targetContract"`
-	PlasmaLimit    uint64     `json:"plasmaLimit"`
+	PlasmaLimit    domain.U64 `json:"plasmaLimit"`
 	DepositAsset   hexBytes   `json:"depositAsset"`
 	DepositAmount  string     `json:"depositAmount"`
 	Payload        hexBytes   `json:"payload"`
@@ -74,7 +74,7 @@ type callInput struct {
 type depositInput struct {
 	inputHead
 	TargetContract types.Hash `json:"targetContract"`
-	PlasmaLimit    uint64     `json:"plasmaLimit"`
+	PlasmaLimit    domain.U64 `json:"plasmaLimit"`
 	DepositAsset   hexBytes   `json:"depositAsset"`
 	DepositAmount  string     `json:"depositAmount"`
 }
@@ -82,15 +82,15 @@ type depositInput struct {
 type buyStorageInput struct {
 	inputHead
 	ContractID types.Hash `json:"contractId"`
-	Bytes      uint64     `json:"bytes"`
+	Bytes      domain.U64 `json:"bytes"`
 }
 
 type chunkedInput struct {
 	inputHead
 	TargetContract types.Hash `json:"targetContract"`
-	PlasmaLimit    uint64     `json:"plasmaLimit"`
+	PlasmaLimit    domain.U64 `json:"plasmaLimit"`
 	PayloadHash    types.Hash `json:"payloadHash"`
-	TotalSize      uint64     `json:"totalSize"`
+	TotalSize      domain.U64 `json:"totalSize"`
 }
 
 // DescribeInput decodes a canonical input into its JSON object. Any
@@ -105,13 +105,13 @@ func (r *Reader) DescribeInput(inputData []byte, cfg codec.RuntimeConfig) (any, 
 	}
 	switch a := in.Args.(type) {
 	case codec.CallL2Args:
-		return callInput{head("CallL2"), a.TargetContract, a.PlasmaLimit, a.DepositAsset[:], amountOf(a.DepositAmount), a.Payload}, nil
+		return callInput{head("CallL2"), a.TargetContract, domain.U64(a.PlasmaLimit), a.DepositAsset[:], amountOf(a.DepositAmount), a.Payload}, nil
 	case codec.DepositArgs:
-		return depositInput{head("Deposit"), a.TargetContract, a.PlasmaLimit, a.DepositAsset[:], amountOf(a.DepositAmount)}, nil
+		return depositInput{head("Deposit"), a.TargetContract, domain.U64(a.PlasmaLimit), a.DepositAsset[:], amountOf(a.DepositAmount)}, nil
 	case codec.BuyStorageArgs:
-		return buyStorageInput{head("BuyStorage"), a.ContractID, a.Bytes}, nil
+		return buyStorageInput{head("BuyStorage"), a.ContractID, domain.U64(a.Bytes)}, nil
 	case codec.ChunkedInputFinalizeArgs:
-		return chunkedInput{head("ChunkedInputFinalize"), a.TargetContract, a.PlasmaLimit, a.PayloadHash, a.TotalSize}, nil
+		return chunkedInput{head("ChunkedInputFinalize"), a.TargetContract, domain.U64(a.PlasmaLimit), a.PayloadHash, domain.U64(a.TotalSize)}, nil
 	}
 	return nil, fmt.Errorf("input kind %d has no description", in.Args.Kind())
 }

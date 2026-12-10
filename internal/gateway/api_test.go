@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"reflect"
@@ -25,19 +26,19 @@ import (
 
 // tagJSON and headJSON decode zeno_getHead's result.
 type tagJSON struct {
-	BatchID       uint64 `json:"batchId"`
-	LastInputSeq  uint64 `json:"lastInputSeq"`
-	PostStateRoot string `json:"postStateRoot"`
-	Verified      bool   `json:"verified"`
+	BatchID       domain.U64 `json:"batchId"`
+	LastInputSeq  domain.U64 `json:"lastInputSeq"`
+	PostStateRoot string     `json:"postStateRoot"`
+	Verified      bool       `json:"verified"`
 }
 
 type headJSON struct {
-	DomainID       uint32   `json:"domainId"`
-	Status         string   `json:"status"`
-	InconsistentAt *uint64  `json:"inconsistentAt"`
-	Pending        *tagJSON `json:"pending"`
-	Latest         *tagJSON `json:"latest"`
-	Finalized      *tagJSON `json:"finalized"`
+	DomainID       uint32      `json:"domainId"`
+	Status         string      `json:"status"`
+	InconsistentAt *domain.U64 `json:"inconsistentAt"`
+	Pending        *tagJSON    `json:"pending"`
+	Latest         *tagJSON    `json:"latest"`
+	Finalized      *tagJSON    `json:"finalized"`
 }
 
 func getHead(t *testing.T, s *Server) headJSON {
@@ -122,7 +123,7 @@ func TestGetHead(t *testing.T) {
 	requireTag(t, "pending", h.Pending, 4, false)
 	requireTag(t, "latest", h.Latest, 1, true)
 	requireTag(t, "finalized", h.Finalized, -1, false)
-	if h.Pending.LastInputSeq != cs[4].LastInputSeq || h.Pending.PostStateRoot != cs[4].PostStateRoot.String() {
+	if h.Pending.LastInputSeq != domain.U64(cs[4].LastInputSeq) || h.Pending.PostStateRoot != cs[4].PostStateRoot.String() {
 		t.Fatalf("pending = %+v, want batch 4's values", *h.Pending)
 	}
 	if h.Status != "OK" || h.InconsistentAt != nil || h.DomainID != 1 {
@@ -160,8 +161,8 @@ func TestHeadReportsInconsistent(t *testing.T) {
 		}
 		requireTag(t, "latest", h.Latest, 1, true)
 		var info struct {
-			Status         string  `json:"status"`
-			InconsistentAt *uint64 `json:"inconsistentAt"`
+			Status         string      `json:"status"`
+			InconsistentAt *domain.U64 `json:"inconsistentAt"`
 		}
 		if err := json.Unmarshal(callRPC(t, srv, "zeno_chainInfo", "[1]").Result, &info); err != nil {
 			t.Fatal(err)
@@ -316,20 +317,20 @@ func pathHex(p trie.Path) string { return types.Hash(p).String() }
 
 // batchJSON decodes zeno_getBatch's result.
 type batchJSON struct {
-	DomainID      uint32 `json:"domainId"`
-	BatchID       uint64 `json:"batchId"`
-	Verified      bool   `json:"verified"`
-	FirstInputSeq uint64 `json:"firstInputSeq"`
-	LastInputSeq  uint64 `json:"lastInputSeq"`
-	PreStateRoot  string `json:"preStateRoot"`
-	PostStateRoot string `json:"postStateRoot"`
-	ReceiptRoot   string `json:"receiptRoot"`
-	OutboxRoot    string `json:"outboxRoot"`
-	DAHash        string `json:"daHash"`
+	DomainID      uint32     `json:"domainId"`
+	BatchID       domain.U64 `json:"batchId"`
+	Verified      bool       `json:"verified"`
+	FirstInputSeq domain.U64 `json:"firstInputSeq"`
+	LastInputSeq  domain.U64 `json:"lastInputSeq"`
+	PreStateRoot  string     `json:"preStateRoot"`
+	PostStateRoot string     `json:"postStateRoot"`
+	ReceiptRoot   string     `json:"receiptRoot"`
+	OutboxRoot    string     `json:"outboxRoot"`
+	DAHash        string     `json:"daHash"`
 	Inputs        []struct {
-		GlobalInputIndex uint64 `json:"globalInputIndex"`
-		SendHash         string `json:"sendHash"`
-		Status           string `json:"status"`
+		GlobalInputIndex domain.U64 `json:"globalInputIndex"`
+		SendHash         string     `json:"sendHash"`
+		Status           string     `json:"status"`
 	} `json:"inputs"`
 }
 
@@ -340,9 +341,9 @@ func TestGetBatch(t *testing.T) {
 	doPoll(t, r)
 
 	var b batchJSON
-	rpcOK(t, srv, "zeno_getBatch", `[1,2]`, &b)
+	rpcOK(t, srv, "zeno_getBatch", `[1,"2"]`, &b)
 	c := cs[2]
-	if b.DomainID != 1 || b.BatchID != 2 || b.Verified || b.FirstInputSeq != c.FirstInputSeq || b.LastInputSeq != c.LastInputSeq ||
+	if b.DomainID != 1 || b.BatchID != 2 || b.Verified || b.FirstInputSeq != domain.U64(c.FirstInputSeq) || b.LastInputSeq != domain.U64(c.LastInputSeq) ||
 		b.PreStateRoot != c.PreStateRoot.String() || b.PostStateRoot != c.PostStateRoot.String() ||
 		b.ReceiptRoot != c.ReceiptRoot.String() || b.OutboxRoot != c.OutboxRoot.String() || b.DAHash != c.DAHash.String() {
 		t.Fatalf("batch 2 = %+v, want %+v", b, c)
@@ -352,7 +353,7 @@ func TestGetBatch(t *testing.T) {
 		t.Fatalf("batch 2 inputs = %+v", b.Inputs)
 	}
 
-	for _, p := range []string{`[1]`, `[1,"latest"]`, `[1,null]`, `[1,1]`} {
+	for _, p := range []string{`[1]`, `[1,"latest"]`, `[1,null]`, `[1,"1"]`} {
 		var l batchJSON
 		rpcOK(t, srv, "zeno_getBatch", p, &l)
 		if l.BatchID != 1 || !l.Verified || l.DAHash != cs[1].DAHash.String() {
@@ -365,18 +366,18 @@ func TestGetBatch(t *testing.T) {
 		t.Fatalf("pending = batch %d verified %v", p.BatchID, p.Verified)
 	}
 	var top batchJSON
-	rpcOK(t, srv, "zeno_getBatch", `[1,4]`, &top)
+	rpcOK(t, srv, "zeno_getBatch", `[1,"4"]`, &top)
 	if top.BatchID != 4 || top.Verified || top.DAHash != cs[4].DAHash.String() {
 		t.Fatalf("batch 4 by id = %+v, want the pending batch", top)
 	}
-	requireRPCErr(t, srv, "zeno_getBatch", `[1,5]`, -32004, "batch 5 not found")
-	requireRPCErr(t, srv, "zeno_getBatch", `[1,9]`, -32004, "batch 9 not found")
+	requireRPCErr(t, srv, "zeno_getBatch", `[1,"5"]`, -32004, "batch 5 not found")
+	requireRPCErr(t, srv, "zeno_getBatch", `[1,"9"]`, -32004, "batch 9 not found")
 	requireRPCErr(t, srv, "zeno_getBatch", `[1,"finalized"]`, -32004, "no batch is finalized yet")
 
 	s.height = 21
 	doPoll(t, r)
 	var f batchJSON
-	rpcOK(t, srv, "zeno_getBatch", `[1,0]`, &f)
+	rpcOK(t, srv, "zeno_getBatch", `[1,"0"]`, &f)
 	if f.BatchID != 0 || !f.Verified || f.PreStateRoot != cs[0].PreStateRoot.String() {
 		t.Fatalf("batch 0 = %+v, want cs[0] verified", f)
 	}
@@ -385,24 +386,24 @@ func TestGetBatch(t *testing.T) {
 	for _, p := range []string{`[1]`, `[1,"latest"]`} {
 		requireRPCErr(t, gsrv, "zeno_getBatch", p, -32004, "no batch is latest yet")
 	}
-	requireRPCErr(t, gsrv, "zeno_getBatch", `[1,0]`, -32004, "batch 0 not found")
+	requireRPCErr(t, gsrv, "zeno_getBatch", `[1,"0"]`, -32004, "batch 0 not found")
 }
 
 // stateJSON decodes zeno_getStateAt's result.
 type stateJSON struct {
-	BatchID       uint64  `json:"batchId"`
-	Verified      bool    `json:"verified"`
-	PostStateRoot string  `json:"postStateRoot"`
-	Path          string  `json:"path"`
-	Present       bool    `json:"present"`
-	Value         *string `json:"value"`
+	BatchID       domain.U64 `json:"batchId"`
+	Verified      bool       `json:"verified"`
+	PostStateRoot string     `json:"postStateRoot"`
+	Path          string     `json:"path"`
+	Present       bool       `json:"present"`
+	Value         *string    `json:"value"`
 }
 
 // proofsJSON decodes zeno_getProof's result.
 type proofsJSON struct {
-	BatchID       uint64 `json:"batchId"`
-	Verified      bool   `json:"verified"`
-	PostStateRoot string `json:"postStateRoot"`
+	BatchID       domain.U64 `json:"batchId"`
+	Verified      bool       `json:"verified"`
+	PostStateRoot string     `json:"postStateRoot"`
 	Proofs        []struct {
 		Path    string  `json:"path"`
 		Present bool    `json:"present"`
@@ -413,7 +414,7 @@ type proofsJSON struct {
 
 func requireState(t *testing.T, got stateJSON, batch uint64, verified bool, root types.Hash, present bool, value *string) {
 	t.Helper()
-	if got.BatchID != batch || got.Verified != verified || got.PostStateRoot != root.String() || got.Present != present ||
+	if got.BatchID != domain.U64(batch) || got.Verified != verified || got.PostStateRoot != root.String() || got.Present != present ||
 		(got.Value == nil) != (value == nil) || (value != nil && *got.Value != *value) {
 		val := "null"
 		if got.Value != nil {
@@ -448,8 +449,8 @@ func TestStateAndProofs(t *testing.T) {
 	}
 
 	root1 := cs[1].PostStateRoot
-	requireState(t, state(pB, `1`), 1, true, root1, false, nil)
-	requireState(t, state(pC, `1`), 1, true, root1, true, str("6331"))
+	requireState(t, state(pB, `"1"`), 1, true, root1, false, nil)
+	requireState(t, state(pC, `"1"`), 1, true, root1, true, str("6331"))
 	var left stateJSON
 	rpcOK(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s"]`, pathHex(pC)), &left)
 	requireState(t, left, 1, true, root1, true, str("6331"))
@@ -513,9 +514,9 @@ func TestStateAndProofs(t *testing.T) {
 
 	s.height = 21
 	requireTags(t, doPoll(t, r), 4, 1, 1, StatusOK)
-	requireRPCErr(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s",0]`, pathHex(pA)), -32002,
+	requireRPCErr(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s","0"]`, pathHex(pA)), -32002,
 		"batch 0's state is no longer kept; state is kept from the finalized batch 1")
-	requireRPCErr(t, srv, "zeno_getProof", fmt.Sprintf(`[1,["%s"],0]`, pathHex(pA)), -32002,
+	requireRPCErr(t, srv, "zeno_getProof", fmt.Sprintf(`[1,["%s"],"0"]`, pathHex(pA)), -32002,
 		"batch 0's state is no longer kept; state is kept from the finalized batch 1")
 	requireState(t, state(pC, `"finalized"`), 1, true, root1, true, str("6331"))
 }
@@ -524,7 +525,7 @@ func TestDataParams(t *testing.T) {
 	srv, _, _ := newTestServer(t, nil, genesisChain(t))
 	const (
 		domainMsg = "invalid params: domainId must be an integer from 0 to 4294967295"
-		tagMsg    = `invalid params: tag must be "pending", "latest", "finalized" or a batch id`
+		tagMsg    = `invalid params: tag must be "pending", "latest", "finalized" or a batch id as a decimal string`
 		pathsMsg  = "invalid params: paths must be an array of 1 to 64 paths"
 		noLatest  = "no batch is latest yet"
 	)
@@ -545,7 +546,8 @@ func TestDataParams(t *testing.T) {
 		{"zeno_getBatch", `[1,-1]`, -32602, tagMsg},
 		{"zeno_getBatch", `[1,1.5]`, -32602, tagMsg},
 		{"zeno_getBatch", `[1,1e0]`, -32602, tagMsg},
-		{"zeno_getBatch", `[1,"1"]`, -32602, tagMsg},
+		{"zeno_getBatch", `[1,1]`, -32602, tagMsg},
+		{"zeno_getBatch", `[1,"01"]`, -32602, tagMsg},
 		{"zeno_getBatch", `[1,true]`, -32602, tagMsg},
 		{"zeno_getBatch", `[1,18446744073709551616]`, -32602, tagMsg},
 		{"zeno_getBatch", `[1,null]`, -32004, noLatest},
@@ -602,29 +604,29 @@ func TestDataParams(t *testing.T) {
 
 // receiptRes decodes zeno_getReceipt's result.
 type receiptRes struct {
-	DomainID         uint32 `json:"domainId"`
-	BatchID          uint64 `json:"batchId"`
-	Verified         bool   `json:"verified"`
-	Tag              string `json:"tag"`
-	GlobalInputIndex uint64 `json:"globalInputIndex"`
-	SendHash         string `json:"sendHash"`
-	Sender           string `json:"sender"`
+	DomainID         uint32     `json:"domainId"`
+	BatchID          domain.U64 `json:"batchId"`
+	Verified         bool       `json:"verified"`
+	Tag              string     `json:"tag"`
+	GlobalInputIndex domain.U64 `json:"globalInputIndex"`
+	SendHash         string     `json:"sendHash"`
+	Sender           string     `json:"sender"`
 	Receipt          struct {
-		InputIndex  uint64 `json:"inputIndex"`
-		InputHash   string `json:"inputHash"`
-		BatchID     uint64 `json:"batchId"`
-		Status      string `json:"status"`
-		AbortCode   int32  `json:"abortCode"`
-		EventCount  uint32 `json:"eventCount"`
-		OutboxCount uint32 `json:"outboxCount"`
+		InputIndex  domain.U64 `json:"inputIndex"`
+		InputHash   string     `json:"inputHash"`
+		BatchID     domain.U64 `json:"batchId"`
+		Status      string     `json:"status"`
+		AbortCode   int32      `json:"abortCode"`
+		EventCount  uint32     `json:"eventCount"`
+		OutboxCount uint32     `json:"outboxCount"`
 	} `json:"receipt"`
 	ReturnData string `json:"returnData"`
 	Events     []struct {
-		ContractID string   `json:"contractId"`
-		InputIndex uint64   `json:"inputIndex"`
-		EventIndex uint32   `json:"eventIndex"`
-		Topics     []string `json:"topics"`
-		Data       string   `json:"data"`
+		ContractID string     `json:"contractId"`
+		InputIndex domain.U64 `json:"inputIndex"`
+		EventIndex uint32     `json:"eventIndex"`
+		Topics     []string   `json:"topics"`
+		Data       string     `json:"data"`
 	} `json:"events"`
 	Outbox []struct {
 		OutboxID       string  `json:"outboxId"`
@@ -651,7 +653,7 @@ func TestGetReceiptTags(t *testing.T) {
 	want := func(batch uint64, tag string, verified bool) {
 		t.Helper()
 		got := getReceipt(t, srv, h7.String())
-		if got.DomainID != 1 || got.BatchID != batch || got.GlobalInputIndex != 7 || got.Tag != tag || got.Verified != verified ||
+		if got.DomainID != 1 || got.BatchID != domain.U64(batch) || got.GlobalInputIndex != 7 || got.Tag != tag || got.Verified != verified ||
 			got.Sender != senderOf(h7).String() || got.SendHash != h7.String() || got.Receipt.Status != "SUCCESS" {
 			t.Fatalf("receipt = %+v, want batch %d tag %s verified %v", got, batch, tag, verified)
 		}
@@ -688,7 +690,7 @@ func TestGetReceiptContents(t *testing.T) {
 	if got.Outbox == nil || len(got.Outbox) != 0 || string(got.Input) != "null" {
 		t.Fatalf("outbox %v, input %s; want [] and null", got.Outbox, got.Input)
 	}
-	if got.Receipt.InputIndex != receipts[0].InputIndex || got.Receipt.InputHash != receipts[0].InputHash.String() || got.Receipt.BatchID != 0 {
+	if got.Receipt.InputIndex != domain.U64(receipts[0].InputIndex) || got.Receipt.InputHash != receipts[0].InputHash.String() || got.Receipt.BatchID != 0 {
 		t.Fatalf("receipt = %+v, want leaf 0 of batch 0's sidecar", got.Receipt)
 	}
 	if upper := getReceipt(t, srv, strings.ToUpper(h1.String())); fmt.Sprint(upper) != fmt.Sprint(got) {
@@ -785,7 +787,7 @@ func requireRawFile(t *testing.T, text string, m map[string]json.RawMessage, key
 	if len(m) != 5 {
 		t.Fatalf("members = %d, want exactly 5: %v", len(m), keysOf(m))
 	}
-	head := fmt.Sprintf(`{"domainId":1,"batchId":%d,"verified":%t,"daHash":"%s","%s":"`, c.BatchID, verified, c.DAHash, key)
+	head := fmt.Sprintf(`{"domainId":1,"batchId":"%d","verified":%t,"daHash":"%s","%s":"`, c.BatchID, verified, c.DAHash, key)
 	if !strings.HasPrefix(text, head) {
 		t.Fatalf("result starts %s, want %s", trunc(text), head)
 	}
@@ -905,7 +907,7 @@ func TestBundleTooLarge(t *testing.T) {
 	}{{cs[2], false}, {cs[1], true}} {
 		c := tc.c
 		n := len(readFile(t, bundlePathOf(dir, c)))
-		p := fmt.Sprintf(`{"domainId":1,"batchId":%d,"verified":%t,"daHash":"%s","bundle":"`, c.BatchID, tc.verified, c.DAHash)
+		p := fmt.Sprintf(`{"domainId":1,"batchId":"%d","verified":%t,"daHash":"%s","bundle":"`, c.BatchID, tc.verified, c.DAHash)
 		params := []json.RawMessage{json.RawMessage(fmt.Sprintf(`"%s"`, c.DAHash))}
 
 		got, err := srv.getBundle(params, &budget{left: len(p) + 2 + 2*n})
@@ -991,11 +993,11 @@ func TestReadsIdentityRace(t *testing.T) {
 	if err := r.idx.retract(3); err != nil {
 		t.Fatal(err)
 	}
-	requireRPCErr(t, srv, "zeno_getBatch", `[1,3]`, -32004, "batch 3 is no longer available")
+	requireRPCErr(t, srv, "zeno_getBatch", `[1,"3"]`, -32004, "batch 3 is no longer available")
 	requireRPCErr(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(7)), -32004, "")
 	requireRPCErr(t, srv, "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(7)), -32004, "")
 	var b batchJSON
-	rpcOK(t, srv, "zeno_getBatch", `[1,1]`, &b)
+	rpcOK(t, srv, "zeno_getBatch", `[1,"1"]`, &b)
 	if b.BatchID != 1 || b.DAHash != cs[1].DAHash.String() {
 		t.Fatalf("batch 1 = %+v", b)
 	}
@@ -1053,7 +1055,7 @@ func TestReadsIdentityRace(t *testing.T) {
 
 		requireRPCErr(t, srv, "zeno_getBundle", fmt.Sprintf(`["%s"]`, csB[3].DAHash), -32004, fmt.Sprintf("daHash %s not found", csB[3].DAHash))
 		var b batchJSON
-		rpcOK(t, srv, "zeno_getBatch", `[1,3]`, &b)
+		rpcOK(t, srv, "zeno_getBatch", `[1,"3"]`, &b)
 		if b.DAHash != cs[3].DAHash.String() || !b.Verified {
 			t.Fatalf("batch 3 = %+v, want cs[3] verified", b)
 		}
@@ -1069,7 +1071,7 @@ func TestReadsIndexDamage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		requireRPCErr(t, srv, "zeno_getBatch", `[1,2]`, -32603, "internal error")
+		requireRPCErr(t, srv, "zeno_getBatch", `[1,"2"]`, -32603, "internal error")
 	}
 	if n := sink.count("JSON-RPC zeno_getBatch: internal error", "the index is damaged"); n != 1 {
 		t.Fatalf("damage log lines = %d, want 1:\n%s", n, sink.dump())
@@ -1085,7 +1087,7 @@ func TestReadsDamageAtOrBelowFinalized(t *testing.T) {
 	if err := r.idx.db.Delete(ikey(pfxBatch, be64(0)), nil); err != nil {
 		t.Fatal(err)
 	}
-	requireRPCErr(t, srv, "zeno_getBatch", `[1,0]`, -32603, "internal error")
+	requireRPCErr(t, srv, "zeno_getBatch", `[1,"0"]`, -32603, "internal error")
 	if n := sink.count("JSON-RPC zeno_getBatch: internal error", "the index is damaged"); n != 1 {
 		t.Fatalf("damage log lines = %d, want 1:\n%s", n, sink.dump())
 	}
@@ -1101,10 +1103,10 @@ func TestReadsInconsistent(t *testing.T) {
 	requireTags(t, doPoll(t, r), 4, 1, 0, StatusInconsistent)
 
 	const msg = "the domain is INCONSISTENT from batch 1"
-	for _, p := range []string{`[1]`, `[1,"latest"]`, `[1,"pending"]`, `[1,1]`, `[1,3]`, `[1,9]`} {
+	for _, p := range []string{`[1]`, `[1,"latest"]`, `[1,"pending"]`, `[1,"1"]`, `[1,"3"]`, `[1,"9"]`} {
 		requireRPCErr(t, srv, "zeno_getBatch", p, -32003, msg)
 	}
-	for _, p := range []string{`[1,"finalized"]`, `[1,0]`} {
+	for _, p := range []string{`[1,"finalized"]`, `[1,"0"]`} {
 		var b batchJSON
 		rpcOK(t, srv, "zeno_getBatch", p, &b)
 		if b.BatchID != 0 || !b.Verified {
@@ -1112,7 +1114,7 @@ func TestReadsInconsistent(t *testing.T) {
 		}
 	}
 	requireRPCErr(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s","latest"]`, pathHex(pA)), -32003, msg)
-	requireRPCErr(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s",1]`, pathHex(pA)), -32003, msg)
+	requireRPCErr(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s","1"]`, pathHex(pA)), -32003, msg)
 	requireRPCErr(t, srv, "zeno_getProof", fmt.Sprintf(`[1,["%s"],"pending"]`, pathHex(pA)), -32003, msg)
 	requireRPCErr(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(3)), -32003, msg)
 	requireRPCErr(t, srv, "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(3)), -32003, msg)
@@ -1249,7 +1251,7 @@ func batch0Outbox() []types.Hash {
 // outboxProofJSON decodes zeno_getOutboxProof's result.
 type outboxProofJSON struct {
 	DomainID        uint32         `json:"domainId"`
-	BatchID         uint64         `json:"batchId"`
+	BatchID         domain.U64     `json:"batchId"`
 	Verified        bool           `json:"verified"`
 	Tag             string         `json:"tag"`
 	OutboxID        string         `json:"outboxId"`
@@ -1271,15 +1273,15 @@ func outboxProof(t *testing.T, srv *Server, id types.Hash) outboxProofJSON {
 
 // receiptProofJSON decodes zeno_getReceiptProof's result.
 type receiptProofJSON struct {
-	DomainID         uint32 `json:"domainId"`
-	BatchID          uint64 `json:"batchId"`
-	Verified         bool   `json:"verified"`
-	Tag              string `json:"tag"`
-	GlobalInputIndex uint64 `json:"globalInputIndex"`
-	ReceiptRoot      string `json:"receiptRoot"`
-	InputData        string `json:"inputData"`
-	Receipt          string `json:"receipt"`
-	InclusionProof   string `json:"inclusionProof"`
+	DomainID         uint32     `json:"domainId"`
+	BatchID          domain.U64 `json:"batchId"`
+	Verified         bool       `json:"verified"`
+	Tag              string     `json:"tag"`
+	GlobalInputIndex domain.U64 `json:"globalInputIndex"`
+	ReceiptRoot      string     `json:"receiptRoot"`
+	InputData        string     `json:"inputData"`
+	Receipt          string     `json:"receipt"`
+	InclusionProof   string     `json:"inclusionProof"`
 	Events           []struct {
 		Event          string `json:"event"`
 		InclusionProof string `json:"inclusionProof"`
@@ -1321,7 +1323,7 @@ func TestGetReceiptProof(t *testing.T) {
 			send := hashOfIndex(rc.InputIndex)
 			p := receiptProof(t, srv, send)
 			g := getReceipt(t, srv, send.String())
-			if p.DomainID != 1 || p.BatchID != uint64(k) || p.GlobalInputIndex != rc.InputIndex || p.ReceiptRoot != cs[k].ReceiptRoot.String() ||
+			if p.DomainID != 1 || p.BatchID != domain.U64(uint64(k)) || p.GlobalInputIndex != domain.U64(rc.InputIndex) || p.ReceiptRoot != cs[k].ReceiptRoot.String() ||
 				p.Verified != g.Verified || p.Tag != g.Tag {
 				t.Fatalf("batch %d input %d: %+v, zeno_getReceipt %+v", k, rc.InputIndex, p, g)
 			}
@@ -1492,8 +1494,8 @@ func TestOutboxProof(t *testing.T) {
 	doPoll(t, r)
 
 	var b batchJSON
-	rpcOK(t, srv, "zeno_getBatch", `[1,0]`, &b)
-	l := list(t, srv, "zeno_getOutbox", `{"domainId":1,"toBatch":0}`)
+	rpcOK(t, srv, "zeno_getBatch", `[1,"0"]`, &b)
+	l := list(t, srv, "zeno_getOutbox", `{"domainId":1,"toBatch":"0"}`)
 	if len(l.Items) != 4 {
 		t.Fatalf("zeno_getOutbox lists %d messages, want 4", len(l.Items))
 	}
@@ -1801,4 +1803,208 @@ func TestBatchCaps(t *testing.T) {
 	if got := batchEventsCap(raised); got != 4160 {
 		t.Fatalf("batchEventsCap(raised) = %d, want 4160", got)
 	}
+}
+
+// u64Keys are the members that carry a u64; u32Keys are the members
+// that carry a u32 and stay JSON numbers.
+var (
+	u64Keys = map[string]bool{"batchId": true, "firstInputSeq": true, "lastInputSeq": true, "inconsistentAt": true, "globalInputIndex": true,
+		"inputIndex": true, "gasUsed": true, "momentumHeight": true, "momentumTime": true, "plasmaLimit": true, "totalSize": true,
+		"bytes": true, "purchased": true, "used": true}
+	u32Keys = map[string]bool{"domainId": true, "eventIndex": true, "outboxIndex": true, "eventCount": true, "outboxCount": true,
+		"inputKind": true, "abortCode": true, "count": true}
+)
+
+// requireU64Shape fails when a u64 member of body is a JSON number or
+// a u32 member is a string, at any depth. It returns how many u64
+// members it saw.
+func requireU64Shape(t *testing.T, what string, body []byte) int {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		t.Fatalf("%s: %v: %s", what, err, trunc(string(body)))
+	}
+	seen := 0
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, m := range x {
+				switch m.(type) {
+				case json.Number:
+					if u64Keys[k] {
+						t.Errorf("%s: %s.%s is the JSON number %v, want a decimal string", what, path, k, m)
+					}
+				case string:
+					if u64Keys[k] {
+						seen++
+					}
+					if u32Keys[k] {
+						t.Errorf("%s: %s.%s is the string %q, want a JSON number", what, path, k, m)
+					}
+				}
+				walk(path+"."+k, m)
+			}
+		case []any:
+			for i, m := range x {
+				walk(fmt.Sprintf("%s[%d]", path, i), m)
+			}
+		}
+	}
+	walk("$", v)
+	return seen
+}
+
+func TestU64FieldsAreStrings(t *testing.T) {
+	t.Run("recorded responses", func(t *testing.T) {
+		seen := 0
+		recordGatewaySdkCalls(t, func(srv *Server, name, method, params string) json.RawMessage {
+			t.Helper()
+			rec := post(t, srv, fmt.Sprintf(`{"jsonrpc":"2.0","method":%q,"params":%s,"id":1}`, method, params))
+			if rec.Code != 200 {
+				t.Fatalf("%s: status %d", name, rec.Code)
+			}
+			body := append([]byte(nil), rec.Body.Bytes()...)
+			seen += requireU64Shape(t, name, body)
+			return body
+		})
+		if seen < 50 {
+			t.Fatalf("only %d u64 members were checked", seen)
+		}
+	})
+
+	t.Run("maximum values", func(t *testing.T) {
+		const max = "18446744073709551615"
+		m := uint64(math.MaxUint64)
+		h := Head{
+			Latest:         &BatchHead{BatchID: m, LastInputSeq: m},
+			InconsistentAt: &m,
+		}
+		b, err := json.Marshal(headResultOf(genesisChain(t), h))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{`"batchId":"` + max + `"`, `"lastInputSeq":"` + max + `"`, `"inconsistentAt":"` + max + `"`} {
+			if !strings.Contains(string(b), want) {
+				t.Fatalf("head result %s lacks %s", b, want)
+			}
+		}
+		if p := rawPrefix(genesisChain(t), tagRead{id: m}, types.Hash{}, "bundle"); !strings.Contains(string(p), `"batchId":"`+max+`"`) {
+			t.Fatalf("rawPrefix = %s, want batchId as a string", p)
+		}
+	})
+}
+
+// The simulate and notification checks are top-level tests: the fake
+// Settlement admits the inputs of the one top-level test that built
+// them, so each needs its own.
+func TestU64FieldsAreStringsInSimulation(t *testing.T) {
+	r := simChain(t)
+	startSims(t, r.srv, simBinaries(t), SimulationConfig{MaxConcurrent: 1}, nil)
+	rec := post(t, r.srv, fmt.Sprintf(`{"jsonrpc":"2.0","method":"zeno_simulate","params":%s,"id":1}`, simParams(simCallJSON("", 1000), "")))
+	if n := requireU64Shape(t, "zeno_simulate", rec.Body.Bytes()); n < 5 {
+		t.Fatalf("zeno_simulate: %d u64 members: %s", n, trunc(rec.Body.String()))
+	}
+}
+
+func TestU64FieldsAreStringsInNotifications(t *testing.T) {
+	_, _, cs, s, r, srv := subRig(t)
+	_, addr := serveHTTP(t, srv, nil)
+	c := newWSClient(t, addr)
+	c.subscribeOK(`["heads",1]`)
+	c.subscribeOK(fmt.Sprintf(`["receipt","%s"]`, hashOfIndex(1)))
+	c.subscribeOK(`["events",{"domainId":1},"pending"]`)
+	doPoll(t, r)
+	s.accept(cs[0], 20)
+	doPoll(t, r)
+	seen := map[string]bool{}
+	for i := 0; i < 8 && len(seen) < 3; i++ {
+		n, ok := c.recv(2 * time.Second)
+		if !ok || n.err != nil {
+			break
+		}
+		var m noteMsg
+		if err := json.Unmarshal(n.msg, &m); err != nil {
+			t.Fatal(err)
+		}
+		var keys map[string]json.RawMessage
+		if err := json.Unmarshal(m.Params.Result, &keys); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case keys["latest"] != nil:
+			seen["heads"] = true
+		case keys["sendHash"] != nil:
+			seen["receipt"] = true
+		case keys["count"] != nil:
+			seen["events"] = true
+		}
+		if requireU64Shape(t, "notification", m.Params.Result) == 0 {
+			t.Errorf("notification has no u64 member: %s", trunc(string(m.Params.Result)))
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("saw the notifications %v, want heads, receipt and events", seen)
+	}
+}
+
+func TestU64ParamsRefuseNumbers(t *testing.T) {
+	_, cs, s, r, srv, _ := readRig(t)
+	acceptFinal(s, cs, 4)
+	doPoll(t, r)
+	tagMsg := `invalid params: tag must be "pending", "latest", "finalized" or a batch id as a decimal string`
+	for _, tag := range []string{`0`, `1`, `1.5`, `"01"`, `"+1"`, `"-1"`, `"1e3"`, `""`, `" 1"`, `"18446744073709551616"`, `"0x1"`, `true`, `{}`} {
+		t.Run("zeno_getBatch tag "+tag, func(t *testing.T) {
+			requireRPCErr(t, srv, "zeno_getBatch", `[1,`+tag+`]`, -32602, tagMsg)
+		})
+	}
+
+	var b batchJSON
+	rpcOK(t, srv, "zeno_getBatch", `[1,"0"]`, &b)
+	if b.BatchID != 0 || b.DomainID != 1 {
+		t.Fatalf("zeno_getBatch [1,\"0\"] = batch %d of domain %d", b.BatchID, b.DomainID)
+	}
+	requireRPCErr(t, srv, "zeno_getBatch", `[1,"18446744073709551615"]`, -32004, "")
+
+	// The other methods that take a tag refuse a number too.
+	for _, c := range []struct{ method, params string }{
+		{"zeno_getStateAt", fmt.Sprintf(`[1,"%s",0]`, strings.Repeat("ab", 32))},
+		{"zeno_getProof", fmt.Sprintf(`[1,["%s"],0]`, strings.Repeat("ab", 32))},
+	} {
+		requireRPCErr(t, srv, c.method, c.params, -32602, tagMsg)
+	}
+
+	t.Run("filters", func(t *testing.T) {
+		fromMsg := "invalid params: fromBatch must be a batch id as a decimal string"
+		toMsg := `invalid params: toBatch must be "pending", "latest", "finalized" or a batch id as a decimal string`
+		limitMsg := "invalid params: limit must be an integer from 1 to 100"
+		requireRPCErr(t, srv, "zeno_getInputs", `[{"domainId":1,"fromBatch":0}]`, -32602, fromMsg)
+		requireRPCErr(t, srv, "zeno_getInputs", `[{"domainId":1,"fromBatch":"01"}]`, -32602, fromMsg)
+		requireRPCErr(t, srv, "zeno_getInputs", `[{"domainId":1,"toBatch":0}]`, -32602, toMsg)
+		requireRPCErr(t, srv, "zeno_getInputs", `[{"domainId":1,"limit":"5"}]`, -32602, limitMsg)
+		requireRPCErr(t, srv, "zeno_getInputs", `[{"domainId":1,"inputKind":"0"}]`, -32602, "")
+		requireRPCErr(t, srv, "zeno_getEvents", `[{"domainId":1,"fromBatch":1}]`, -32602, fromMsg)
+		requireRPCErr(t, srv, "zeno_getOutbox", `[{"domainId":1,"fromBatch":1}]`, -32602, fromMsg)
+
+		var l listJSON
+		rpcOK(t, srv, "zeno_getInputs", `[{"domainId":1,"fromBatch":"0","toBatch":"0","limit":5,"inputKind":0}]`, &l)
+		rpcOK(t, srv, "zeno_getInputs", `[{"domainId":1,"fromBatch":"0","limit":5}]`, &l)
+	})
+
+	t.Run("simulate plasmaLimit", func(t *testing.T) {
+		r := simChain(t)
+		startSims(t, r.srv, simBinaries(t), SimulationConfig{MaxConcurrent: 1}, nil)
+		limitMsg := `invalid params: input.plasmaLimit must be a decimal string from "0" to "18446744073709551615"`
+		in := func(limit string) string {
+			return fmt.Sprintf(`{"kind":"CallL2","sender":"%s","targetContract":"%s","plasmaLimit":%s}`, simSender, simTarget, limit)
+		}
+		requireRPCErr(t, r.srv, "zeno_simulate", simParams(in(`1`), ""), -32602, limitMsg)
+		requireRPCErr(t, r.srv, "zeno_simulate", simParams(in(`"1"`), "0"), -32602,
+			`invalid params: tag must be "pending", "latest", "finalized" or a batch id as a decimal string`)
+		if out := simulateOK(t, r.srv, in(`"1"`), `"0"`); out.Status == "" {
+			t.Fatalf("zeno_simulate with a string plasmaLimit: %+v", out)
+		}
+	})
 }

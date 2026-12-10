@@ -237,13 +237,13 @@ func TestDescribeInput(t *testing.T) {
 		want string
 	}{
 		{codec.CallL2Args{TargetContract: target, PlasmaLimit: 5000, DepositAsset: asset, DepositAmount: codec.U256{31: 5}, Payload: []byte{0xAB, 0xCD}},
-			head("CallL2", 0) + fmt.Sprintf(`,"targetContract":%q,"plasmaLimit":5000,"depositAsset":%q,"depositAmount":"5","payload":"abcd"}`, target, assetHex)},
+			head("CallL2", 0) + fmt.Sprintf(`,"targetContract":%q,"plasmaLimit":"5000","depositAsset":%q,"depositAmount":"5","payload":"abcd"}`, target, assetHex)},
 		{codec.DepositArgs{TargetContract: target, PlasmaLimit: 7, DepositAsset: asset, DepositAmount: codec.U256{30: 1}},
-			head("Deposit", 1) + fmt.Sprintf(`,"targetContract":%q,"plasmaLimit":7,"depositAsset":%q,"depositAmount":"256"}`, target, assetHex)},
+			head("Deposit", 1) + fmt.Sprintf(`,"targetContract":%q,"plasmaLimit":"7","depositAsset":%q,"depositAmount":"256"}`, target, assetHex)},
 		{codec.BuyStorageArgs{ContractID: types.Hash{4}, Bytes: 1 << 40},
-			head("BuyStorage", 7) + fmt.Sprintf(`,"contractId":%q,"bytes":1099511627776}`, types.Hash{4})},
+			head("BuyStorage", 7) + fmt.Sprintf(`,"contractId":%q,"bytes":"1099511627776"}`, types.Hash{4})},
 		{codec.ChunkedInputFinalizeArgs{TargetContract: target, PlasmaLimit: 9, PayloadHash: types.Hash{6}, TotalSize: 4096},
-			head("ChunkedInputFinalize", 8) + fmt.Sprintf(`,"targetContract":%q,"plasmaLimit":9,"payloadHash":%q,"totalSize":4096}`, target, types.Hash{6})},
+			head("ChunkedInputFinalize", 8) + fmt.Sprintf(`,"targetContract":%q,"plasmaLimit":"9","payloadHash":%q,"totalSize":"4096"}`, target, types.Hash{6})},
 	}
 	r := New("test")
 	for _, c := range cases {
@@ -359,7 +359,7 @@ func TestContractView(t *testing.T) {
 			t.Fatal(err)
 		}
 		enc, _ := json.Marshal(res)
-		want := fmt.Sprintf(`{"codeHash":%q,"sourceCodeHash":%q,"upgradePolicy":"IMMUTABLE","owner":null,"ownerCaller":null,"quota":{"purchased":1099511627776,"used":77},"nativeAddress":null}`, code, pre)
+		want := fmt.Sprintf(`{"codeHash":%q,"sourceCodeHash":%q,"upgradePolicy":"IMMUTABLE","owner":null,"ownerCaller":null,"quota":{"purchased":"1099511627776","used":"77"},"nativeAddress":null}`, code, pre)
 		if string(enc) != want {
 			t.Fatalf("got %s\nwant %s", enc, want)
 		}
@@ -609,7 +609,7 @@ func TestContractsByDeployer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p1.Contracts) != 100 || p1.Contracts[0].GlobalInputIndex != gs[100] || p1.Contracts[99].GlobalInputIndex != gs[1] {
+	if len(p1.Contracts) != 100 || p1.Contracts[0].GlobalInputIndex != domain.U64(gs[100]) || p1.Contracts[99].GlobalInputIndex != domain.U64(gs[1]) {
 		t.Fatalf("page 1: %d contracts, first %d, last %d", len(p1.Contracts), p1.Contracts[0].GlobalInputIndex, p1.Contracts[99].GlobalInputIndex)
 	}
 	if p1.Contracts[0].ContractID != (types.Hash{0xC0, 100}) {
@@ -622,7 +622,7 @@ func TestContractsByDeployer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p2.Contracts) != 1 || p2.Contracts[0].GlobalInputIndex != gs[0] || p2.NextCursor != nil {
+	if len(p2.Contracts) != 1 || p2.Contracts[0].GlobalInputIndex != domain.U64(gs[0]) || p2.NextCursor != nil {
 		t.Fatalf("page 2 = %+v", p2)
 	}
 	if _, err := read(map[string]any{"address": d, "cursor": make([]byte, 7)}); !errors.Is(err, domain.ErrInvalidParams) {

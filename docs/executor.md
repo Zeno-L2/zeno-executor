@@ -5,7 +5,7 @@ go build -o <dir>/ ./cmd/...
 <dir>/executor -config <file>
 ```
 
-A devnet executor is built with `go build -tags devnet -o <dir>/ ./cmd/...`, so it takes go-zenon's devnet values, the fee epoch length among them, as the devnet node does. Built without the tag, it mispredicts the proposer rotation whenever the devnet has two or more executor-set members.
+A devnet executor is built with `go build -tags devnet -o <dir>/ ./cmd/...`, so it takes go-zenon's devnet values, the fee epoch length among them, as the devnet node does. Built without the tag, it mispredicts the proposer rotation whenever the devnet has two or more executor-set members. The image builds with the tags in the `GO_BUILD_TAGS` build argument, empty by default, and a devnet image passes `devnet`. A devnet build refuses mainnet. The executor and the gateway exit 78 on `networkName` `"mainnet"` at configuration load, and at start on a node whose frontier momentum carries chain identifier 1, under any `networkName`. A worker exits 78 on a channel configuration that names `"mainnet"`.
 
 `-config` names the supervisor's JSON configuration file. The decoder rejects any field not listed below. `docker/executor.json` is a complete example.
 

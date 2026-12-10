@@ -18,16 +18,16 @@ import (
 // simulateResult is zeno_simulate's result.
 type simulateResult struct {
 	DomainID       uint32          `json:"domainId"`
-	BatchID        uint64          `json:"batchId"`       // the tag's batch, whose state the input ran on
+	BatchID        domain.U64      `json:"batchId"`       // the tag's batch, whose state the input ran on
 	PostStateRoot  types.Hash      `json:"postStateRoot"` // that batch's root
 	Verified       bool            `json:"verified"`      // always false
 	Simulated      bool            `json:"simulated"`     // always true
-	InputIndex     uint64          `json:"inputIndex"`
-	MomentumHeight uint64          `json:"momentumHeight"`
-	MomentumTime   uint64          `json:"momentumTime"`
+	InputIndex     domain.U64      `json:"inputIndex"`
+	MomentumHeight domain.U64      `json:"momentumHeight"`
+	MomentumTime   domain.U64      `json:"momentumTime"`
 	MomentumHash   types.Hash      `json:"momentumHash"`
 	Status         string          `json:"status"` // codec.Status.String()
-	GasUsed        uint64          `json:"gasUsed"`
+	GasUsed        domain.U64      `json:"gasUsed"`
 	AbortCode      int32           `json:"abortCode"`
 	ContractID     types.Hash      `json:"contractId"`
 	CodeHash       types.Hash      `json:"codeHash"`
@@ -119,9 +119,9 @@ func simInputOf(raw json.RawMessage, cfg codec.RuntimeConfig) (sender types.Addr
 	if err != nil {
 		return sender, nil, 0, err
 	}
-	plasmaLimit, ok := uintOf(limitRaw)
+	plasmaLimit, ok := u64Param(limitRaw)
 	if !ok {
-		return sender, nil, 0, &rpcError{codeInvalidParams, "invalid params: input.plasmaLimit must be an integer from 0 to 18446744073709551615"}
+		return sender, nil, 0, &rpcError{codeInvalidParams, "invalid params: input.plasmaLimit must be a decimal string from \"0\" to \"18446744073709551615\""}
 	}
 
 	var args codec.InputArgs = codec.CallL2Args{TargetContract: target, PlasmaLimit: plasmaLimit, DepositAsset: asset, DepositAmount: amount, Payload: payload}
@@ -267,15 +267,15 @@ func (s *Server) simulate(params []json.RawMessage, b *budget) (any, error) {
 func simResultOf(c *Chain, r tagRead, j *simJob, out simOutcome) (simulateResult, error) {
 	res := simulateResult{
 		DomainID:       c.cfg.DomainID,
-		BatchID:        r.id,
+		BatchID:        domain.U64(r.id),
 		PostStateRoot:  r.root,
 		Simulated:      true,
-		InputIndex:     j.req.GlobalInputIndex,
-		MomentumHeight: j.req.MomentumHeight,
-		MomentumTime:   j.req.MomentumTime,
+		InputIndex:     domain.U64(j.req.GlobalInputIndex),
+		MomentumHeight: domain.U64(j.req.MomentumHeight),
+		MomentumTime:   domain.U64(j.req.MomentumTime),
 		MomentumHash:   j.req.MomentumHash,
 		Status:         out.res.Status.String(),
-		GasUsed:        out.res.GasUsed,
+		GasUsed:        domain.U64(out.res.GasUsed),
 		AbortCode:      out.res.AbortCode,
 		ContractID:     out.res.ContractID,
 		CodeHash:       out.res.CodeHash,

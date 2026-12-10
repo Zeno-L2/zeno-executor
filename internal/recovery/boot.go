@@ -14,6 +14,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -73,6 +74,15 @@ type AnchorSource interface {
 	FinalizedAnchor(domainID uint32) (Anchor, bool, error)
 }
 
+// AcceptedSource reads Settlement's accepted batch entries for a
+// domain: the observed nextBatchId and the entries for consecutive
+// batchIds from from, each below it, at most 64. The list is empty
+// only when from is at or above nextBatchId. An implementation whose
+// failure is permanent wraps ErrHalted.
+type AcceptedSource interface {
+	AcceptedEntries(domainID uint32, from uint64) (uint64, []*definition.BatchEntry, error)
+}
+
 // RetryPolicy is the bounded-retry schedule for the two transient
 // conditions the machine tolerates. A zero field takes its package
 // default, so the zero RetryPolicy is the production schedule and a
@@ -111,8 +121,8 @@ func (p RetryPolicy) WithDefaults() RetryPolicy {
 
 // Config is everything the recovery machine reads and writes. Boot, Commit, Rollback,
 // Reconcile and ForkParent each validate it before touching the tree: ConfirmationDepth must be
-// in [1, MaxConfirmationDepth], and Domain, Momenta, Anchors and Bundles must be non-nil for
-// the entry points that use them.
+// in [1, MaxConfirmationDepth], and Domain, Momenta, Anchors, Accepted and Bundles must be
+// non-nil for the entry points that use them.
 type Config struct {
 	Layout            Layout
 	DomainID          uint32
@@ -122,6 +132,7 @@ type Config struct {
 	Domain            domain.Domain
 	Momenta           ledger.MomentumSource
 	Anchors           AnchorSource
+	Accepted          AcceptedSource
 	Bundles           *BundleStore
 	Retry             RetryPolicy
 	// RollbackReorg holds the operator's -rollback-reorg hashes for
@@ -133,13 +144,15 @@ type Config struct {
 	// OnProgress, when set, is called while Commit writes a snapshot,
 	// while Boot or a rollback loads one or removes the batch records
 	// above its position, while Boot lists its directories, and while
-	// Boot reads the batch records, checks their bundles and deletes
-	// those of finalized batches. A snapshot write or load calls it
-	// after each step of the snapshot's encoding, and once more when a
-	// load completes, with the snapshot header's InputSeq. A listing,
-	// the removal above a position, the record read, the bundle check
-	// and the deletion call it after each step of entries they list,
-	// read, check or remove. Boot's stale-file sweep and its removal of
+	// Boot reads the batch records, reads the accepted entries of those
+	// due for deletion, checks their bundles and deletes those of
+	// finalized batches. A snapshot write or load calls it after each
+	// step of the snapshot's encoding, and once more when a load
+	// completes, with the snapshot header's InputSeq. A listing, the
+	// removal above a position, the record read, the bundle check and
+	// the deletion call it after each step of entries they list, read,
+	// check or remove, and the accepted-entries read after each window
+	// it reads. Boot's stale-file sweep and its removal of
 	// records above the cursor pass the cursor's LastInputSeq, or 0
 	// with no cursor; a rollback's removal passes the restored
 	// position's; every later step passes the LastInputSeq of the
@@ -161,6 +174,7 @@ const (
 	needMomenta
 	needAnchors
 	needBundles
+	needAccepted
 )
 
 func (c Config) validate(need int) error {
@@ -178,6 +192,9 @@ func (c Config) validate(need int) error {
 	}
 	if need&needBundles != 0 && c.Bundles == nil {
 		return errors.New("recovery: Config.Bundles is nil")
+	}
+	if need&needAccepted != 0 && c.Accepted == nil {
+		return errors.New("recovery: Config.Accepted is nil")
 	}
 	return nil
 }
@@ -273,17 +290,21 @@ func enter(state string) { log.Printf("recovery: %s", state) }
 // in one pass that calls OnProgress, and returns the records above the
 // anchor in Ready.Unfinalized. It first finishes a commit that
 // recut.json records. Once Reconcile has checked an anchor at or below
-// the position, it deletes the record of every batch whose range ends
-// below the anchor's input. Every consistency fault (a substituted or
-// unloadable snapshot, an anchor-root mismatch, a missing bundle for an
-// un-finalized batch, a reorg that replaced the cursor's momentum
-// unless RollbackReorg names the cursor's hash, or a reorg below the
-// recorded window) returns an error wrapping ErrHalted. A source still
-// unavailable through its retry budget returns an error wrapping
-// ErrSourceUnavailable instead. A bundle the file system fails to read
-// or stat returns an error wrapping ErrBundleRead instead.
+// the position, it reads Settlement's accepted entries through
+// cfg.Accepted for every batch whose range ends below the anchor's
+// input, and deletes those records only when each one has an entry at
+// its id with its DAHash. Otherwise it keeps every record, and
+// Ready.FirstRecord is the lowest. A read that fails deletes nothing.
+// Every consistency fault (a substituted or unloadable snapshot, an
+// anchor-root mismatch, a missing bundle for an un-finalized batch, a
+// reorg that replaced the cursor's momentum unless RollbackReorg names
+// the cursor's hash, or a reorg below the recorded window) returns an
+// error wrapping ErrHalted. A source still unavailable through its
+// retry budget returns an error wrapping ErrSourceUnavailable instead.
+// A bundle the file system fails to read or stat returns an error
+// wrapping ErrBundleRead instead.
 func Boot(cfg Config) (Ready, error) {
-	if err := cfg.validate(needDomain | needMomenta | needAnchors | needBundles); err != nil {
+	if err := cfg.validate(needDomain | needMomenta | needAnchors | needBundles | needAccepted); err != nil {
 		return Ready{}, err
 	}
 	rdy, err := boot(cfg)
@@ -419,6 +440,20 @@ func boot(cfg Config) (Ready, error) {
 		return rdy, err
 	}
 	rdy.VerifyAnchor = verify
+	// A record due for deletion that Settlement did not accept as built
+	// means another member's batches replaced this executor's at or
+	// below the anchor, so every record is kept for the loop to follow
+	// and re-cut them.
+	if len(scan.below) > 0 {
+		same, err := acceptedMatch(cfg, scan.belowDA, cfg.progress(rdy.Position.LastInputSeq))
+		if err != nil {
+			return rdy, err
+		}
+		if !same {
+			scan.below = nil
+			scan.firstRecord, scan.haveRecords = scan.lowest, scan.haveLowest
+		}
+	}
 	if err := prune(cfg.Layout, anchor, scan.below, cfg.progress(rdy.Position.LastInputSeq)); err != nil {
 		return rdy, err
 	}
@@ -431,6 +466,51 @@ func boot(cfg Config) (Ready, error) {
 	rdy.FirstRecord, rdy.HaveRecords = scan.firstRecord, scan.haveRecords
 	rdy.Recut, rdy.RecutFrom = recut, j.From
 	return rdy, nil
+}
+
+// acceptedMatch reports whether Settlement accepted, at every id in da,
+// a batch whose DAHash is the one da maps it to. It reads the accepted
+// entries from the lowest id in da to the highest, one window at a
+// time, each through withSourceRetry, and calls progress, when
+// non-nil, after each window. It stops at the first entry that differs
+// and at the first window that is empty, which means the highest id
+// has no entry. An entry at an id da does not hold is ignored.
+func acceptedMatch(cfg Config, da map[uint64]types.Hash, progress func()) (bool, error) {
+	var lo, hi uint64
+	first := true
+	for id := range da {
+		if first || id < lo {
+			lo = id
+		}
+		if first || id > hi {
+			hi = id
+		}
+		first = false
+	}
+	for from := lo; from <= hi; {
+		var entries []*definition.BatchEntry
+		err := withSourceRetry(cfg.Retry, "read accepted entries", func() error {
+			var err error
+			_, entries, err = cfg.Accepted.AcceptedEntries(cfg.DomainID, from)
+			return err
+		})
+		if err != nil {
+			return false, err
+		}
+		if len(entries) == 0 {
+			return false, nil
+		}
+		for _, e := range entries {
+			if want, ok := da[e.BatchId]; ok && e.DaHash != want {
+				return false, nil
+			}
+		}
+		from += uint64(len(entries))
+		if progress != nil {
+			progress()
+		}
+	}
+	return true, nil
 }
 
 // finishRecut completes the commit j describes when the cursor on disk

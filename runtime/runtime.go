@@ -113,7 +113,8 @@ type Config struct {
 	// input the driver executes, with its GlobalInputIndex, at each step
 	// of a snapshot write or load, with the snapshot's input sequence,
 	// and at each step of boot's listing of its directories and batch
-	// records, removal of records above its position, checks of their
+	// records, removal of records above its position, read of the
+	// accepted entries of records due for deletion, checks of their
 	// bundles and deletion of finalized ones, with the input sequence of
 	// the position that step works against, and after each stored batch
 	// a re-cut reads, with that batch's last input index. It is the
@@ -266,6 +267,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 		Domain:            d,
 		Momenta:           r.cfg.Momenta,
 		Anchors:           r.cfg.Anchors,
+		Accepted:          r.cfg.Cursor,
 		Bundles:           bundles,
 		Retry:             r.cfg.Retry,
 		RollbackReorg:     r.cfg.RollbackReorg,

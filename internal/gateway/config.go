@@ -139,6 +139,9 @@ func LoadConfig(path string) (Config, error) {
 	if cfg.NetworkName == "" {
 		return Config{}, fmt.Errorf("%w: networkName is required", ErrConfig)
 	}
+	if err := znnd.CheckBuildNetwork(cfg.NetworkName); err != nil {
+		return Config{}, fmt.Errorf("%w: %w", ErrConfig, err)
+	}
 	if cfg.NetworkName == "mainnet" {
 		if cfg.AllowPlaintextZnndEndpoint {
 			return Config{}, fmt.Errorf("%w: allowPlaintextZnndEndpoint is refused on networkName \"mainnet\"; use https or a loopback IP address", ErrConfig)

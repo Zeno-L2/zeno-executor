@@ -31,6 +31,12 @@ func NewHost() *Host {
 	}
 	h.uids = true
 
+	// The cgroup move runs before the netns probe: the probe's thread
+	// exits after probeNetns returns, and the kernel neither moves an
+	// exiting thread nor lets the root enable controllers while that
+	// thread remains in it.
+	root, cgErr := delegateCgroup()
+
 	var reasons []string
 	if err := probeNetns(); err != nil {
 		reasons = append(reasons, "network namespace: "+err.Error())
@@ -38,12 +44,11 @@ func NewHost() *Host {
 		h.netns = true
 	}
 
-	root, err := delegateCgroup()
-	if err != nil {
-		if errors.Is(err, syscall.EROFS) {
+	if cgErr != nil {
+		if errors.Is(cgErr, syscall.EROFS) {
 			reasons = append(reasons, "cgroup filesystem is read-only (container not privileged)")
 		} else {
-			reasons = append(reasons, err.Error())
+			reasons = append(reasons, cgErr.Error())
 		}
 	} else {
 		h.limits = true
@@ -58,7 +63,7 @@ func NewHost() *Host {
 // namespace. It unshares one on an OS thread that it locks and never
 // unlocks, so the runtime ends that thread, and the namespace with
 // it, when the goroutine returns.
-func probeNetns() error {
+var probeNetns = func() error {
 	done := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()

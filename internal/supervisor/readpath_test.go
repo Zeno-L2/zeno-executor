@@ -84,6 +84,7 @@ func bootConfig(t *testing.T, fx *znndtest.Fixture, depth uint64, client *ipc.Cl
 		Domain:            emptyDomain{},
 		Momenta:           client,
 		Anchors:           client,
+		Accepted:          client,
 		Bundles:           bundles,
 		Retry:             recovery.RetryPolicy{SourceAttempts: 2, SourceInterval: 10 * time.Millisecond},
 	}

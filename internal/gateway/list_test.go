@@ -66,7 +66,7 @@ func listRig(t *testing.T, h [][]fixtureInput) (string, []codec.BatchCommitment,
 // listJSON is a decoded list result.
 type listJSON struct {
 	DomainID   uint32
-	BatchID    uint64
+	BatchID    domain.U64
 	Verified   bool
 	Items      []json.RawMessage
 	NextCursor *string
@@ -89,16 +89,16 @@ func gidx(t *testing.T, items []json.RawMessage) []uint64 {
 	out := []uint64{}
 	for _, it := range items {
 		var v struct {
-			G *uint64 `json:"globalInputIndex"`
-			I uint64  `json:"inputIndex"`
+			G *domain.U64 `json:"globalInputIndex"`
+			I domain.U64  `json:"inputIndex"`
 		}
 		if err := json.Unmarshal(it, &v); err != nil {
 			t.Fatal(err)
 		}
 		if v.G != nil {
-			out = append(out, *v.G)
+			out = append(out, uint64(*v.G))
 		} else {
-			out = append(out, v.I)
+			out = append(out, uint64(v.I))
 		}
 	}
 	return out
@@ -110,13 +110,13 @@ func evpos(t *testing.T, items []json.RawMessage) [][2]uint64 {
 	out := [][2]uint64{}
 	for _, it := range items {
 		var v struct {
-			I uint64 `json:"inputIndex"`
-			E uint64 `json:"eventIndex"`
+			I domain.U64 `json:"inputIndex"`
+			E uint64     `json:"eventIndex"`
 		}
 		if err := json.Unmarshal(it, &v); err != nil {
 			t.Fatal(err)
 		}
-		out = append(out, [2]uint64{v.I, v.E})
+		out = append(out, [2]uint64{uint64(v.I), v.E})
 	}
 	return out
 }
@@ -211,7 +211,7 @@ func TestGetInputsByContract(t *testing.T) {
 		if err := json.Unmarshal(l.Items[i], &it); err != nil {
 			t.Fatal(err)
 		}
-		if it.BatchID != want.batch || it.Verified != want.verified || it.InputKind != want.kind {
+		if uint64(it.BatchID) != want.batch || it.Verified != want.verified || it.InputKind != want.kind {
 			t.Fatalf("item %d = %+v, want batch %d verified %v kind %d", i, it, want.batch, want.verified, want.kind)
 		}
 	}
@@ -243,7 +243,7 @@ func TestGetInputsByContract(t *testing.T) {
 	}
 	want := inputItem{
 		GlobalInputIndex: 3, BatchID: 0, Verified: true, SendHash: hashOfIndex(3), Sender: senderOf(hashOfIndex(3)),
-		Receipt: receiptSummary{"REVERT", x, rc.GasUsed, 1},
+		Receipt: receiptSummary{"REVERT", x, domain.U64(rc.GasUsed), 1},
 	}
 	if it != want {
 		t.Fatalf("item 3 = %+v, want %+v", it, want)
@@ -265,21 +265,21 @@ func TestGetInputsFilters(t *testing.T) {
 	}
 
 	requireList(t, "all", pend(""), []uint64{5, 4, 3, 2, 1}, "")
-	requireList(t, "fromBatch 1", pend(`,"fromBatch":1`), []uint64{5, 4}, "")
-	requireList(t, "toBatch 0", list(t, srv, m, `{"domainId":1,"toBatch":0}`), []uint64{3, 2, 1}, "")
-	requireRPCErr(t, srv, m, `[{"domainId":1,"fromBatch":1,"toBatch":0}]`, -32602, "invalid params: fromBatch 1 is above toBatch 0")
-	requireRPCErr(t, srv, m, `[{"domainId":1,"toBatch":2}]`, -32004, "batch 2 not found")
-	l := pend(`,"fromBatch":2`)
+	requireList(t, "fromBatch 1", pend(`,"fromBatch":"1"`), []uint64{5, 4}, "")
+	requireList(t, "toBatch 0", list(t, srv, m, `{"domainId":1,"toBatch":"0"}`), []uint64{3, 2, 1}, "")
+	requireRPCErr(t, srv, m, `[{"domainId":1,"fromBatch":"1","toBatch":"0"}]`, -32602, "invalid params: fromBatch 1 is above toBatch 0")
+	requireRPCErr(t, srv, m, `[{"domainId":1,"toBatch":"2"}]`, -32004, "batch 2 not found")
+	l := pend(`,"fromBatch":"2"`)
 	requireList(t, "fromBatch 2", l, []uint64{}, "")
 	if l.BatchID != 1 || l.Verified {
 		t.Fatalf("fromBatch 2: batch %d verified %v", l.BatchID, l.Verified)
 	}
-	l = list(t, srv, m, `{"domainId":1,"fromBatch":1,"toBatch":"latest"}`)
+	l = list(t, srv, m, `{"domainId":1,"fromBatch":"1","toBatch":"latest"}`)
 	requireList(t, "latest below fromBatch", l, []uint64{}, "")
 	if l.BatchID != 0 || !l.Verified {
 		t.Fatalf("latest below fromBatch: batch %d verified %v", l.BatchID, l.Verified)
 	}
-	requireList(t, "fromBatch 2 with cursor", pend(`,"fromBatch":2,"cursor":"ffffffffffffffff"`), []uint64{}, "")
+	requireList(t, "fromBatch 2 with cursor", pend(`,"fromBatch":"2","cursor":"ffffffffffffffff"`), []uint64{}, "")
 
 	requireList(t, "contract, kind 0", pend(`,"contractId":"`+x+`","inputKind":0`), []uint64{3}, "")
 	requireList(t, "contract, sender", pend(`,"contractId":"`+x+`","sender":"`+senderOf(hashOfIndex(2)).String()+`"`), []uint64{2}, "")
@@ -338,7 +338,7 @@ func TestListPagingAcrossChanges(t *testing.T) {
 		if l.BatchID != 1 {
 			t.Fatalf("result batch %d, want 1", l.BatchID)
 		}
-		requireRPCErr(t, srv, m, `[{"domainId":1,"toBatch":4,"cursor":"`+cur(4)+`"}]`, -32004, "batch 4 not found")
+		requireRPCErr(t, srv, m, `[{"domainId":1,"toBatch":"4","cursor":"`+cur(4)+`"}]`, -32004, "batch 4 not found")
 	})
 }
 
@@ -368,12 +368,12 @@ func TestListIdentityAndStatus(t *testing.T) {
 		for _, mm := range []string{"zeno_getInputs", "zeno_getEvents", "zeno_getOutbox"} {
 			requireRPCErr(t, srv, mm, `[{"domainId":1,"toBatch":"pending"}]`, -32004, "batch 4 is no longer available")
 		}
-		requireList(t, "toBatch 3", list(t, srv, m, `{"domainId":1,"toBatch":3}`), []uint64{7, 6, 4, 3, 2, 1}, "")
+		requireList(t, "toBatch 3", list(t, srv, m, `{"domainId":1,"toBatch":"3"}`), []uint64{7, 6, 4, 3, 2, 1}, "")
 		if err := r.idx.retract(3); err != nil {
 			t.Fatal(err)
 		}
-		requireRPCErr(t, srv, m, `[{"domainId":1,"toBatch":3}]`, -32004, "batch 3 is no longer available")
-		requireList(t, "toBatch 1", list(t, srv, m, `{"domainId":1,"toBatch":1}`), []uint64{3, 2, 1}, "")
+		requireRPCErr(t, srv, m, `[{"domainId":1,"toBatch":"3"}]`, -32004, "batch 3 is no longer available")
+		requireList(t, "toBatch 1", list(t, srv, m, `{"domainId":1,"toBatch":"1"}`), []uint64{3, 2, 1}, "")
 	})
 	t.Run("status", func(t *testing.T) {
 		_, cs, s, r, srv, _ := readRig(t)
@@ -400,7 +400,7 @@ func TestListIdentityAndStatus(t *testing.T) {
 				t.Fatalf("%s = %s", mm, got)
 			}
 		}
-		if got := callRPC(t, srv, m, `[{"domainId":1,"toBatch":"finalized","fromBatch":0}]`).Result; string(got) != noBatch {
+		if got := callRPC(t, srv, m, `[{"domainId":1,"toBatch":"finalized","fromBatch":"0"}]`).Result; string(got) != noBatch {
 			t.Fatalf("finalized = %s", got)
 		}
 		l := list(t, srv, m, `{"domainId":1,"toBatch":"pending"}`)
@@ -453,10 +453,10 @@ func TestGetEvents(t *testing.T) {
 		t.Fatalf("page 1 = %v cursor %v", pos(l), l.NextCursor)
 	}
 	var ev struct {
-		BatchID    uint64
+		BatchID    domain.U64
 		Verified   bool
 		ContractID string
-		InputIndex uint64
+		InputIndex domain.U64
 		EventIndex uint32
 		Topics     []string
 		Data       string
@@ -513,10 +513,10 @@ func TestGetEvents(t *testing.T) {
 		t.Fatalf("[] = %d items", len(got.Items))
 	}
 
-	if got := pos(list(t, srv, m, `{"domainId":1,"fromBatch":1}`)); !slices.Equal(got, run(0, 63, 3)) {
+	if got := pos(list(t, srv, m, `{"domainId":1,"fromBatch":"1"}`)); !slices.Equal(got, run(0, 63, 3)) {
 		t.Fatalf("fromBatch 1 = %v", got)
 	}
-	if got := pos(list(t, srv, m, `{"domainId":1,"toBatch":0}`)); !slices.Equal(got, run(0, 63, 1)) {
+	if got := pos(list(t, srv, m, `{"domainId":1,"toBatch":"0"}`)); !slices.Equal(got, run(0, 63, 1)) {
 		t.Fatalf("toBatch 0 = %v", got)
 	}
 	l = list(t, srv, m, `{"domainId":1,"limit":1}`)
@@ -533,7 +533,7 @@ func TestGetOutbox(t *testing.T) {
 	l := list(t, srv, m, `{"domainId":1}`)
 	requireList(t, "all", l, []uint64{4, 2}, "")
 	type msg struct {
-		BatchID        uint64
+		BatchID        domain.U64
 		OutboxID       string
 		Kind           string
 		Recipient      *string
@@ -592,10 +592,10 @@ func TestListScanBudget(t *testing.T) {
 	srv.scanKeys = 5
 	rs = listBody(t, srv, m,
 		`{"domainId":1}`,
-		`{"domainId":1,"fromBatch":2}`,
+		`{"domainId":1,"fromBatch":"2"}`,
 		`{"domainId":1,"contractId":"`+hashHex(types.Hash{0xD9})+`"}`,
-		`{"domainId":1,"fromBatch":3,"toBatch":1}`,
-		`{"domainId":1,"toBatch":9}`,
+		`{"domainId":1,"fromBatch":"3","toBatch":"1"}`,
+		`{"domainId":1,"toBatch":"9"}`,
 		`{"domainId":1}`)
 	requireList(t, "exhausting request", listOf(t, rs[0]), []uint64{5, 4, 3, 2, 1}, cur(1))
 	l := listOf(t, rs[1])
@@ -609,7 +609,7 @@ func TestListScanBudget(t *testing.T) {
 	requireBodyErr(t, rs[5], -32600, scanMsg)
 
 	srv.scanKeys = 5
-	rs = listBody(t, srv, m, `{"domainId":1}`, `{"domainId":1,"fromBatch":2}`)
+	rs = listBody(t, srv, m, `{"domainId":1}`, `{"domainId":1,"fromBatch":"2"}`)
 	requireList(t, "response 2 of 2", listOf(t, rs[1]), []uint64{}, "")
 }
 
@@ -700,10 +700,10 @@ func TestListForgedCursor(t *testing.T) {
 	acceptAt(s, cs, 100, 0, 1)
 	doPoll(t, r)
 	const m = "zeno_getInputs"
-	requireList(t, "above toBatch", list(t, srv, m, `{"domainId":1,"toBatch":0,"cursor":"`+cur(1000)+`"}`), []uint64{3, 2, 1}, "")
+	requireList(t, "above toBatch", list(t, srv, m, `{"domainId":1,"toBatch":"0","cursor":"`+cur(1000)+`"}`), []uint64{3, 2, 1}, "")
 	x := hashHex(types.Hash{0xD1})
-	requireList(t, "contract above toBatch", list(t, srv, m, `{"domainId":1,"toBatch":0,"contractId":"`+x+`","cursor":"`+cur(1000)+`"}`), []uint64{3, 2}, "")
-	requireList(t, "below fromBatch", list(t, srv, m, `{"domainId":1,"fromBatch":1,"cursor":"`+cur(2)+`"}`), []uint64{}, "")
+	requireList(t, "contract above toBatch", list(t, srv, m, `{"domainId":1,"toBatch":"0","contractId":"`+x+`","cursor":"`+cur(1000)+`"}`), []uint64{3, 2}, "")
+	requireList(t, "below fromBatch", list(t, srv, m, `{"domainId":1,"fromBatch":"1","cursor":"`+cur(2)+`"}`), []uint64{}, "")
 	requireList(t, "below the deploy", list(t, srv, m, `{"domainId":1,"contractId":"`+x+`","cursor":"`+cur(2)+`"}`), []uint64{}, "")
 }
 
@@ -726,7 +726,7 @@ func TestListEmptyPageBudget(t *testing.T) {
 		}
 		total += len(b)
 	}
-	empty := `{"domainId":1,"fromBatch":2}`
+	empty := `{"domainId":1,"fromBatch":"2"}`
 
 	srv.scanKeys = 6
 	rs := listBody(t, srv, m, empty, `{"domainId":1}`)
@@ -853,16 +853,16 @@ func TestListParams(t *testing.T) {
 		for _, mem := range []string{"fromBatch", "toBatch", "limit", "cursor"} {
 			check(m, `[{"domainId":1,"`+mem+`":null}]`, 0, "")
 		}
-		for _, p := range []string{`"fromBatch":-1`, `"fromBatch":"0"`, `"fromBatch":1.5`} {
-			check(m, `[{"domainId":1,`+p+`}]`, -32602, "invalid params: fromBatch must be a batch id")
+		for _, p := range []string{`"fromBatch":-1`, `"fromBatch":0`, `"fromBatch":1.5`, `"fromBatch":"01"`, `"fromBatch":"-1"`} {
+			check(m, `[{"domainId":1,`+p+`}]`, -32602, "invalid params: fromBatch must be a batch id as a decimal string")
 		}
-		for _, p := range []string{`"toBatch":"newest"`, `"toBatch":-1`, `"toBatch":true`} {
-			check(m, `[{"domainId":1,`+p+`}]`, -32602, `invalid params: toBatch must be "pending", "latest", "finalized" or a batch id`)
+		for _, p := range []string{`"toBatch":"newest"`, `"toBatch":-1`, `"toBatch":0`, `"toBatch":"01"`, `"toBatch":true`} {
+			check(m, `[{"domainId":1,`+p+`}]`, -32602, `invalid params: toBatch must be "pending", "latest", "finalized" or a batch id as a decimal string`)
 		}
 		for _, p := range []string{`"limit":0`, `"limit":101`, `"limit":1.5`, `"limit":"5"`} {
 			check(m, `[{"domainId":1,`+p+`}]`, -32602, "invalid params: limit must be an integer from 1 to 100")
 		}
-		for _, p := range []string{`"toBatch":"pending"`, `"toBatch":"finalized"`, `"limit":1`, `"limit":100`, `"fromBatch":5`} {
+		for _, p := range []string{`"toBatch":"pending"`, `"toBatch":"finalized"`, `"limit":1`, `"limit":100`, `"fromBatch":"5"`} {
 			check(m, `[{"domainId":1,`+p+`}]`, 0, "")
 		}
 		for _, p := range []string{`{"DOMAINID":1,"Limit":5}`, `{"domainId":1,"DomainId":2}`, `{"domainId":1,"domainId":2}`, `{"domainId":1,"limit":5,"limit":5}`, `{"domainId":1,"domainId, fromBatch":0}`, `{"domainId":1,"":0}`} {
@@ -873,8 +873,8 @@ func TestListParams(t *testing.T) {
 		for _, p := range []string{`{"domainId":1,"LIMIT":5,"fromBatch":0}`, `{"domainId":1,"limit":5,"FROMBATCH":0}`, `{"domainId":1,"` + strings.ToUpper(last) + `":null,"limit":5}`, `{"domainId":1,"` + last + `":null,"` + last + `":null}`} {
 			check(m, `[`+p+`]`, -32602, filterMsg+names)
 		}
-		check(m, `[{"domainId":1,"toBatch":0}]`, -32004, "batch 0 not found")
-		check(m, `[{"domainId":1,"fromBatch":1,"toBatch":0}]`, -32602, "invalid params: fromBatch 1 is above toBatch 0")
+		check(m, `[{"domainId":1,"toBatch":"0"}]`, -32004, "batch 0 not found")
+		check(m, `[{"domainId":1,"fromBatch":"1","toBatch":"0"}]`, -32602, "invalid params: fromBatch 1 is above toBatch 0")
 	}
 	const curMsg = "invalid params: cursor must be a nextCursor of this method"
 	h16, h24 := strings.Repeat("0", 16), strings.Repeat("0", 24)

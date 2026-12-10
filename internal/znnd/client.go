@@ -38,9 +38,22 @@ const MainnetChainIdentifier = 1
 // OnNetwork reports whether chain is the chain network names:
 // "mainnet" names the chain whose identifier is
 // MainnetChainIdentifier, and every other name a chain with another
-// identifier. The name is compared exactly.
+// identifier. The name is compared exactly. In a devnet build
+// (DevnetBuild) no name matches MainnetChainIdentifier.
 func OnNetwork(network string, chain uint64) bool {
+	if DevnetBuild && chain == MainnetChainIdentifier {
+		return false
+	}
 	return (network == "mainnet") == (chain == MainnetChainIdentifier)
+}
+
+// CheckBuildNetwork returns an error when this is a devnet build and
+// network is "mainnet". The name is compared exactly.
+func CheckBuildNetwork(network string) error {
+	if DevnetBuild && network == "mainnet" {
+		return errors.New(`networkName "mainnet" is refused by a binary built with the devnet build tag, which carries go-zenon's devnet constants; build without -tags devnet to run on mainnet`)
+	}
+	return nil
 }
 
 // Client talks to one znnd node. It is safe for concurrent use.

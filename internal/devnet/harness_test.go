@@ -49,11 +49,12 @@ const (
 	depositAmount      = 100  // ZNN base units per deposit
 	maxBatchWithdrawal = 1000 // ZNN base units
 	inputGas           = uint64(5000)
-	payloadPrice       = 1                 // ZNN base units per payload byte of a chunked input, the Core floor
-	statePrice         = 1                 // ZNN base units per byte of purchased contract state, the Core floor
-	contractGas        = uint64(1_000_000) // the L2 gas of the contract's deploy and call
-	quotaBytes         = uint64(1024)      // the state bytes bought for the contract
-	withdrawalDelay    = uint64(30)        // go-zenon's devnet WithdrawalDelayMin (vm/constants/embedded_devnet.go); domain 1 registers with it
+	payloadPrice       = 1                   // ZNN base units per payload byte of a chunked input, the Core floor
+	statePrice         = 1                   // ZNN base units per byte of purchased contract state, the Core floor
+	contractGas        = uint64(1_000_000)   // the L2 gas of the contract's deploy and call
+	raisedGas          = uint64(150_000_000) // a plasma limit above the Phase 1 max_input_gas (100,000,000) and below the widened one (200,000,000)
+	quotaBytes         = uint64(1024)        // the state bytes bought for the contract
+	withdrawalDelay    = uint64(30)          // go-zenon's devnet WithdrawalDelayMin (vm/constants/embedded_devnet.go); domain 1 registers with it
 
 	// Seeds of dev address indexes 0, 1, 3, 4 and 8 (paths
 	// m/44'/73404'/<i>' of the devnet mnemonic in go-zenon's
@@ -431,14 +432,15 @@ func (d *devnet) viewWithin(timeout time.Duration, minHeight uint64, what string
 	return out
 }
 
-// domainParams returns the RegisterDomain arguments of the domain with the given status.
-func domainParams(status uint8) []any {
+// domainParams returns the RegisterDomain arguments of the domain with
+// the given status and runtimeConfig.
+func domainParams(status uint8, cfg codec.RuntimeConfig) []any {
 	return []any{
 		domainID,
 		definition.DomainClassExecution,
 		definition.RuntimeKindWASM,
 		types.ZeroHash, // genesisStateRoot: the WASM plugin's empty-state root
-		codec.Phase1RuntimeConfig().Encode(),
+		cfg.Encode(),
 		definition.InputSourceL1Native,
 		definition.ExecProfileAttestation,
 		definition.ForeignProfileNone,
@@ -472,7 +474,7 @@ func (d *devnet) setup() {
 		d.t.Fatal("the devnet is not fresh (domain 1 is registered or the executor address has sent since genesis); scripts/devnet-test.sh wipes it")
 	}
 
-	d.settlementCall(definition.SettlementRegisterDomainMethodName, domainParams(definition.DomainStatusActive)...)
+	d.settlementCall(definition.SettlementRegisterDomainMethodName, domainParams(definition.DomainStatusActive, codec.Phase1RuntimeConfig())...)
 
 	producer := keyPair(d.t, producerSeed, producerAddress)
 	reg, err := definition.ABISettlement.PackMethod(definition.SettlementRegisterExecutorMethodName, executorAddress)
@@ -640,7 +642,7 @@ func (d *devnet) setRelayPause(active bool) {
 // setDomainStatus re-registers domain 1 with the given status.
 func (d *devnet) setDomainStatus(status uint8) uint64 {
 	d.t.Helper()
-	h := d.settlementCall(definition.SettlementRegisterDomainMethodName, domainParams(status)...)
+	h := d.settlementCall(definition.SettlementRegisterDomainMethodName, domainParams(status, codec.Phase1RuntimeConfig())...)
 	d.view(h, fmt.Sprintf("domain status %d", status), func(v *settlement.View) (bool, string, error) {
 		rec, ok, err := v.DomainRecord(domainID)
 		if err != nil || !ok {

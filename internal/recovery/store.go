@@ -431,6 +431,8 @@ type batchScan struct {
 	// below lists the ids of the records whose LastInputSeq is below the
 	// anchor's input, when the pass was asked to collect them.
 	below []uint64
+	// belowDA maps each id in below to its record's DAHash.
+	belowDA map[uint64]types.Hash
 	// above holds the records whose id is below the pass's next and
 	// whose LastInputSeq is above the anchor's input, or every such
 	// record when there is no anchor, ascending by BatchID.
@@ -440,6 +442,11 @@ type batchScan struct {
 	// when haveRecords is set.
 	firstRecord uint64
 	haveRecords bool
+	// lowest is the lowest id among all the records whose id is below
+	// the pass's next, those in below included, valid when haveLowest
+	// is set.
+	lowest     uint64
+	haveLowest bool
 }
 
 // scanBatches reads every record file in batches/ once, pruneStep
@@ -451,7 +458,9 @@ type batchScan struct {
 // MaxBatchRecordSize, a symlink or any other non-regular file fails
 // the pass. A record whose id is at or above next is never
 // in above. It also reports the lowest id below next among the records
-// it keeps, which are those it does not list in below.
+// it keeps, which are those it does not list in below, and the lowest
+// id below next among all of them. It records the DAHash of each
+// record it lists in below.
 func scanBatches(l Layout, anchor Anchor, haveAnchor, prunable bool, next uint64, progress func()) (batchScan, error) {
 	var scan batchScan
 	f, err := os.Open(l.Batches)
@@ -477,6 +486,9 @@ func scanBatches(l Layout, anchor Anchor, haveAnchor, prunable bool, next uint64
 			if !found || rec.BatchID != id {
 				continue
 			}
+			if id < next && (!scan.haveLowest || id < scan.lowest) {
+				scan.lowest, scan.haveLowest = id, true
+			}
 			if id < next && (!haveAnchor || rec.LastInputSeq > anchor.LastInputSeq) {
 				scan.above = append(scan.above, rec)
 			}
@@ -490,6 +502,10 @@ func scanBatches(l Layout, anchor Anchor, haveAnchor, prunable bool, next uint64
 			if rec.LastInputSeq < anchor.LastInputSeq {
 				if prunable {
 					scan.below = append(scan.below, id)
+					if scan.belowDA == nil {
+						scan.belowDA = make(map[uint64]types.Hash)
+					}
+					scan.belowDA[id] = rec.DAHash
 				}
 			} else if rec.FirstInputSeq <= anchor.LastInputSeq && (scan.holder == nil || scan.holder.BatchID > rec.BatchID) {
 				scan.holder = &rec
