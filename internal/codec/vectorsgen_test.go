@@ -24,14 +24,45 @@ const kind8TailBytes = 113
 // TestGenerateSerializationVectors derives the fields of
 // serialization-conformance-v1.json that follow from other fields and
 // compares the result with the committed file. Every other field and
-// every other vector is source data that it copies unchanged.
+// every other vector is source data that it copies unchanged. Each
+// derived value comes from a want function in vectors_test.go, which
+// the vector's test recomputes from the source fields.
 //
-// It derives, in CV-INPUTROOT-1, the kind-8 input's chunks_hash, every
-// input_hash_hex, the roots and the Merkle proofs; in CV-MERKLE-1, each
-// rejected entry's root, element and proof; in CV-BUNDLE-1, the state
-// roots, each execution result's roots, each record's witness_forms,
-// the witnesses in those forms, the bundle and its hash; in
-// CV-BUNDLE-2, the kind-8 input's chunks_hash, the bundle and its hash.
+// It derives:
+//   - CV-COMMIT-5 and 6: encoded_hex.
+//   - CV-ASSETFLOW-1: asset_flow_summary and encoded_hex.
+//     CV-ASSETFLOW-2: each rejected encoded_hex. assetFlowOf restates
+//     the totals internal/batch computes, which this package cannot
+//     import, so the vector does not follow a change to the builder.
+//   - CV-OUTBOX-1: each rejected encoded_hex. CV-OUTBOX-2: encoded_hex.
+//   - CV-RUNTIMECONFIG-1: each entry's encoded_hex and
+//     runtime_config_hash_hex. CV-RUNTIMECONFIG-2: each rejected
+//     encoded_hex.
+//   - CV-DEPLOYERCALL-1: each call's encoded_hex. CV-DEPLOYERCALL-2:
+//     each rejected encoded_hex.
+//   - CV-INPUTROOT-1: the kind-8 input's chunks_hash, the retired
+//     input's encoded_hex and every input_hash_hex. CV-MERKLE-2:
+//     elements_hex, root, proofs_hex, prefix_root and
+//     prefix_proofs_hex. CV-MERKLE-1: each rejected entry's root,
+//     element and proof.
+//   - CV-INPUTRECORD-1 and CV-INPUTCHAIN-1 to 3: in each record, its
+//     encoded_hex and chain_value_hex, and when it names a
+//     runtime_config its runtime_config_hash_hex and admitted_by. A
+//     record of CV-INPUTCHAIN-1 or 2 that names none keeps its typed
+//     runtime_config_hash_hex. CV-INPUTCHAIN-3 also derives the kind-8
+//     record's chunks_hash and supplied_chunks_hash_hex.
+//   - CV-BUNDLE-1: the state roots, each execution result's roots, each
+//     record's witness_forms, the witnesses in those forms, the bundle
+//     and its hash. CV-BUNDLE-2: the kind-8 input's chunks_hash, the
+//     bundle and its hash. CV-BUNDLE-3: each record's
+//     execution_result_hex, runtime_config_hash_hex and admitted_by
+//     (the entries that admit its input, its execution result and its
+//     one-record bundle), the bundle and its hash. CV-BUNDLE-4: each
+//     rejected bundle_hex.
+//   - CV-PUBLICOUTPUTS-1 to 4: encoded_hex and
+//     committed_values_digest_hex. CV-PUBLICOUTPUTS-5: each rejected
+//     encoded_hex, and in the four summary cases the
+//     asset_flow_summary of the CV-ASSETFLOW-2 case of the same name.
 //
 // The first assertion on every run is that decoding the committed file
 // and marshalling it unchanged reproduces it byte for byte. The test
@@ -56,6 +87,9 @@ func TestGenerateSerializationVectors(t *testing.T) {
 		t.Fatalf("%s is not in generator format: first difference at byte %d", path, firstDifference(got, committed))
 	}
 
+	vf := fileRawOf(t, doc)
+	checkRuntimeConfigNames(t, vf)
+
 	vectors, _ := doc["vectors"].([]any)
 	byID := func(id string) map[string]any {
 		t.Helper()
@@ -70,9 +104,30 @@ func TestGenerateSerializationVectors(t *testing.T) {
 
 	inputRoot := byID("CV-INPUTROOT-1")
 	deriveInputRoot(t, inputRoot)
-	deriveMerkleReject(t, byID("CV-MERKLE-1"), vectorRawOf(t, inputRoot))
+	deriveMerkle2(t, byID("CV-MERKLE-2"), vectorRawOf(t, inputRoot))
+	deriveMerkleReject(t, byID("CV-MERKLE-1"), vectorRawOf(t, byID("CV-MERKLE-2")))
 	deriveBundle1(t, byID("CV-BUNDLE-1"))
 	deriveBundle2(t, byID("CV-BUNDLE-2"))
+	deriveBundle3(t, byID("CV-BUNDLE-3"), vf)
+	deriveChunkBounds(t, byID("CV-INPUT-1"), byID("CV-BUNDLE-5"), vectorRawOf(t, inputRoot), vf)
+	deriveWrongForm(t, byID("CV-BUNDLE-4"), vectorRawOf(t, byID("CV-BUNDLE-1")))
+	deriveOutbox(t, byID("CV-OUTBOX-1"), byID("CV-OUTBOX-2"))
+	deriveCommitVersions(t, byID("CV-COMMIT-5"), vf)
+	deriveCommitVersions(t, byID("CV-COMMIT-6"), vf)
+	deriveCommitVersions(t, byID("CV-COMMIT-7"), vf)
+	deriveAssetFlow1(t, byID("CV-ASSETFLOW-1"), vf)
+	deriveAssetFlow2(t, byID("CV-ASSETFLOW-2"), vf)
+	deriveDeployer(t, byID("CV-DEPLOYERCALL-1"), byID("CV-DEPLOYERCALL-2"))
+	deriveRecords(t, byID("CV-INPUTRECORD-1"), vf, false)
+	deriveRecords(t, byID("CV-INPUTCHAIN-1"), vf, true)
+	deriveRecords(t, byID("CV-INPUTCHAIN-2"), vf, true)
+	deriveInputChain3(t, byID("CV-INPUTCHAIN-3"), vf)
+	deriveRuntimeConfig1(t, byID("CV-RUNTIMECONFIG-1"), vf)
+	deriveRuntimeConfigReject(t, byID("CV-RUNTIMECONFIG-2"), vf)
+	derivePublicOutputs(t, []map[string]any{
+		byID("CV-PUBLICOUTPUTS-1"), byID("CV-PUBLICOUTPUTS-2"),
+		byID("CV-PUBLICOUTPUTS-3"), byID("CV-PUBLICOUTPUTS-4"),
+	}, byID("CV-PUBLICOUTPUTS-5"), vectorRawOf(t, byID("CV-ASSETFLOW-2")))
 
 	out := marshalVectors(t, doc)
 	if *updateSerializationVectors {
@@ -122,6 +177,35 @@ func vectorRawOf(t *testing.T, m map[string]any) vectorRaw {
 	return v
 }
 
+// fileRawOf returns the typed view of the whole document doc.
+func fileRawOf(t *testing.T, doc map[string]any) vectorFile {
+	t.Helper()
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal suite: %v", err)
+	}
+	var vf vectorFile
+	if err := json.Unmarshal(b, &vf); err != nil {
+		t.Fatalf("parse suite: %v", err)
+	}
+	return vf
+}
+
+// entriesOf returns the maps of the list vec[key].
+func entriesOf(t *testing.T, vec map[string]any, key string) []map[string]any {
+	t.Helper()
+	list, _ := vec[key].([]any)
+	out := make([]map[string]any, len(list))
+	for i, e := range list {
+		m, _ := e.(map[string]any)
+		if m == nil {
+			t.Fatalf("%v: %s[%d] is not an object", vec["id"], key, i)
+		}
+		out[i] = m
+	}
+	return out
+}
+
 func hexStrings(bs [][]byte) []any {
 	out := make([]any, len(bs))
 	for i, b := range bs {
@@ -148,26 +232,40 @@ func deriveInputRoot(t *testing.T, vec map[string]any) {
 	if len(inputs) != len(raw.Inputs) {
 		t.Fatalf("%s: inputs are not a list", id)
 	}
-	elements := make([][]byte, len(inputs))
 	for i, iv := range raw.Inputs {
 		encoded := mustHexBytes(t, iv.EncodedHex)
-		if iv.Kind == "ChunkedInputFinalize" {
+		switch iv.Kind {
+		case "ChunkedInputFinalize":
 			chunks := fillHash(0x27)
 			encoded = withChunksHash(t, encoded, chunks[:])
+		case "Retired":
+			var err error
+			if encoded, err = CanonicalInput(mustHexBytes(t, iv.PayloadHex), Phase1RuntimeConfig()); err != nil {
+				t.Fatalf("%s: input %d: CanonicalInput: %v", id, i, err)
+			}
 		}
-		elements[i] = encoded
 		m, _ := inputs[i].(map[string]any)
 		m["encoded_hex"] = hex.EncodeToString(encoded)
 		m["input_hash_hex"] = hex.EncodeToString(crypto.Hash(encoded))
 	}
-	root := MerkleRoot(elements)
-	vec["expected_input_root"] = hex.EncodeToString(root[:])
-	vec["proofs_hex"] = hexStrings(MerkleProofs(elements))
+}
 
-	if len(raw.PrefixProofsHex) == 0 || len(raw.PrefixProofsHex) > len(elements) {
-		t.Fatalf("%s: prefix_proofs_hex has %d entries for %d inputs", id, len(raw.PrefixProofsHex), len(elements))
+func deriveMerkle2(t *testing.T, vec map[string]any, inputs vectorRaw) {
+	t.Helper()
+	const id = "CV-MERKLE-2"
+	raw := vectorRawOf(t, vec)
+	elements := make([][]byte, len(inputs.Inputs))
+	for i, iv := range inputs.Inputs {
+		elements[i] = mustHexBytes(t, iv.EncodedHex)
 	}
-	prefix := elements[:len(raw.PrefixProofsHex)]
+	if raw.PrefixLength < 1 || raw.PrefixLength > len(elements) {
+		t.Fatalf("%s: prefix_length %d for %d inputs", id, raw.PrefixLength, len(elements))
+	}
+	vec["elements_hex"] = hexStrings(elements)
+	root := MerkleRoot(elements)
+	vec["root"] = hex.EncodeToString(root[:])
+	vec["proofs_hex"] = hexStrings(MerkleProofs(elements))
+	prefix := elements[:raw.PrefixLength]
 	prefixRoot := MerkleRoot(prefix)
 	vec["prefix_root"] = hex.EncodeToString(prefixRoot[:])
 	vec["prefix_proofs_hex"] = hexStrings(MerkleProofs(prefix))
@@ -193,10 +291,13 @@ func deriveMerkleReject(t *testing.T, vec map[string]any, base vectorRaw) {
 
 // bundle1WitnessForms is the form of each CV-BUNDLE-1 witness, per
 // record and in observed_keys order. Record 0 reads its present key;
-// record 1 observes its present key without reading it.
+// record 1 observes its present key without reading it; record 2
+// observes its present key in length and hash form, as a storage_read
+// that ran out of gas at its value charge leaves it.
 var bundle1WitnessForms = [][]WitnessForm{
 	{WitnessAbsent, WitnessValue},
 	{WitnessLengthAndHash, WitnessAbsent},
+	{WitnessLengthAndHash},
 }
 
 func deriveBundle1(t *testing.T, vec map[string]any) {
@@ -272,7 +373,7 @@ func deriveBundle1(t *testing.T, vec map[string]any) {
 			ExecutionResult:  encoded,
 		}
 	}
-	setBundle(t, vec, records)
+	setBundle(t, vec, records, Phase1RuntimeConfig())
 }
 
 func deriveBundle2(t *testing.T, vec map[string]any) {
@@ -303,17 +404,244 @@ func deriveBundle2(t *testing.T, vec map[string]any) {
 		}
 		records[i] = rec
 	}
-	setBundle(t, vec, records)
+	setBundle(t, vec, records, Phase1RuntimeConfig())
 }
 
-// setBundle sets vec's bundle_hex to the encoding of records and its
-// expected_da_hash to the hash of that encoding.
-func setBundle(t *testing.T, vec map[string]any, records []BundleInputRecord) {
+// setBundle sets vec's bundle_hex to the encoding of records under cfg
+// and its expected_da_hash to the hash of that encoding.
+func setBundle(t *testing.T, vec map[string]any, records []BundleInputRecord, cfg RuntimeConfig) {
 	t.Helper()
-	bundle, err := EncodeBundle(records, Phase1RuntimeConfig())
+	bundle, err := EncodeBundle(records, cfg)
 	if err != nil {
 		t.Fatalf("%v: EncodeBundle: %v", vec["id"], err)
 	}
 	vec["bundle_hex"] = hex.EncodeToString(bundle)
 	vec["expected_da_hash"] = hex.EncodeToString(crypto.Hash(bundle))
+}
+
+func deriveRuntimeConfig1(t *testing.T, vec map[string]any, vf vectorFile) {
+	t.Helper()
+	for _, m := range entriesOf(t, vec, "configs") {
+		name, _ := m["runtime_config"].(string)
+		cfg := namedConfig(t, vf, name)
+		hash := runtimeConfigHash(cfg)
+		m["encoded_hex"] = hex.EncodeToString(cfg.Encode())
+		m["runtime_config_hash_hex"] = hex.EncodeToString(hash[:])
+	}
+}
+
+func deriveRuntimeConfigReject(t *testing.T, vec map[string]any, vf vectorFile) {
+	t.Helper()
+	base := namedConfig(t, vf, vectorRawOf(t, vec).RuntimeConfig)
+	rejected := entriesOf(t, vec, "rejected")
+	if len(rejected) != len(runtimeConfigRejectCases) {
+		t.Fatalf("CV-RUNTIMECONFIG-2: %d rejected entries, want %d", len(rejected), len(runtimeConfigRejectCases))
+	}
+	for i, c := range runtimeConfigRejectCases {
+		if rejected[i]["case"] != c {
+			t.Fatalf("CV-RUNTIMECONFIG-2: rejected[%d] is not case %q", i, c)
+		}
+		rejected[i]["encoded_hex"] = hex.EncodeToString(runtimeConfigRejectWant(t, base, c))
+	}
+}
+
+func derivePublicOutputs(t *testing.T, accepts []map[string]any, reject map[string]any, flow vectorRaw) {
+	t.Helper()
+	for _, vec := range accepts {
+		raw := vectorRawOf(t, vec)
+		if raw.Fields == nil {
+			t.Fatalf("%s: fields are absent", raw.ID)
+		}
+		encoded, digest := publicOutputsAcceptWant(t, *raw.Fields)
+		vec["encoded_hex"] = hex.EncodeToString(encoded)
+		vec["committed_values_digest_hex"] = hex.EncodeToString(digest[:])
+	}
+	// The base is -1's encoding from its fields, not its committed
+	// encoded_hex.
+	baseRaw := vectorRawOf(t, accepts[0])
+	base, _ := publicOutputsAcceptWant(t, *baseRaw.Fields)
+	rejected := entriesOf(t, reject, "rejected")
+	if len(rejected) != len(publicOutputsRejectCases) {
+		t.Fatalf("CV-PUBLICOUTPUTS-5: %d rejected entries, want %d", len(rejected), len(publicOutputsRejectCases))
+	}
+	for i, c := range publicOutputsRejectCases {
+		if rejected[i]["case"] != c {
+			t.Fatalf("CV-PUBLICOUTPUTS-5: rejected[%d] is not case %q", i, c)
+		}
+		encoded, summary := publicOutputsRejectWant(t, base, c, flow)
+		rejected[i]["encoded_hex"] = hex.EncodeToString(encoded)
+		if summary != nil {
+			rejected[i]["asset_flow_summary"] = assetFlowEntriesJSON(summary)
+		}
+	}
+}
+
+func deriveCommitVersions(t *testing.T, vec map[string]any, vf vectorFile) {
+	t.Helper()
+	raw := vectorRawOf(t, vec)
+	if raw.Versions == nil {
+		t.Fatalf("%v: versions are absent", vec["id"])
+	}
+	vec["encoded_hex"] = hex.EncodeToString(commitVersionsWant(t, commitBase(t, vf), *raw.Versions))
+}
+
+// assetFlowEntriesJSON returns entries as generic JSON values.
+func assetFlowEntriesJSON(entries []assetFlowEntryRaw) []any {
+	out := make([]any, len(entries))
+	for i, e := range entries {
+		out[i] = map[string]any{
+			"asset_id_hex":     e.AssetIDHex,
+			"deposit_credit":   e.DepositCredit,
+			"withdrawal_debit": e.WithdrawalDebit,
+		}
+	}
+	return out
+}
+
+func deriveAssetFlow1(t *testing.T, vec map[string]any, vf vectorFile) {
+	t.Helper()
+	summary, encoded := assetFlowAcceptWant(t, commitBase(t, vf), vectorRawOf(t, vec))
+	vec["asset_flow_summary"] = assetFlowEntriesJSON(assetFlowRawOf(summary))
+	vec["encoded_hex"] = hex.EncodeToString(encoded)
+}
+
+func deriveAssetFlow2(t *testing.T, vec map[string]any, vf vectorFile) {
+	t.Helper()
+	base := commitBase(t, vf)
+	rejected := entriesOf(t, vec, "rejected")
+	raw := vectorRawOf(t, vec)
+	if len(rejected) != len(assetFlowRejectCases) {
+		t.Fatalf("CV-ASSETFLOW-2: %d rejected entries, want %d", len(rejected), len(assetFlowRejectCases))
+	}
+	for i, c := range assetFlowRejectCases {
+		if rejected[i]["case"] != c {
+			t.Fatalf("CV-ASSETFLOW-2: rejected[%d] is not case %q", i, c)
+		}
+		rejected[i]["encoded_hex"] = hex.EncodeToString(assetFlowRejectWant(t, base, raw.Rejected[i].AssetFlowSummary))
+	}
+}
+
+func deriveOutbox(t *testing.T, reject, accept map[string]any) {
+	t.Helper()
+	rejected := entriesOf(t, reject, "rejected")
+	raw := vectorRawOf(t, reject)
+	if len(rejected) != len(outboxRejectCases) {
+		t.Fatalf("CV-OUTBOX-1: %d rejected entries, want %d", len(rejected), len(outboxRejectCases))
+	}
+	for i, c := range outboxRejectCases {
+		if rejected[i]["case"] != c || raw.Rejected[i].Fields == nil {
+			t.Fatalf("CV-OUTBOX-1: rejected[%d] is not case %q with fields", i, c)
+		}
+		rejected[i]["encoded_hex"] = hex.EncodeToString(outboxRejectWant(t, *raw.Rejected[i].Fields))
+	}
+
+	f := vectorRawOf(t, accept).Fields
+	if f == nil {
+		t.Fatalf("CV-OUTBOX-2: fields are absent")
+	}
+	encoded, err := outboxOf(t, *f).Encode()
+	if err != nil {
+		t.Fatalf("CV-OUTBOX-2: Encode: %v", err)
+	}
+	accept["encoded_hex"] = hex.EncodeToString(encoded)
+}
+
+func deriveDeployer(t *testing.T, accept, reject map[string]any) {
+	t.Helper()
+	calls := entriesOf(t, accept, "calls")
+	for i, call := range vectorRawOf(t, accept).Calls {
+		calls[i]["encoded_hex"] = hex.EncodeToString(deployerCallOf(t, call.Fields).Encode())
+	}
+	rejected := entriesOf(t, reject, "rejected")
+	raw := vectorRawOf(t, reject)
+	if len(rejected) != len(deployerRejectCases) {
+		t.Fatalf("CV-DEPLOYERCALL-2: %d rejected entries, want %d", len(rejected), len(deployerRejectCases))
+	}
+	for i, c := range deployerRejectCases {
+		if rejected[i]["case"] != c || raw.Rejected[i].Fields == nil {
+			t.Fatalf("CV-DEPLOYERCALL-2: rejected[%d] is not case %q with fields", i, c)
+		}
+		rejected[i]["encoded_hex"] = hex.EncodeToString(deployerRejectWant(t, c, *raw.Rejected[i].Fields))
+	}
+}
+
+// deriveRecords writes the derived fields of vec's InputRecord or
+// InputChain records.
+func deriveRecords(t *testing.T, vec map[string]any, vf vectorFile, chained bool) {
+	t.Helper()
+	id, _ := vec["id"].(string)
+	raw := vectorRawOf(t, vec)
+	wants := inputRecordWants(t, vf, id, raw.Records, chained)
+	for i, m := range entriesOf(t, vec, "records") {
+		w := wants[i]
+		if raw.Records[i].RuntimeConfig != "" {
+			m["runtime_config_hash_hex"] = hex.EncodeToString(w.hash[:])
+			admitted := make([]any, len(w.admittedBy))
+			for j, n := range w.admittedBy {
+				admitted[j] = n
+			}
+			m["admitted_by"] = admitted
+		}
+		m["encoded_hex"] = hex.EncodeToString(w.encoded)
+		m["chain_value_hex"] = hex.EncodeToString(w.chain[:])
+	}
+}
+
+// deriveInputChain3 writes the kind-8 record's chunks_hash and supplied
+// chunks hash, then the derived fields of every record.
+func deriveInputChain3(t *testing.T, vec map[string]any, vf vectorFile) {
+	t.Helper()
+	raw := vectorRawOf(t, vec)
+	recs := entriesOf(t, vec, "records")
+	if len(recs) != 3 {
+		t.Fatalf("CV-INPUTCHAIN-3: %d records, want 3", len(recs))
+	}
+	input, supplied := chunkedRecordWant(t, raw.Records[1])
+	recs[1]["input_hex"] = hex.EncodeToString(input)
+	recs[1]["supplied_chunks_hash_hex"] = hex.EncodeToString(supplied[:])
+	deriveRecords(t, vec, vf, true)
+}
+
+func deriveBundle3(t *testing.T, vec map[string]any, vf vectorFile) {
+	t.Helper()
+	wants := bundle3Wants(t, vf, vectorRawOf(t, vec).Records)
+	records := make([]BundleInputRecord, len(wants))
+	for i, m := range entriesOf(t, vec, "records") {
+		w := wants[i]
+		m["execution_result_hex"] = hex.EncodeToString(w.record.ExecutionResult)
+		m["runtime_config_hash_hex"] = hex.EncodeToString(w.hash[:])
+		admitted := make([]any, len(w.admittedBy))
+		for j, n := range w.admittedBy {
+			admitted[j] = n
+		}
+		m["admitted_by"] = admitted
+		records[i] = w.record
+	}
+	setBundle(t, vec, records, WidestRuntimeConfig())
+}
+
+func deriveWrongForm(t *testing.T, vec map[string]any, base vectorRaw) {
+	t.Helper()
+	rejected := entriesOf(t, vec, "rejected")
+	raw := vectorRawOf(t, vec)
+	if len(rejected) != len(wrongFormCases) {
+		t.Fatalf("CV-BUNDLE-4: %d rejected entries, want %d", len(rejected), len(wrongFormCases))
+	}
+	for i, c := range wrongFormCases {
+		if rejected[i]["case"] != c {
+			t.Fatalf("CV-BUNDLE-4: rejected[%d] is not case %q", i, c)
+		}
+		rejected[i]["bundle_hex"] = hex.EncodeToString(wrongFormWant(t, base, raw.Rejected[i]))
+	}
+}
+
+func deriveChunkBounds(t *testing.T, input, bundle map[string]any, inputs vectorRaw, vf vectorFile) {
+	t.Helper()
+	cfg := namedConfig(t, vf, vectorRawOf(t, input).RuntimeConfig)
+	input["encoded_hex"] = hex.EncodeToString(kind8WithTotalSize(t, inputs, uint64(cfg.MaxChunkedPayload)+1))
+
+	raw := vectorRawOf(t, bundle)
+	in, b := chunkDataBoundWant(t, inputs, mustHexBytes(t, raw.ChunkDataHex))
+	bundle["input_hex"] = hex.EncodeToString(in)
+	bundle["bundle_hex"] = hex.EncodeToString(b)
 }

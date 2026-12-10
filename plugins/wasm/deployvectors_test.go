@@ -8,6 +8,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -111,10 +112,15 @@ func wantValidateErr(id string) error {
 // chunkedDeployerCall returns ctx with call's encoding as SourceData,
 // and the kind-8 tail that carries it to WASM_DEPLOYER.
 func chunkedDeployerCall(ctx domain.InputContext, call codec.DeployerCall) (domain.InputContext, codec.ChunkedInputFinalizeArgs) {
-	payload := call.Encode()
+	return chunkedInput(ctx, codec.WasmDeployer, call.Encode())
+}
+
+// chunkedInput returns ctx with payload as SourceData, and the kind-8
+// tail that carries payload to target.
+func chunkedInput(ctx domain.InputContext, target types.Hash, payload []byte) (domain.InputContext, codec.ChunkedInputFinalizeArgs) {
 	ctx.SourceData = payload
 	return ctx, codec.ChunkedInputFinalizeArgs{
-		TargetContract: codec.WasmDeployer,
+		TargetContract: target,
 		PlasmaLimit:    callPlasmaLimit,
 		PayloadHash:    hashOf(crypto.Hash(payload)),
 		TotalSize:      uint64(len(payload)),
@@ -814,6 +820,212 @@ func deployVectors(t *testing.T) []vectorSpec {
 
 	specs = append(specs, frameSlotVectors(t, nextIndex)...)
 	specs = append(specs, deployRuleVectors(t, nextIndex)...)
+
+	// --- deployer grammar, sizing and refund vectors.
+
+	// owned appends a vector that runs against upgrade2PostState.
+	owned := func(spec vectorSpec) vectorSpec {
+		spec.ExtraPreState = upgrade2PostState
+		return spec
+	}
+	var (
+		zeroAmount = codec.U256{}
+		sevenUnits = u256(7)
+	)
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerOp(3), ContractID: ownedCid, Bytecode: deployModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
+		specs = append(specs, owned(vectorSpec{
+			ID:         "CV-DEPLOYER-GRAMMAR-1",
+			Purpose:    "a chunked `DeployerCall` with op 3, which no row defines: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no state is read although the named contract is deployed",
+			Shape:      "deployer_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
+		}))
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, ContractID: ownedCid, Metadata: immutableMetadata, Bytecode: deployModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
+		specs = append(specs, owned(vectorSpec{
+			ID:         "CV-DEPLOYER-GRAMMAR-2",
+			Purpose:    "a chunked `DEPLOY` with a non-zero `contract_id` breaks its op's row: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no state is read",
+			Shape:      "deployer_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
+		}))
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: ownedCid, Metadata: repeatedAddr(0x02).Bytes()[:19]}
+		specs = append(specs, owned(vectorSpec{
+			ID:         "CV-DEPLOYER-GRAMMAR-3",
+			Purpose:    "a `TRANSFER_OWNERSHIP` by the owner whose new owner is 19 bytes breaks its op's row: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no state is read",
+			Shape:      "deployer_rejection",
+			BatchID:    4,
+			Ctx:        stdCtx(idx),
+			Args:       plainDeployerCall(call, zeroAmount),
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
+		}))
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: ownedCid, Metadata: repeatedAddr(0x02).Bytes(), Bytecode: []byte{0x00}}
+		specs = append(specs, owned(vectorSpec{
+			ID:         "CV-DEPLOYER-GRAMMAR-4",
+			Purpose:    "a `TRANSFER_OWNERSHIP` by the owner that carries bytecode breaks its op's row: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no state is read",
+			Shape:      "deployer_rejection",
+			BatchID:    4,
+			Ctx:        stdCtx(idx),
+			Args:       plainDeployerCall(call, zeroAmount),
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
+		}))
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: deployModule}
+		ctx, args := chunkedInput(stdCtx(idx), codec.WasmDeployer, append(call.Encode(), 0x00))
+		specs = append(specs, vectorSpec{
+			ID:         "CV-DEPLOYER-GRAMMAR-5",
+			Purpose:    "a chunked payload that is a valid `DEPLOY` followed by one more byte does not decode: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no contract is created; the vector has no `deployer_call`",
+			Shape:      "deployer_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			WantStatus: codec.StatusValidationFailed,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: deployModule}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
+		args.TotalSize++
+		specs = append(specs, vectorSpec{
+			ID:         "CV-DEPLOY-SIZE-1",
+			Purpose:    "a chunked input to `WASM_DEPLOYER` whose payload hashes to its `payload_hash` but whose `total_size` is one more than its length is `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and creates no contract",
+			Shape:      "deployer_rejection",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		// padded is deployModule plus one data segment of n zero bytes,
+		// with n the smallest value that makes the DEPLOY payload
+		// exactly one full chunk piece.
+		var call codec.DeployerCall
+		for n := 0; ; n++ {
+			spec := runModuleSpec(nil, 1, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, []dataSeg{{offset: 0, bytes: make([]byte, n)}})
+			call = codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: buildWasmModule(spec)}
+			size := len(call.Encode())
+			if size == int(constants.MaxChunkData) {
+				break
+			}
+			if size > int(constants.MaxChunkData) {
+				t.Fatalf("CV-DEPLOY-1: no padding gives a payload of exactly %d bytes (%d at %d padding bytes)", constants.MaxChunkData, size, n)
+			}
+		}
+		if err := module.Validate(call.Bytecode, moduleLimits()); err != nil {
+			t.Fatalf("CV-DEPLOY-1: padded module: Validate: %v", err)
+		}
+		ctx, args := chunkedDeployerCall(stdCtx(idx), call)
+		specs = append(specs, vectorSpec{
+			ID:         "CV-DEPLOY-1",
+			Purpose:    "a chunked `DEPLOY` of exactly `MaxChunkData` = 15 360 bytes, one full piece with no empty piece after it: `chunks_hash` is the hash of that piece's hash, and the deploy succeeds",
+			Shape:      "deploy",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusSuccess,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		ctx := stdCtx(idx)
+		ctx.L1Sender = repeatedAddr(0x03)
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: ownedCid, Metadata: repeatedAddr(0x04).Bytes()}
+		specs = append(specs, owned(vectorSpec{
+			ID:         "CV-DEPLOYER-REFUND-2",
+			Purpose:    "a `TRANSFER_OWNERSHIP` by a non-owner with 7 units attached is `UNAUTHORIZED` and refunds all 7 at `outbox_index` 0",
+			Shape:      "ownership",
+			BatchID:    4,
+			Ctx:        ctx,
+			ContractID: ownedCid,
+			Args:       plainDeployerCall(call, sevenUnits),
+			Call:       &call,
+			WantStatus: codec.StatusUnauthorized,
+		}))
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: undeployedCid, Metadata: repeatedAddr(0x02).Bytes()}
+		specs = append(specs, vectorSpec{
+			ID:         "CV-DEPLOYER-REFUND-3",
+			Purpose:    "a `TRANSFER_OWNERSHIP` naming an undeployed contract with 7 units attached is `VALIDATION_FAILED` and refunds all 7 at `outbox_index` 0",
+			Shape:      "ownership",
+			BatchID:    4,
+			Ctx:        stdCtx(idx),
+			ContractID: undeployedCid,
+			Args:       plainDeployerCall(call, sevenUnits),
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		call := codec.DeployerCall{Op: codec.DeployerOp(3), ContractID: ownedCid, Bytecode: deployModule}
+		specs = append(specs, owned(vectorSpec{
+			ID:         "CV-DEPLOYER-REFUND-4",
+			Purpose:    "a `CallL2` to `WASM_DEPLOYER` with 7 units attached whose payload does not decode (op 3) is `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, reads no state, and refunds all 7 at `outbox_index` 0",
+			Shape:      "deployer_rejection",
+			BatchID:    4,
+			Ctx:        stdCtx(idx),
+			Args:       plainDeployerCall(call, sevenUnits),
+			Call:       &call,
+			WantStatus: codec.StatusValidationFailed,
+		}))
+	}
+
+	{
+		idx := nextIndex()
+		specs = append(specs, vectorSpec{
+			ID:      "CV-DEPLOYER-REFUND-5",
+			Purpose: "a `Deposit` of 7 to `WASM_DEPLOYER` has an empty payload, which does not decode: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, no state read, and all 7 refunded at `outbox_index` 0",
+			Shape:   "deployer_rejection",
+			BatchID: 4,
+			Ctx:     stdCtx(idx),
+			Args: codec.DepositArgs{
+				TargetContract: codec.WasmDeployer,
+				PlasmaLimit:    callPlasmaLimit,
+				DepositAsset:   testAsset(),
+				DepositAmount:  sevenUnits,
+			},
+			WantStatus: codec.StatusValidationFailed,
+		})
+	}
 
 	return specs
 }

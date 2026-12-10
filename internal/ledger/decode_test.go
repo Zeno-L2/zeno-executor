@@ -27,6 +27,7 @@ type decodeVectorFile struct {
 	Vectors []struct {
 		ID     string `json:"id"`
 		Inputs []struct {
+			Kind       string `json:"kind"`
 			EncodedHex string `json:"encoded_hex"`
 		} `json:"inputs"`
 	} `json:"vectors"`
@@ -47,6 +48,11 @@ func loadInputRootVector(t *testing.T) (leaves [][]byte) {
 			continue
 		}
 		for _, in := range v.Inputs {
+			// DecodeInput rejects the retired kind, so Settlement never
+			// admits it as a leaf.
+			if in.Kind == "Retired" {
+				continue
+			}
 			b, err := hex.DecodeString(in.EncodedHex)
 			if err != nil {
 				t.Fatalf("bad leaf hex: %v", err)

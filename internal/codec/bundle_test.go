@@ -976,3 +976,20 @@ func TestDecodeBundleBoundedRefusesTheExtraRecordWithoutDecodingIt(t *testing.T)
 		t.Fatalf("a refused 65th record of %d bytes allocated %d bytes, an empty one %d", big, large, small)
 	}
 }
+
+func TestWitnessFormOf(t *testing.T) {
+	cases := []struct {
+		present, read bool
+		want          WitnessForm
+	}{
+		{false, false, WitnessAbsent},
+		{false, true, WitnessAbsent},
+		{true, true, WitnessValue},
+		{true, false, WitnessLengthAndHash},
+	}
+	for _, c := range cases {
+		if got := WitnessFormOf(c.present, c.read); got != c.want {
+			t.Errorf("WitnessFormOf(present=%v, read=%v) = %d, want %d", c.present, c.read, got, c.want)
+		}
+	}
+}

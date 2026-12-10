@@ -28,16 +28,34 @@ import (
 // vectorFileDigest.
 
 type vectorFile struct {
-	Artifact               string       `json:"artifact"` // "execution-conformance-v1"
-	ExecutionResultVersion uint16       `json:"executionresult_version"`
-	ReceiptVersion         uint16       `json:"receipt_version"`
-	ContextVersion         uint16       `json:"context_version"`
-	MeteringVersion        uint16       `json:"metering_version"` // codec.MeteringVersion; gas_used is a function of it
-	Hash                   string       `json:"hash"`             // "SHA3-256 (FIPS-202)"
-	NetworkName            string       `json:"network_name"`     // "testnet"
-	ChainID                string       `json:"chain_id"`
-	Notes                  []string     `json:"notes"`
-	Vectors                []vectorJSON `json:"vectors"`
+	Artifact               string            `json:"artifact"` // "execution-conformance-v1"
+	ExecutionResultVersion uint16            `json:"executionresult_version"`
+	ReceiptVersion         uint16            `json:"receipt_version"`
+	ContextVersion         uint16            `json:"context_version"`
+	MeteringVersion        uint16            `json:"metering_version"` // codec.MeteringVersion; gas_used is a function of it
+	Hash                   string            `json:"hash"`             // "SHA3-256 (FIPS-202)"
+	NetworkName            string            `json:"network_name"`     // "testnet"
+	ChainID                string            `json:"chain_id"`
+	RuntimeConfig          runtimeConfigJSON `json:"runtime_config"`
+	Notes                  []string          `json:"notes"`
+	Vectors                []vectorJSON      `json:"vectors"`
+}
+
+// runtimeConfigJSON is the header's runtime_config: the eleven fields
+// of codec.RuntimeConfig, in its declaration order, every vector runs
+// under.
+type runtimeConfigJSON struct {
+	MaxCallPayload        uint32 `json:"max_call_payload"`
+	MaxInputGas           uint64 `json:"max_input_gas"`
+	MaxReturnData         uint32 `json:"max_return_data"`
+	MaxExecutionResult    uint32 `json:"max_execution_result"`
+	MaxStateValueSize     uint32 `json:"max_state_value_size"`
+	MaxEventsPerExecution uint16 `json:"max_events_per_execution"`
+	MaxEventDataSize      uint32 `json:"max_event_data_size"`
+	MaxTopicsPerEvent     uint8  `json:"max_topics_per_event"`
+	MaxOutboxPerExecution uint16 `json:"max_outbox_per_execution"`
+	MaxChunkedPayload     uint32 `json:"max_chunked_payload"`
+	StorageFees           uint8  `json:"storage_fees"`
 }
 
 type vectorJSON struct {
@@ -63,7 +81,8 @@ type vectorJSON struct {
 	WithdrawalCaps         map[string]string `json:"withdrawal_caps"`                  // AssetID hex -> big-endian u256 hex; an absent asset has cap 0
 	PreState               map[string]string `json:"pre_state"`                        // derived path hex -> value hex ("" is present-empty)
 	PreStateRoot           string            `json:"pre_state_root"`
-	WitnessKeys            []string          `json:"witness_keys"` // read ∪ written, ascending
+	WitnessKeys            []string          `json:"witness_keys"`  // read ∪ written, ascending
+	WitnessForms           []int             `json:"witness_forms"` // the WitnessEntry form of each witness key
 	Status                 string            `json:"status"`
 	GasUsed                uint64            `json:"gas_used"`
 	ContractEffectsBlobHex string            `json:"contract_effects_blob_hex,omitempty"`
@@ -487,8 +506,12 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 		t.Fatalf("%s: DecodeInput returned %T, want wasm.Input", spec.ID, in)
 	}
 
-	args, ok := toCallArgs(decoded.Args)
-	if !ok {
+	var args callArgs
+	if finalize, ok := decoded.Args.(codec.ChunkedInputFinalizeArgs); ok {
+		// A kind-8 input to a contract runs it with the supplied bytes
+		// as the frame payload and no deposit.
+		args = callArgs{TargetContract: finalize.TargetContract, PlasmaLimit: finalize.PlasmaLimit, Payload: spec.Ctx.SourceData}
+	} else if args, ok = toCallArgs(decoded.Args); !ok {
 		t.Fatalf("%s: toCallArgs: ok = false for %T", spec.ID, decoded.Args)
 	}
 	frame := buildFrame(p.chainID, spec.Ctx, args, instrumentedCodeHash)
@@ -664,6 +687,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 		InputKind:              uint8(spec.Args.Kind()),
 		Input:                  inputView(spec.Args),
 		CanonicalInputHex:      hex.EncodeToString(canonical),
+		SourceDataHex:          hex.EncodeToString(spec.Ctx.SourceData),
 		ModuleWasmHex:          hex.EncodeToString(spec.Module),
 		CodeHash:               hex.EncodeToString(codeHash[:]),
 		InstrumentedCodeHash:   hex.EncodeToString(instrumentedCodeHash[:]),
@@ -672,6 +696,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 		PreState:               preState,
 		PreStateRoot:           hex.EncodeToString(preStateRoot[:]),
 		WitnessKeys:            witnessKeys,
+		WitnessForms:           witnessForms(ref.WitnessKeys, acc, preState),
 		Status:                 eff.Status.String(),
 		GasUsed:                eff.GasUsed,
 		ExecutionResultBlobHex: hex.EncodeToString(ref.ExecutionResultBlob),
@@ -684,6 +709,23 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 	}
 
 	return vj
+}
+
+// witnessForms returns the witness form of each key in keys, in order:
+// codec.WitnessFormOf of whether preState holds the key and whether
+// acc's observation of it was a Read. A key acc never observed was
+// not read.
+func witnessForms(keys []domain.Path, acc *state.Accessor, preState map[string]string) []int {
+	read := make(map[domain.Path]bool)
+	for _, w := range acc.Witnesses() {
+		read[w.Path] = w.Read
+	}
+	forms := make([]int, len(keys))
+	for i, k := range keys {
+		_, present := preState[hex.EncodeToString(k[:])]
+		forms[i] = int(codec.WitnessFormOf(present, read[k]))
+	}
+	return forms
 }
 
 // generateUnsupportedVector drives one unrecognized-kind input through
@@ -777,6 +819,7 @@ func generateUnsupportedVector(t *testing.T, spec vectorSpec, kind uint8, chainI
 		PreState:               map[string]string{},
 		PreStateRoot:           hex.EncodeToString(preStateRoot[:]),
 		WitnessKeys:            witnessKeys,
+		WitnessForms:           witnessForms(ref.WitnessKeys, acc, map[string]string{}),
 		Status:                 eff.Status.String(),
 		GasUsed:                eff.GasUsed,
 		ExecutionResultBlobHex: hex.EncodeToString(ref.ExecutionResultBlob),
@@ -952,6 +995,7 @@ func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 		PreState:               preState,
 		PreStateRoot:           hex.EncodeToString(preStateRoot[:]),
 		WitnessKeys:            witnessKeys,
+		WitnessForms:           witnessForms(ref.WitnessKeys, acc, preState),
 		Status:                 eff.Status.String(),
 		GasUsed:                eff.GasUsed,
 		ExecutionResultBlobHex: hex.EncodeToString(ref.ExecutionResultBlob),
@@ -1123,6 +1167,12 @@ func TestGenerateVectors(t *testing.T) {
 		{"CV-DEPLOYER-REFUND-1", "EXEC-UPGRADE-2"},
 		{"CV-UPGRADE-SAMEHASH-1", "EXEC-UPGRADE-2"},
 		{"CV-UPGRADE-SAMEHASH-2", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-GRAMMAR-1", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-GRAMMAR-2", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-GRAMMAR-3", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-GRAMMAR-4", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-REFUND-2", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-REFUND-4", "EXEC-UPGRADE-2"},
 	})
 
 	file := vectorFile{
@@ -1134,6 +1184,7 @@ func TestGenerateVectors(t *testing.T) {
 		Hash:                   "SHA3-256 (FIPS-202)",
 		NetworkName:            "testnet",
 		ChainID:                hex.EncodeToString(chainID[:]),
+		RuntimeConfig:          runtimeConfigJSON(codec.Phase1RuntimeConfig()),
 		Notes: []string{
 			"gas_used is a function of metering_version and of the wazero version pinned in go.mod, which this file does not record.",
 		},
@@ -1193,7 +1244,7 @@ func assertChainedRoots(t *testing.T, vectors []vectorJSON, pairs [][2]string) {
 // module bytes, is what stops a hand-edited gas_used or receipt_hex being laundered through a
 // regeneration. Stdlib SHA-256, not the protocol's SHA3-256: this is a repository integrity
 // check, not a consensus value.
-const vectorFileDigest = "ac1a35d76a7c5912d97b3a5a21697661e6faa3cd3f8e6284f08bdf82acf58593"
+const vectorFileDigest = "1735ab3a9000dde91c43fdfeff0f804143bf0d9711a802c48d042b7f5b1ad643"
 
 // TestVectorFileDigest fails loudly if the artifact's bytes changed.
 func TestVectorFileDigest(t *testing.T) {

@@ -550,18 +550,14 @@ func (d *Driver) computeRecord(in ledger.Input) (applied, error) {
 		if err != nil {
 			return applied{}, fmt.Errorf("batch: prove: %w", err)
 		}
-		w := codec.WitnessEntry{DerivedKey: k, Proof: proof}
-		switch {
-		case !present:
-			w.Form = codec.WitnessAbsent
-		case read[k]:
-			w.Form = codec.WitnessValue
+		w := codec.WitnessEntry{DerivedKey: k, Form: codec.WitnessFormOf(present, read[k]), Proof: proof}
+		switch w.Form {
+		case codec.WitnessValue:
 			w.Value = value
 			if w.Value == nil {
 				w.Value = []byte{}
 			}
-		default:
-			w.Form = codec.WitnessLengthAndHash
+		case codec.WitnessLengthAndHash:
 			w.ValueLen = uint32(len(value))
 			w.ValueHash = hashOf(crypto.Hash(value))
 		}

@@ -166,6 +166,12 @@ func checkFileLevel(t *testing.T, file vectorFile) {
 	if file.Hash != "SHA3-256 (FIPS-202)" {
 		t.Fatalf("A2: hash = %q, want %q", file.Hash, "SHA3-256 (FIPS-202)")
 	}
+
+	// A3: the runtime config every vector runs under is the Phase 1
+	// one.
+	if got, want := codec.RuntimeConfig(file.RuntimeConfig), codec.Phase1RuntimeConfig(); got != want {
+		t.Fatalf("A3: runtime_config = %+v, want the Phase 1 config %+v", got, want)
+	}
 }
 
 // --- B. per-vector checks, every shape.
@@ -213,6 +219,23 @@ func checkPerVector(t *testing.T, vec vectorJSON) {
 			if want := hex.EncodeToString(crypto.Hash(pieceHashes)); vec.Input == nil || vec.Input.ChunksHash != want {
 				t.Fatalf("B1: kind-8 input.chunks_hash = %+v, want %s (SHA3-256 over the piece hashes of source_data_hex)", vec.Input, want)
 			}
+		}
+	}
+
+	// B6: witness_forms parallels witness_keys, and each form agrees
+	// with whether pre_state holds the key.
+	if len(vec.WitnessForms) != len(vec.WitnessKeys) {
+		t.Fatalf("B6: witness_forms has %d entries, witness_keys has %d", len(vec.WitnessForms), len(vec.WitnessKeys))
+	}
+	for i, k := range vec.WitnessKeys {
+		_, present := vec.PreState[k]
+		switch form := vec.WitnessForms[i]; {
+		case form < 0 || form > 2:
+			t.Fatalf("B6: witness_forms[%d] = %d for key %s, want 0, 1 or 2", i, form, k)
+		case !present && form != 0:
+			t.Fatalf("B6: key %s is absent from pre_state but has witness form %d, want 0", k, form)
+		case present && form == 0:
+			t.Fatalf("B6: key %s is present in pre_state but has witness form 0", k)
 		}
 	}
 
@@ -620,11 +643,21 @@ func checkCallFrame(t *testing.T, file vectorFile, vec vectorJSON) {
 	if frame.InputIndex != vec.GlobalInputIndex {
 		t.Fatalf("C2: InputIndex = %d, want global_input_index %d", frame.InputIndex, vec.GlobalInputIndex)
 	}
-	if hex.EncodeToString(frame.DepositAsset[:]) != vec.Input.DepositAsset {
-		t.Fatalf("C2: DepositAsset = %x, want input view deposit_asset %s", frame.DepositAsset, vec.Input.DepositAsset)
+	if (vec.SourceDataHex != "") != (vec.InputKind == 8) {
+		t.Fatalf("C2: source_data_hex present = %v, want (input_kind == 8) = %v", vec.SourceDataHex != "", vec.InputKind == 8)
 	}
-	if hex.EncodeToString(frame.DepositAmount[:]) != vec.Input.DepositAmount {
-		t.Fatalf("C2: DepositAmount = %x, want input view deposit_amount %s", frame.DepositAmount, vec.Input.DepositAmount)
+	if vec.InputKind == 8 {
+		// A kind-8 input view carries no deposit.
+		if frame.DepositAsset != (codec.AssetID{}) || frame.DepositAmount != (codec.U256{}) {
+			t.Fatalf("C2: DepositAsset = %x, DepositAmount = %x, want both zero for a kind-8 input", frame.DepositAsset, frame.DepositAmount)
+		}
+	} else {
+		if hex.EncodeToString(frame.DepositAsset[:]) != vec.Input.DepositAsset {
+			t.Fatalf("C2: DepositAsset = %x, want input view deposit_asset %s", frame.DepositAsset, vec.Input.DepositAsset)
+		}
+		if hex.EncodeToString(frame.DepositAmount[:]) != vec.Input.DepositAmount {
+			t.Fatalf("C2: DepositAmount = %x, want input view deposit_amount %s", frame.DepositAmount, vec.Input.DepositAmount)
+		}
 	}
 
 	switch vec.InputKind {
@@ -639,6 +672,10 @@ func checkCallFrame(t *testing.T, file vectorFile, vec vectorJSON) {
 	case 1:
 		if len(frame.Payload) != 0 {
 			t.Fatalf("C2: Payload = %x, want empty for a Deposit (kind 1)", frame.Payload)
+		}
+	case 8:
+		if hex.EncodeToString(frame.Payload) != vec.SourceDataHex {
+			t.Fatalf("C2: Payload = %x, want source_data_hex %s", frame.Payload, vec.SourceDataHex)
 		}
 	}
 }
@@ -1457,12 +1494,14 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 }
 
 // deployerPayload returns the DeployerCall payload vec's input carries:
-// source_data_hex for a kind-8 input, input.payload_hex for a CallL2.
-// It requires input.target_contract to be WASM_DEPLOYER, computed
-// inline, and deployer_call with module_wasm_hex as its bytecode to
-// encode to exactly that payload. hashOK reports whether a kind-8
-// payload is input.total_size bytes and hashes to input.payload_hash;
-// it is true for a CallL2.
+// source_data_hex for a kind-8 input, input.payload_hex for a CallL2,
+// and the empty payload of a Deposit. It requires input.target_contract
+// to be WASM_DEPLOYER, computed inline. When deployer_call is present,
+// it with module_wasm_hex as its bytecode must encode to exactly that
+// payload. When it is absent, the payload must be empty or a call
+// followed by more bytes. hashOK reports whether a kind-8 payload is
+// input.total_size bytes and hashes to input.payload_hash; it is true
+// for a CallL2 and a Deposit.
 func deployerPayload(t *testing.T, vec vectorJSON) (payload []byte, hashOK bool) {
 	t.Helper()
 
@@ -1479,16 +1518,24 @@ func deployerPayload(t *testing.T, vec vectorJSON) (payload []byte, hashOK bool)
 		}
 		payload = mustHex(t, *vec.Input.PayloadHex)
 		hashOK = true
+	case 1:
+		hashOK = true
 	case 8:
 		payload = mustHex(t, vec.SourceDataHex)
 		hashOK = vec.Input.TotalSize != nil && *vec.Input.TotalSize == uint64(len(payload)) &&
 			hex.EncodeToString(crypto.Hash(payload)) == vec.Input.PayloadHash
 	default:
-		t.Fatalf("%s: input_kind = %d, want 0 or 8", vec.ID, vec.InputKind)
+		t.Fatalf("%s: input_kind = %d, want 0, 1 or 8", vec.ID, vec.InputKind)
 	}
 
 	if vec.DeployerCall == nil {
-		t.Fatalf("%s: deployer_call is absent", vec.ID)
+		// deployer_call is absent only for a payload that is no
+		// DeployerCall's encoding: the empty payload of a Deposit, or a
+		// call followed by more bytes.
+		if _, err := codec.DecodeDeployerCall(payload); len(payload) != 0 && !errors.Is(err, codec.ErrTrailingBytes) {
+			t.Fatalf("%s: deployer_call is absent, but the payload neither is empty nor has bytes after a call (DecodeDeployerCall: %v)", vec.ID, err)
+		}
+		return payload, hashOK
 	}
 	var contractID types.Hash
 	copy(contractID[:], mustHex(t, vec.DeployerCall.ContractID))
@@ -1882,8 +1929,8 @@ func checkValidationRejection(t *testing.T, vec vectorJSON) {
 func checkDeployerRejection(t *testing.T, vec vectorJSON) {
 	t.Helper()
 
-	if vec.InputKind != 0 && vec.InputKind != 8 {
-		t.Fatalf("deployer_rejection: input_kind = %d, want 0 or 8", vec.InputKind)
+	if vec.InputKind > 1 && vec.InputKind != 8 {
+		t.Fatalf("deployer_rejection: input_kind = %d, want 0, 1 or 8", vec.InputKind)
 	}
 	if vec.Status != "VALIDATION_FAILED" {
 		t.Fatalf("deployer_rejection: status = %s, want VALIDATION_FAILED", vec.Status)
@@ -4202,6 +4249,84 @@ func checkCVWITNESS1(t *testing.T, vec vectorJSON) {
 	hosts := module.HostCost(module.HostStorageLen, 0) + module.HostCost(module.HostStorageRead, 8) + module.HostCost(module.HostStorageRead, 0)
 	path := []byte{0x41, 0x41, 0x10, 0x1A, 0x41, 0x41, 0x41, 0x41, 0x10, 0x1A, 0x41, 0x41, 0x41, 0x41, 0x10, 0x1A, 0x42, 0x0B}
 	checkPathGas(t, vec, 1, hosts, path)
+	for _, c := range []struct {
+		key  []byte
+		form int
+	}{{[]byte{0x00, 0x01}, 1}, {[]byte{0x00, 0x02}, 1}, {[]byte{0x00, 0x05}, 1}, {[]byte("keyA"), 1}, {[]byte("keyB"), 0}, {[]byte("keyC"), 0}} {
+		if got := formOf(t, vec, c.key); got != c.form {
+			t.Fatalf("witness form of local key %x = %d, want %d", c.key, got, c.form)
+		}
+	}
+}
+
+// formOf returns the witness form of the key SHA3-256(contract_id ||
+// localKey), failing when witness_keys does not hold it.
+func formOf(t *testing.T, vec vectorJSON, localKey []byte) int {
+	t.Helper()
+	want := hex.EncodeToString(crypto.Hash(mustHex(t, vec.Receipt.ContractID), localKey))
+	for i, k := range vec.WitnessKeys {
+		if k == want {
+			return vec.WitnessForms[i]
+		}
+	}
+	t.Fatalf("witness_keys has no key for local key %x (%s)", localKey, want)
+	return 0
+}
+
+// checkCVWITNESS2 checks a storage_len of a present A and a StateDiff
+// overwrite of a present D that the run never reads: A and D take the
+// length-and-hash form, the code-hash keys the value form, and no quota
+// key is proven.
+func checkCVWITNESS2(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	if len(vec.WitnessKeys) != 4 {
+		t.Fatalf("witness_keys has %d entries, want 4", len(vec.WitnessKeys))
+	}
+	if quota := hex.EncodeToString(crypto.Hash(mustHex(t, vec.Receipt.ContractID), []byte{0x00, 0x05})); slices.Contains(vec.WitnessKeys, quota) {
+		t.Fatalf("witness_keys holds the quota key %s, want none for a zero net growth", quota)
+	}
+	for _, c := range []struct {
+		key  []byte
+		form int
+	}{{[]byte{0x00, 0x01}, 1}, {[]byte{0x00, 0x02}, 1}, {[]byte("keyA"), 2}, {[]byte("keyD"), 2}} {
+		if got := formOf(t, vec, c.key); got != c.form {
+			t.Fatalf("witness form of local key %x = %d, want %d", c.key, got, c.form)
+		}
+	}
+	for _, key := range [][]byte{[]byte("keyA"), []byte("keyD")} {
+		if _, ok := vec.PreState[hex.EncodeToString(crypto.Hash(mustHex(t, vec.Receipt.ContractID), key))]; !ok {
+			t.Fatalf("local key %s is absent from pre_state", key)
+		}
+	}
+	checkPathGas(t, vec, 1, module.HostCost(module.HostStorageLen, 0), []byte{0x41, 0x41, 0x10, 0x1A, 0x42, 0x0B})
+}
+
+// checkCVWITNESSOOG2 checks the budget covers storage_read's base and
+// witness charges but is one gas short of its value charge, so A is
+// proven in the length-and-hash form.
+func checkCVWITNESSOOG2(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	checkOutOfGasBase(t, vec)
+	valueCharge := module.HostCost(module.HostStorageRead, 8) - module.HostCost(module.HostStorageRead, 0)
+	if valueCharge == 0 {
+		t.Fatalf("the storage_read value charge is 0")
+	}
+	want := vecLoadCost(t, vec) + module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x41, 0x41, 0x10, 0x1A, 0x42, 0x0B) +
+		module.HostCost(module.HostStorageRead, 0) + module.WitnessKeyCost() + valueCharge - 1
+	if *vec.Input.PlasmaLimit != want {
+		t.Fatalf("plasma_limit = %d, want %d", *vec.Input.PlasmaLimit, want)
+	}
+	if len(vec.WitnessKeys) != 3 {
+		t.Fatalf("witness_keys has %d entries, want 3", len(vec.WitnessKeys))
+	}
+	keyA := []byte("keyA")
+	if _, ok := vec.PreState[hex.EncodeToString(crypto.Hash(mustHex(t, vec.Receipt.ContractID), keyA))]; !ok {
+		t.Fatalf("keyA is absent from pre_state")
+	}
+	if got := formOf(t, vec, keyA); got != 2 {
+		t.Fatalf("witness form of keyA = %d, want 2", got)
+	}
 }
 
 // checkCVWITNESSOOG1 checks the budget covers storage_len's base charge but not its witness
@@ -4572,6 +4697,170 @@ func checkCVDEPLOYERROW1(t *testing.T, vec vectorJSON) {
 	}
 	if hex.EncodeToString(crypto.Hash(mustHex(t, vec.ModuleWasmHex))) == vec.PreState[key2] {
 		t.Fatalf("CV-DEPLOYER-ROW-1: the module is the contract's current module, want a different one")
+	}
+}
+
+// checkDeployerGrammar is the shared invariant of the
+// CV-DEPLOYER-GRAMMAR vectors: the payload reaches the deployer under
+// input kind kind with a matching hash, and the one failing check is
+// its decode, which fails with want.
+func checkDeployerGrammar(t *testing.T, vec vectorJSON, kind uint8, want error) {
+	t.Helper()
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	if vec.InputKind != kind {
+		t.Fatalf("%s: input_kind = %d, want %d", vec.ID, vec.InputKind, kind)
+	}
+	payload, hashOK := deployerPayload(t, vec)
+	if !hashOK {
+		t.Fatalf("%s: the payload does not hash to input.payload_hash with the matching total_size, want a match", vec.ID)
+	}
+	if _, err := codec.DecodeDeployerCall(payload); !errors.Is(err, want) {
+		t.Fatalf("%s: DecodeDeployerCall: %v, want %v", vec.ID, err, want)
+	}
+}
+
+// checkDeployerGrammarRow is checkDeployerGrammar for a vector that
+// carries its deployer_call and names a deployed contract: pre_state
+// holds the contract's 0x0001 leaf, so only the grammar keeps the call
+// from running.
+func checkDeployerGrammarRow(t *testing.T, vec vectorJSON, kind uint8, want error) {
+	t.Helper()
+	checkDeployerGrammar(t, vec, kind, want)
+	if vec.DeployerCall == nil {
+		t.Fatalf("%s: deployer_call is absent", vec.ID)
+	}
+	key1 := hex.EncodeToString(crypto.Hash(mustHex(t, vec.DeployerCall.ContractID), []byte{0x00, 0x01}))
+	if _, ok := vec.PreState[key1]; !ok {
+		t.Fatalf("%s: pre_state has no 0x0001 leaf for deployer_call.contract_id", vec.ID)
+	}
+}
+
+// checkCVDEPLOYERGRAMMAR5 is the CV-DEPLOYER-GRAMMAR-5 invariant: the
+// payload is a valid DEPLOY followed by one byte, so the trailing byte
+// alone refuses it, and the vector has no deployer_call and no module.
+func checkCVDEPLOYERGRAMMAR5(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	checkDeployerGrammar(t, vec, 8, codec.ErrTrailingBytes)
+	if vec.DeployerCall != nil || vec.ModuleWasmHex != "" {
+		t.Fatalf("CV-DEPLOYER-GRAMMAR-5: deployer_call = %+v, module_wasm_hex = %q, want both absent", vec.DeployerCall, vec.ModuleWasmHex)
+	}
+	payload, _ := deployerPayload(t, vec)
+	call, err := codec.DecodeDeployerCall(payload[:len(payload)-1])
+	if err != nil || call.Op != codec.DeployerDeploy {
+		t.Fatalf("CV-DEPLOYER-GRAMMAR-5: DecodeDeployerCall without its last byte: %v, op %d, want a DEPLOY", err, call.Op)
+	}
+	if _, err := codec.DecodeContractMetadata(call.Metadata); err != nil {
+		t.Fatalf("CV-DEPLOYER-GRAMMAR-5: DecodeContractMetadata: %v, want nil", err)
+	}
+	requireValid(t, vec, call.Bytecode)
+}
+
+// checkCVDEPLOYSIZE1 is the CV-DEPLOY-SIZE-1 invariant: the payload
+// hashes to payload_hash, and total_size is one more than its length,
+// the only failing check.
+func checkCVDEPLOYSIZE1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	if vec.InputKind != 8 {
+		t.Fatalf("CV-DEPLOY-SIZE-1: input_kind = %d, want 8", vec.InputKind)
+	}
+	payload, hashOK := deployerPayload(t, vec)
+	if hashOK {
+		t.Fatalf("CV-DEPLOY-SIZE-1: the payload is total_size bytes, want a mismatch")
+	}
+	if hex.EncodeToString(crypto.Hash(payload)) != vec.Input.PayloadHash {
+		t.Fatalf("CV-DEPLOY-SIZE-1: the payload does not hash to input.payload_hash, want a match")
+	}
+	if *vec.Input.TotalSize != uint64(len(payload))+1 {
+		t.Fatalf("CV-DEPLOY-SIZE-1: input.total_size = %d, want the payload's %d bytes plus 1", *vec.Input.TotalSize, len(payload))
+	}
+	call, err := codec.DecodeDeployerCall(payload)
+	if err != nil || call.Op != codec.DeployerDeploy {
+		t.Fatalf("CV-DEPLOY-SIZE-1: DecodeDeployerCall: %v, op %d, want a DEPLOY", err, call.Op)
+	}
+	if _, err := codec.DecodeContractMetadata(call.Metadata); err != nil {
+		t.Fatalf("CV-DEPLOY-SIZE-1: DecodeContractMetadata: %v, want nil", err)
+	}
+	requireValid(t, vec, call.Bytecode)
+}
+
+// checkCVDEPLOY1 is the CV-DEPLOY-1 invariant: a kind-8 DEPLOY whose
+// payload is exactly one full chunk piece. B1 re-derives its
+// chunks_hash.
+func checkCVDEPLOY1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	if vec.InputKind != 8 {
+		t.Fatalf("CV-DEPLOY-1: input_kind = %d, want 8", vec.InputKind)
+	}
+	if vec.DeployerCall == nil || vec.DeployerCall.Op != uint8(codec.DeployerDeploy) {
+		t.Fatalf("CV-DEPLOY-1: deployer_call = %+v, want op DEPLOY", vec.DeployerCall)
+	}
+	size := uint64(len(mustHex(t, vec.SourceDataHex)))
+	if size != uint64(constants.MaxChunkData) || vec.Input.TotalSize == nil || *vec.Input.TotalSize != size {
+		t.Fatalf("CV-DEPLOY-1: len(source_data_hex) = %d, input.total_size = %v, want both %d", size, vec.Input.TotalSize, constants.MaxChunkData)
+	}
+}
+
+// checkCVCHUNKEDCALL1 is the CV-CHUNKED-CALL-1 invariant: a kind-8
+// input to a contract whose assembled bytes exceed max_call_payload.
+func checkCVCHUNKEDCALL1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	data, err := os.ReadFile(vectorFilePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", vectorFilePath, err)
+	}
+	var file vectorFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	requireStatus(t, vec, "SUCCESS")
+	if vec.InputKind != 8 {
+		t.Fatalf("CV-CHUNKED-CALL-1: input_kind = %d, want 8", vec.InputKind)
+	}
+	if vec.Input.TargetContract == hex.EncodeToString(crypto.Hash([]byte("ZENON_WASM_L2:deployer"))) {
+		t.Fatalf("CV-CHUNKED-CALL-1: input.target_contract is WASM_DEPLOYER, want a contract")
+	}
+	source := mustHex(t, vec.SourceDataHex)
+	if uint64(len(source)) <= uint64(file.RuntimeConfig.MaxCallPayload) || len(source) > int(constants.MaxChunkData) {
+		t.Fatalf("CV-CHUNKED-CALL-1: len(source_data_hex) = %d, want above max_call_payload %d and at most %d", len(source), file.RuntimeConfig.MaxCallPayload, constants.MaxChunkData)
+	}
+	if vec.Input.TotalSize == nil || *vec.Input.TotalSize != uint64(len(source)) {
+		t.Fatalf("CV-CHUNKED-CALL-1: input.total_size = %v, want %d", vec.Input.TotalSize, len(source))
+	}
+	if vec.Input.PayloadHash != hex.EncodeToString(crypto.Hash(source)) {
+		t.Fatalf("CV-CHUNKED-CALL-1: input.payload_hash = %s, want the SHA3-256 of source_data_hex", vec.Input.PayloadHash)
+	}
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("CV-CHUNKED-CALL-1: DecodeExecutionResult: %v", err)
+	}
+	want := binary.BigEndian.AppendUint32(nil, uint32(len(source)))
+	want = append(want, source[:4]...)
+	want = append(want, source[len(source)-16:]...)
+	if !bytes.Equal(er.ReturnData, want) {
+		t.Fatalf("CV-CHUNKED-CALL-1: ReturnData = %x, want the payload's length, head and tail %x", er.ReturnData, want)
+	}
+	if source[len(source)-1] == 0 {
+		t.Fatalf("CV-CHUNKED-CALL-1: the last payload byte is zero, which untouched memory also holds")
+	}
+}
+
+// checkDeployerRefund is the shared invariant of the
+// CV-DEPLOYER-REFUND-2 to -5 vectors: a deposit of 7 sent as input kind
+// kind ends in status, and the shape's checks hold its full refund at
+// outbox_index 0.
+func checkDeployerRefund(t *testing.T, vec vectorJSON, kind uint8, status string) {
+	t.Helper()
+	requireStatus(t, vec, status)
+	if vec.InputKind != kind {
+		t.Fatalf("%s: input_kind = %d, want %d", vec.ID, vec.InputKind, kind)
+	}
+	if new(big.Int).SetBytes(mustHex(t, vec.Input.DepositAmount)).Cmp(big.NewInt(7)) != 0 {
+		t.Fatalf("%s: input.deposit_amount = %s, want 7", vec.ID, vec.Input.DepositAmount)
+	}
+	if vec.Receipt.OutboxCount != 1 {
+		t.Fatalf("%s: receipt.outbox_count = %d, want 1", vec.ID, vec.Receipt.OutboxCount)
 	}
 }
 
@@ -5108,6 +5397,8 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-BLOB-OOG-1":          checkCVBLOBOOG1,
 	"CV-WITNESS-1":           checkCVWITNESS1,
 	"CV-WITNESS-OOG-1":       checkCVWITNESSOOG1,
+	"CV-WITNESS-2":           checkCVWITNESS2,
+	"CV-WITNESS-OOG-2":       checkCVWITNESSOOG2,
 	"EXEC-FAIL-OUTBOX-1":     checkN2DiscardNotVacuous,
 	"EXEC-006":               checkEXEC006DescendingLocalKeys,
 	"EXEC-012":               checkEXEC012AbsentRead,
@@ -5155,6 +5446,18 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-DEPLOYER-PLAIN-2":            checkCVDEPLOYERPLAIN2,
 	"CV-DEPLOYER-TRANSFER-CHUNKED-1": checkCVDEPLOYERTRANSFERCHUNKED1,
 	"CV-DEPLOYER-REFUND-1":           checkCVDEPLOYERREFUND1,
+	"CV-DEPLOYER-GRAMMAR-1":          func(t *testing.T, vec vectorJSON) { checkDeployerGrammarRow(t, vec, 8, codec.ErrInvalidKind) },
+	"CV-DEPLOYER-GRAMMAR-2":          func(t *testing.T, vec vectorJSON) { checkDeployerGrammarRow(t, vec, 8, codec.ErrDeployerRow) },
+	"CV-DEPLOYER-GRAMMAR-3":          func(t *testing.T, vec vectorJSON) { checkDeployerGrammarRow(t, vec, 0, codec.ErrDeployerRow) },
+	"CV-DEPLOYER-GRAMMAR-4":          func(t *testing.T, vec vectorJSON) { checkDeployerGrammarRow(t, vec, 0, codec.ErrDeployerRow) },
+	"CV-DEPLOYER-GRAMMAR-5":          checkCVDEPLOYERGRAMMAR5,
+	"CV-DEPLOY-SIZE-1":               checkCVDEPLOYSIZE1,
+	"CV-DEPLOY-1":                    checkCVDEPLOY1,
+	"CV-CHUNKED-CALL-1":              checkCVCHUNKEDCALL1,
+	"CV-DEPLOYER-REFUND-2":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "UNAUTHORIZED") },
+	"CV-DEPLOYER-REFUND-3":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "VALIDATION_FAILED") },
+	"CV-DEPLOYER-REFUND-4":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "VALIDATION_FAILED") },
+	"CV-DEPLOYER-REFUND-5":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 1, "VALIDATION_FAILED") },
 	"CV-UPGRADE-UNAUTH-2":            checkCVUPGRADEUNAUTH2,
 	"CV-UPGRADE-ORDER-1":             checkCVUPGRADEORDER1,
 	"CV-UPGRADE-INVALID-1":           checkCVUPGRADEINVALID1,
