@@ -105,7 +105,10 @@ func (c RuntimeConfig) Encode() []byte {
 }
 
 // DecodeRuntimeConfig decodes a version-1 RuntimeConfig and rejects
-// one outside the bounds Settlement applies at RegisterDomain.
+// one outside the bounds Settlement applies at RegisterDomain, except
+// the max_outbox_per_execution ceiling: the supervisor's
+// admitRuntimeConfig refuses a value above
+// ipc.MaxServedOutboxPerExecution, which a test pins to that ceiling.
 func DecodeRuntimeConfig(b []byte) (RuntimeConfig, error) {
 	var c RuntimeConfig
 	r := newReader(b)

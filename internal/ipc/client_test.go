@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/batch"
@@ -835,6 +836,12 @@ func TestHandOffKeepsEachProofWithItsMessage(t *testing.T) {
 func TestMaxHandOffWithdrawals(t *testing.T) {
 	if MaxHandOffWithdrawals != 16384 || MaxServedOutboxPerExecution != 255 {
 		t.Fatalf("MaxHandOffWithdrawals = %d, MaxServedOutboxPerExecution = %d, want 16384 and 255", MaxHandOffWithdrawals, MaxServedOutboxPerExecution)
+	}
+}
+
+func TestMaxServedOutboxPerExecutionIsCoreCeiling(t *testing.T) {
+	if MaxServedOutboxPerExecution != constants.MaxOutboxPerExecutionCeiling {
+		t.Fatalf("MaxServedOutboxPerExecution = %d, Core's MaxOutboxPerExecutionCeiling = %d", MaxServedOutboxPerExecution, constants.MaxOutboxPerExecutionCeiling)
 	}
 }
 

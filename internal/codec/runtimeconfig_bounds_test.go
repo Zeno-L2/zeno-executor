@@ -57,7 +57,8 @@ func TestDecodeRuntimeConfigReadsBigEndianLayoutInFieldOrder(t *testing.T) {
 }
 
 // settlementAccepts restates Settlement's bound check from go-zenon's
-// exported predicates.
+// exported predicates, except the max_outbox_per_execution ceiling,
+// which DecodeRuntimeConfig leaves to admitRuntimeConfig.
 func settlementAccepts(c RuntimeConfig) bool {
 	if c.MaxCallPayload == 0 || c.MaxInputGas == 0 || c.MaxReturnData == 0 ||
 		c.MaxEventsPerExecution == 0 || c.MaxTopicsPerEvent == 0 ||
