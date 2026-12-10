@@ -124,6 +124,7 @@ func runSimulation(plugin domain.Domain, ch *simChannel, sim simipc.Simulate, rc
 		MomentumHash:     sim.MomentumHash,
 		L1Sender:         sim.L1Sender,
 		Caps:             simCaps{ch},
+		RuntimeConfig:    rc,
 	}, sim.InputData)
 	if err != nil {
 		return simipc.Failed{Message: err.Error()}

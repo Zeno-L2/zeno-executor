@@ -23,11 +23,14 @@ type Path = trie.Path
 // witness by the runtime automatically — a domain never builds a witness itself.
 type StateAccess interface {
 	// Read returns the value stored at path. present is false if no value has ever been
-	// written at path, distinct from a present-but-empty value.
+	// written at path, distinct from a present-but-empty value. The witness carries the
+	// value, so a domain Reads only a value it needs and its input has paid for or the
+	// runtime reads itself.
 	Read(path Path) (value []byte, present bool, err error)
 
 	// Len returns the length of the value stored at path, with the same present/absent
-	// distinction as Read.
+	// distinction as Read. The witness carries only the value's length and hash, unless the
+	// input also Reads path.
 	Len(path Path) (length int, present bool, err error)
 }
 
@@ -107,6 +110,10 @@ type InputContext struct {
 	SourceData []byte
 	// Caps answers this input's withdrawal caps. A domain that emits no L1 withdrawal never calls it.
 	Caps CapLookup
+	// RuntimeConfig is the runtimeConfig the input runs under: the
+	// one whose hash its input record carries. Its bounds decode
+	// the input and bound its execution and its result.
+	RuntimeConfig codec.RuntimeConfig
 }
 
 // CapLookup answers the per-asset withdrawal caps plugins/wasm's

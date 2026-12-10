@@ -1,15 +1,16 @@
 package supervisor
 
 import (
+	"bytes"
 	"cmp"
 	"context"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -31,6 +32,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger/ledgertest"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery/recoverytest"
 	"github.com/Zeno-L2/zeno-executor/internal/settlement"
 	"github.com/Zeno-L2/zeno-executor/internal/workerproc"
 )
@@ -152,11 +154,14 @@ func supervisorConfig(storage string, workers ...WorkerConfig) Config {
 	return Config{
 		ExecutorAddress:   types.Address{0x42},
 		NetworkName:       "test",
+		PillarName:        "dev1",
 		ConfirmationDepth: 2,
 		MaxPendingBatches: defaultMaxPendingBatches,
 		StoragePath:       storage,
 		WorkerBinaries:    map[uint8]string{definition.RuntimeKindWASM: workerBinary},
 		Workers:           workers,
+
+		AllowUnisolatedWorkers: true,
 	}
 }
 
@@ -180,6 +185,13 @@ var shrunkPolicy = Policy{BackoffMin: 10 * time.Millisecond, BackoffMax: 50 * ti
 func startSupervisor(t *testing.T, cfg Config, src Sources, policy Policy) (*Supervisor, context.CancelFunc, <-chan error) {
 	t.Helper()
 	sup := New(cfg, nil, src, policy)
+	return runSupervisor(t, sup)
+}
+
+// runSupervisor runs sup until t's cleanup cancels it, as
+// startSupervisor does.
+func runSupervisor(t *testing.T, sup *Supervisor) (*Supervisor, context.CancelFunc, <-chan error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -368,13 +380,13 @@ func TestKillMidBatchRestartsOnlyThatWorker(t *testing.T) {
 	if !gotOK || !wantOK || gotCursor != wantCursor {
 		t.Fatalf("worker 1 cursor = %+v (ok=%v), reference cursor = %+v (ok=%v)", gotCursor, gotOK, wantCursor, wantOK)
 	}
-	gotRecords, err := recovery.ListBatchRecords(layoutFor(storage, 1))
+	gotRecords, err := recoverytest.BatchRecords(layoutFor(storage, 1))
 	if err != nil {
-		t.Fatalf("ListBatchRecords: %v", err)
+		t.Fatalf("BatchRecords: %v", err)
 	}
-	wantRecords, err := recovery.ListBatchRecords(layoutFor(refStorage, 1))
+	wantRecords, err := recoverytest.BatchRecords(layoutFor(refStorage, 1))
 	if err != nil {
-		t.Fatalf("ListBatchRecords (reference): %v", err)
+		t.Fatalf("BatchRecords (reference): %v", err)
 	}
 	if !reflect.DeepEqual(gotRecords, wantRecords) {
 		t.Fatalf("worker 1 batch records = %+v, reference = %+v", gotRecords, wantRecords)
@@ -382,7 +394,7 @@ func TestKillMidBatchRestartsOnlyThatWorker(t *testing.T) {
 }
 
 func TestMemoryLimitRestartsOnlyThatWorker(t *testing.T) {
-	limits, _, reason := workerproc.NewHost().Enforcement()
+	limits, _, _, reason := workerproc.NewHost().Enforcement()
 	if !limits {
 		t.Skipf("limits off: %s", reason)
 	}
@@ -427,24 +439,232 @@ func TestMemoryLimitRestartsOnlyThatWorker(t *testing.T) {
 	}
 }
 
+// smallGasSources is chainSources with the domain's runtimeConfig set to
+// Phase 1 with MaxInputGas = maxInputGas, served consistently by the
+// anchors, the records and the assignments.
+func smallGasSources(chain []*nom.DetailedMomentum, frontier *atomic.Uint64, maxInputGas uint64) Sources {
+	src := chainSources(chain, frontier)
+	rcfg := codec.Phase1RuntimeConfig()
+	rcfg.MaxInputGas = maxInputGas
+	rec := &definition.DomainRecord{RuntimeConfig: rcfg.Encode()}
+	src.Anchors = fakeAnchors{
+		anchor: func(uint32) (recovery.Anchor, bool, error) { return recovery.Anchor{}, false, nil },
+		domain: func(uint32) (settlement.DomainAt, error) { return settlement.DomainAt{Height: 1, Record: rec}, nil },
+	}
+	src.Assignments = fakeAssignments{assignment: func(d uint32, h uint64, hash types.Hash, n uint64) ([]ledger.AssignmentEntry, error) {
+		return ledgertest.AssignUnder(rcfg, chain, d, h, hash, n)
+	}}
+	src.Records = fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
+		return rec, true, nil
+	}}
+	return src
+}
+
 func TestLivenessTimeoutKillsHungWorker(t *testing.T) {
 	storage := openTempDir(t)
 	chain := buildChain(t, 4, func(h uint64, d byte) string {
 		if d == 1 && h == 1 {
-			return "sleep:5000"
+			return "sleep:600000"
 		}
 		return ""
 	})
 	frontier := newFrontier(4)
-	src := chainSources(chain, frontier)
+	src := smallGasSources(chain, frontier, 1_000_000)
 	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
-	policy := Policy{Liveness: 2 * time.Second, BackoffMin: 10 * time.Millisecond, BackoffMax: 50 * time.Millisecond}
+	policy := Policy{Liveness: 2 * time.Second, StableAfter: 2*time.Second + 1, CrashLoopLimit: 2, BackoffMin: 10 * time.Millisecond, BackoffMax: 50 * time.Millisecond}
 	sup, _, _ := startSupervisor(t, cfg, src, policy)
 
-	waitFor(t, 30*time.Second, "liveness timeout", func() bool {
-		st := statusFor(sup, 1)
-		return st.LastExit == "liveness timeout" && st.Restarts >= 1
+	waitFor(t, 30*time.Second, "HALTED after the liveness kills", func() bool { return statusFor(sup, 1).State == StateHalted })
+	st := statusFor(sup, 1)
+	if st.LastExit != "liveness timeout" || st.Restarts != 1 {
+		t.Fatalf("status = %+v, want LastExit \"liveness timeout\" and Restarts 1", st)
+	}
+}
+
+// longBatchChain is five heights: the first holds three domain-1 sends
+// of "sleep:1000", the rest only the Settlement block.
+func longBatchChain() []*nom.DetailedMomentum {
+	perHeight := make([][]ipctest.Block, 5)
+	for i := range perHeight {
+		if i == 0 {
+			for k := 0; k < 3; k++ {
+				perHeight[i] = append(perHeight[i], ipctest.Block{Address: addr(1), Data: ledgertest.SendData(1, []byte("sleep:1000"))})
+			}
+		}
+		perHeight[i] = append(perHeight[i], ipctest.Block{Address: types.SettlementContract})
+	}
+	return ipctest.Chain(perHeight)
+}
+
+// waitCursorUnrestarted waits for domain 1's cursor to reach height,
+// failing at once if the domain restarts.
+func waitCursorUnrestarted(t *testing.T, sup *Supervisor, storage string, height uint64) {
+	t.Helper()
+	waitFor(t, 30*time.Second, fmt.Sprintf("domain 1 cursor reaches height %d", height), func() bool {
+		if st := statusFor(sup, 1); st.Restarts > 0 {
+			t.Fatalf("status = %+v, want no restart", st)
+		}
+		p, ok := readCursor(storage, 1)
+		return ok && p.MomentumHeight >= height
 	})
+	if st := statusFor(sup, 1); st.Restarts != 0 || st.LastExit != "" {
+		t.Fatalf("status = %+v, want Restarts 0 and an empty LastExit", st)
+	}
+}
+
+func TestProgressKeepsLongBatchLive(t *testing.T) {
+	storage := openTempDir(t)
+	chain := longBatchChain()
+	src := smallGasSources(chain, newFrontier(5), 20_000_000)
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	policy := shrunkPolicy
+	policy.Liveness = 500 * time.Millisecond
+	sup, _, _ := startSupervisor(t, cfg, src, policy)
+
+	waitCursorUnrestarted(t, sup, storage, 3)
+}
+
+func TestSlowNodeKillsNothing(t *testing.T) {
+	storage := openTempDir(t)
+	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
+	frontier := newFrontier(4)
+	src := smallGasSources(chain, frontier, 1_000_000)
+	var slowed atomic.Bool
+	inner := src.Momenta.(fakeMomenta)
+	src.Momenta = fakeMomenta{
+		frontier: func() (uint64, error) {
+			if slowed.CompareAndSwap(false, true) {
+				time.Sleep(3 * time.Second)
+			}
+			return inner.frontier()
+		},
+		byHeight: inner.byHeight,
+	}
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	policy := shrunkPolicy
+	policy.Liveness = 2 * time.Second
+	sup, _, _ := startSupervisor(t, cfg, src, policy)
+
+	waitCursorUnrestarted(t, sup, storage, 2)
+}
+
+// syncBuffer is a bytes.Buffer safe for the supervisor's goroutines to
+// log into.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestDomainPolicyCoversMaxInputGas(t *testing.T) {
+	storage := openTempDir(t)
+	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
+	src := chainSources(chain, newFrontier(4))
+	policy := shrunkPolicy
+	policy.Liveness = 2 * time.Second
+	policy.StableAfter = 3 * time.Second
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 0.5))
+
+	logs := &syncBuffer{}
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	sup, _, _ := startSupervisor(t, cfg, src, policy)
+
+	waitFor(t, 30*time.Second, "domain 1 RUNNING", func() bool { return statusFor(sup, 1).State == StateRunning })
+	sup.mu.Lock()
+	got := slotFor(sup, 1).policy
+	sup.mu.Unlock()
+	if got.MaxInputGas != codec.Phase1RuntimeConfig().MaxInputGas || got.CPULimit != 0.5 ||
+		got.Liveness != 20*time.Second || got.StableAfter != 40*time.Second {
+		t.Fatalf("domain policy = %+v, want MaxInputGas %d, CPULimit 0.5, Liveness 20s, StableAfter 40s", got, codec.Phase1RuntimeConfig().MaxInputGas)
+	}
+	if want := "domain 1 liveness deadline is 20s"; !strings.Contains(logs.String(), want) {
+		t.Fatalf("log lacks %q:\n%s", want, logs.String())
+	}
+	if n := strings.Count(logs.String(), "liveness deadline is"); n != 1 {
+		t.Fatalf("liveness deadline logged %d times, want 1", n)
+	}
+}
+
+// A runtimeConfig the supervisor has served sizes the next start's
+// Liveness and StableAfter, even when the start config's max_input_gas
+// is lower.
+func TestDomainPolicyCoversServedMaxInputGas(t *testing.T) {
+	storage := openTempDir(t)
+	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
+	src := chainSources(chain, newFrontier(4))
+	policy := shrunkPolicy
+	policy.Liveness = 2 * time.Second
+	policy.StableAfter = 3 * time.Second
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 0.5))
+
+	sup := New(cfg, nil, src, policy)
+	st := slotFor(sup, 1).st
+	st.mu.Lock()
+	st.maxServedGas = 4e8
+	st.mu.Unlock()
+	runSupervisor(t, sup)
+
+	waitFor(t, 30*time.Second, "domain 1 RUNNING", func() bool { return statusFor(sup, 1).State == StateRunning })
+	sup.mu.Lock()
+	got := slotFor(sup, 1).policy
+	sup.mu.Unlock()
+	if got.MaxInputGas != 4e8 || got.CPULimit != 0.5 || got.Liveness != 80*time.Second || got.StableAfter != 160*time.Second {
+		t.Fatalf("domain policy = %+v, want MaxInputGas 4e8, CPULimit 0.5, Liveness 80s, StableAfter 160s", got)
+	}
+}
+
+// A run killed from outside after the supervisor-wide StableAfter but
+// before the domain's raised StableAfter still counts as a failure, so
+// the restart schedule uses the domain's policy.
+func TestRestartScheduleUsesDomainPolicy(t *testing.T) {
+	storage := openTempDir(t)
+	chain := buildChain(t, 4, func(h uint64, d byte) string {
+		if d == 1 && h == 1 {
+			return "sleep:600000"
+		}
+		return ""
+	})
+	src := chainSources(chain, newFrontier(4))
+	policy := shrunkPolicy
+	policy.CrashLoopLimit = 2
+	policy.Liveness = time.Millisecond
+	policy.StableAfter = 2 * time.Millisecond
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 0.5))
+	sup, _, _ := startSupervisor(t, cfg, src, policy)
+
+	killWorker := func(restarts int) {
+		waitFor(t, 30*time.Second, "domain 1 RUNNING", func() bool {
+			st := statusFor(sup, 1)
+			return st.State == StateRunning && st.Restarts == restarts && st.PID != 0
+		})
+		time.Sleep(20 * time.Millisecond) // ran well past the supervisor-wide StableAfter
+		proc, err := os.FindProcess(statusFor(sup, 1).PID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := proc.Kill(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	killWorker(0)
+	killWorker(1)
+
+	waitFor(t, 30*time.Second, "HALTED after the crash loop", func() bool { return statusFor(sup, 1).State == StateHalted })
+	if st := statusFor(sup, 1); st.Restarts != 1 {
+		t.Fatalf("status = %+v, want Restarts 1", st)
+	}
 }
 
 func TestHaltedWorkerIsNotRestarted(t *testing.T) {
@@ -490,14 +710,19 @@ func TestHaltedWorkerIsNotRestarted(t *testing.T) {
 }
 
 func TestAdmitDomain(t *testing.T) {
-	phase1 := codec.Phase1RuntimeConfig.Encode()
+	phase1 := codec.Phase1RuntimeConfig().Encode()
 	with := func(mutate func(*codec.RuntimeConfig)) []byte {
-		c := codec.Phase1RuntimeConfig
+		c := codec.Phase1RuntimeConfig()
 		mutate(&c)
 		return c.Encode()
 	}
 	record := func(rc []byte) settlement.DomainAt {
 		return settlement.DomainAt{Height: 5, Record: &definition.DomainRecord{RuntimeConfig: rc}}
+	}
+	withOutbox := func(n uint16) codec.RuntimeConfig {
+		c := codec.Phase1RuntimeConfig()
+		c.MaxOutboxPerExecution = n
+		return c
 	}
 	tests := []struct {
 		name    string
@@ -505,21 +730,29 @@ func TestAdmitDomain(t *testing.T) {
 		readErr error
 		want    RunEnd
 		errHas  string
+		// wantRC is the admitted config of a row with no error; the
+		// zero value stands for the Phase 1 config.
+		wantRC codec.RuntimeConfig
 	}{
-		{"halting read error", settlement.DomainAt{}, fmt.Errorf("%w: bad proof", recovery.ErrHalted), RunEnd{Inconsistent: true}, "bad proof"},
-		{"plain read error", settlement.DomainAt{}, errors.New("node down"), RunEnd{Unavailable: true}, "node down"},
-		{"not registered", settlement.DomainAt{Height: 5}, nil, RunEnd{Unavailable: true}, "is not registered at height 5"},
-		{"bound violated", record(with(func(c *codec.RuntimeConfig) { c.MaxCallPayload = 0 })), nil, RunEnd{Refused: true}, "is refused"},
-		{"short encoding", record(phase1[:39]), nil, RunEnd{Refused: true}, "is refused"},
-		{"outbox above the hand-off bound", record(with(func(c *codec.RuntimeConfig) { c.MaxOutboxPerExecution = codec.MaxOutboxPerExecution + 1 })), nil, RunEnd{Refused: true}, "ipc.MaxHandOffWithdrawals"},
-		{"phase 1 config", record(phase1), nil, RunEnd{}, ""},
+		{"halting read error", settlement.DomainAt{}, fmt.Errorf("%w: bad proof", recovery.ErrHalted), RunEnd{Inconsistent: true}, "bad proof", codec.RuntimeConfig{}},
+		{"plain read error", settlement.DomainAt{}, errors.New("node down"), RunEnd{Unavailable: true}, "node down", codec.RuntimeConfig{}},
+		{"not registered", settlement.DomainAt{Height: 5}, nil, RunEnd{Unavailable: true}, "is not registered at height 5", codec.RuntimeConfig{}},
+		{"bound violated", record(with(func(c *codec.RuntimeConfig) { c.MaxCallPayload = 0 })), nil, RunEnd{Refused: true}, "is refused", codec.RuntimeConfig{}},
+		{"short encoding", record(phase1[:39]), nil, RunEnd{Refused: true}, "is refused", codec.RuntimeConfig{}},
+		{"outbox above the served ceiling", record(with(func(c *codec.RuntimeConfig) { c.MaxOutboxPerExecution = 256 })), nil, RunEnd{Refused: true}, "max_outbox_per_execution 256 is above 255", codec.RuntimeConfig{}},
+		{"outbox at the served ceiling", record(with(func(c *codec.RuntimeConfig) { c.MaxOutboxPerExecution = 255 })), nil, RunEnd{}, "", withOutbox(255)},
+		{"phase 1 config", record(phase1), nil, RunEnd{}, "", codec.RuntimeConfig{}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			rc, end, err := admitDomain(1, tc.d, tc.readErr)
 			if tc.errHas == "" {
-				if err != nil || end != (RunEnd{}) || rc != codec.Phase1RuntimeConfig {
-					t.Fatalf("admitDomain = %+v, %+v, %v; want the Phase 1 config and no error", rc, end, err)
+				want := tc.wantRC
+				if want == (codec.RuntimeConfig{}) {
+					want = codec.Phase1RuntimeConfig()
+				}
+				if err != nil || end != (RunEnd{}) || rc != want {
+					t.Fatalf("admitDomain = %+v, %+v, %v; want %+v and no error", rc, end, err, want)
 				}
 				return
 			}
@@ -534,7 +767,7 @@ func TestRefusedRuntimeConfigIsConfigError(t *testing.T) {
 	storage := openTempDir(t)
 	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
 	src := chainSources(chain, newFrontier(4))
-	bad := codec.Phase1RuntimeConfig
+	bad := codec.Phase1RuntimeConfig()
 	bad.MaxCallPayload = 0
 	src.Anchors = fakeAnchors{
 		anchor: func(uint32) (recovery.Anchor, bool, error) { return recovery.Anchor{}, false, nil },
@@ -571,6 +804,23 @@ func recordSources(t *testing.T, kind uint8, root types.Hash) Sources {
 		},
 	}
 	return src
+}
+
+func TestDomainAbove32IsServed(t *testing.T) {
+	storage := openTempDir(t)
+	src := recordSources(t, definition.RuntimeKindWASM, types.Hash{})
+	wide := codec.Phase1RuntimeConfig()
+	wide.MaxOutboxPerExecution = 100
+	src.Anchors = fakeAnchors{
+		anchor: func(uint32) (recovery.Anchor, bool, error) { return recovery.Anchor{}, false, nil },
+		domain: func(uint32) (settlement.DomainAt, error) {
+			return settlement.DomainAt{Height: 1, Record: &definition.DomainRecord{RuntimeConfig: wide.Encode()}}, nil
+		},
+	}
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
+
+	waitFor(t, 30*time.Second, "domain 1 RUNNING", func() bool { return statusFor(sup, 1).State == StateRunning })
 }
 
 func TestDispatchByRuntimeKind(t *testing.T) {
@@ -647,44 +897,70 @@ func TestUnregisteredDomainKeepsRetrying(t *testing.T) {
 	}
 }
 
-func TestRuntimeConfigChangeHaltsTheDomain(t *testing.T) {
+// A runtimeConfig change inside a momentum halts neither the running
+// worker nor the next start, and the next start boots a tree that holds
+// inputs from before the change.
+func TestRuntimeConfigChangeKeepsTheDomainRunning(t *testing.T) {
 	storage := openTempDir(t)
-	chain := buildChain(t, 6, func(uint64, byte) string { return "" })
-	src := chainSources(chain, newFrontier(6))
-	changed := codec.Phase1RuntimeConfig
+	chain := buildChain(t, 8, func(uint64, byte) string { return "" })
+	phase1 := codec.Phase1RuntimeConfig()
+	changed := codec.Phase1RuntimeConfig()
 	changed.MaxCallPayload--
-	src.Records = fakeRecords{rec: func(_ uint32, height uint64, _ types.Hash) (*definition.DomainRecord, bool, error) {
+	records := fakeRecords{rec: func(_ uint32, height uint64, _ types.Hash) (*definition.DomainRecord, bool, error) {
 		if height < 3 {
 			return phase1Record(), true, nil
 		}
 		return &definition.DomainRecord{RuntimeConfig: changed.Encode()}, true, nil
 	}}
+	sources := func(frontier *atomic.Uint64) Sources {
+		src := chainSources(chain, frontier)
+		src.Records = records
+		src.Assignments = fakeAssignments{assignment: func(d uint32, h uint64, hash types.Hash, n uint64) ([]ledger.AssignmentEntry, error) {
+			return ledgertest.AssignSplit(phase1, changed, 2, chain, d, h, hash, n)
+		}}
+		return src
+	}
 	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
-	sup, _, _ := startSupervisor(t, cfg, src, shrunkPolicy)
 
-	waitFor(t, 30*time.Second, "domain 1 HALTED", func() bool { return statusFor(sup, 1).State == StateHalted })
-	if st := statusFor(sup, 1); !strings.Contains(st.LastExit, "across a runtimeConfig change") {
-		t.Fatalf("LastExit = %q, want it to contain %q", st.LastExit, "across a runtimeConfig change")
+	sup, cancel, done := startSupervisor(t, cfg, sources(newFrontier(6)), shrunkPolicy)
+	waitCursorUnrestarted(t, sup, storage, 4)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("first Run = %v, want nil", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatalf("first Run did not return")
 	}
-	if p, ok := readCursor(storage, 1); ok && p.MomentumHeight >= 3 {
-		t.Fatalf("cursor at momentum %d, want below 3", p.MomentumHeight)
+
+	src := sources(newFrontier(8))
+	src.Anchors = fakeAnchors{
+		anchor: func(uint32) (recovery.Anchor, bool, error) { return recovery.Anchor{}, false, nil },
+		domain: func(uint32) (settlement.DomainAt, error) {
+			return settlement.DomainAt{Height: 1, Record: &definition.DomainRecord{RuntimeConfig: changed.Encode()}}, nil
+		},
 	}
+	sup, _, _ = startSupervisor(t, cfg, src, shrunkPolicy)
+	waitCursorUnrestarted(t, sup, storage, 6)
 }
 
-// TestWorkerStartsUnderTheRecordsRuntimeConfig proves runOnce sends the config it read at start:
-// the worker pins the frame's config in meta.json, and the guard compares the record with the
-// config the supervisor kept for the run.
-func TestWorkerStartsUnderTheRecordsRuntimeConfig(t *testing.T) {
+// The worker hashes each input under the config the supervisor serves,
+// so a record other than Phase 1's runs without a halt.
+func TestWorkerRunsUnderTheServedRuntimeConfig(t *testing.T) {
 	storage := openTempDir(t)
 	chain := buildChain(t, 4, func(uint64, byte) string { return "" })
 	src := chainSources(chain, newFrontier(4))
-	changed := codec.Phase1RuntimeConfig
+	changed := codec.Phase1RuntimeConfig()
 	changed.MaxCallPayload--
 	rec := &definition.DomainRecord{RuntimeConfig: changed.Encode()}
 	src.Anchors = fakeAnchors{
 		anchor: func(uint32) (recovery.Anchor, bool, error) { return recovery.Anchor{}, false, nil },
 		domain: func(uint32) (settlement.DomainAt, error) { return settlement.DomainAt{Height: 1, Record: rec}, nil },
 	}
+	src.Assignments = fakeAssignments{assignment: func(d uint32, h uint64, hash types.Hash, n uint64) ([]ledger.AssignmentEntry, error) {
+		return ledgertest.AssignUnder(changed, chain, d, h, hash, n)
+	}}
 	src.Records = fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
 		return rec, true, nil
 	}}
@@ -694,22 +970,11 @@ func TestWorkerStartsUnderTheRecordsRuntimeConfig(t *testing.T) {
 	waitFor(t, 30*time.Second, "domain 1 cursor reaches height 2", func() bool {
 		st := statusFor(sup, 1)
 		if st.State == StateHalted || st.State == StateConfigError {
-			t.Fatalf("status = %+v, want the domain running under the record's config", st)
+			t.Fatalf("status = %+v, want the domain running under the served config", st)
 		}
 		p, ok := readCursor(storage, 1)
 		return ok && p.MomentumHeight >= 2
 	})
-	raw, err := os.ReadFile(filepath.Join(storage, "1", "meta.json"))
-	if err != nil {
-		t.Fatalf("read meta.json: %v", err)
-	}
-	var meta recovery.Meta
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		t.Fatalf("meta.json %q: %v", raw, err)
-	}
-	if want := hex.EncodeToString(changed.Encode()); meta.RuntimeConfig != want {
-		t.Fatalf("meta.json runtimeConfig = %q, want the record's %q", meta.RuntimeConfig, want)
-	}
 }
 
 func TestHeldDomainLockNeverHalts(t *testing.T) {
@@ -1025,6 +1290,178 @@ func TestWorkerAccessChecks(t *testing.T) {
 			t.Fatalf("err = %v, want ErrConfig naming %s", accessErr, keyPath)
 		}
 	})
+
+	t.Run("worker uid is a host account", func(t *testing.T) {
+		stubAccounts(t,
+			func(id string) (*user.User, error) {
+				if id == "10001" {
+					return &user.User{Uid: id, Username: "taken"}, nil
+				}
+				return nil, user.UnknownUserIdError(10001)
+			},
+			func(id string) (*user.Group, error) { return nil, user.UnknownGroupIdError(id) })
+		err := checkWorkerAccess(idCheckConfig())
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "worker uid 10001") || !strings.Contains(err.Error(), `"taken"`) {
+			t.Fatalf("err = %v, want ErrConfig naming worker uid 10001 and \"taken\"", err)
+		}
+	})
+
+	t.Run("worker gid is a host group", func(t *testing.T) {
+		stubAccounts(t,
+			func(id string) (*user.User, error) { return nil, user.UnknownUserIdError(10001) },
+			func(id string) (*user.Group, error) {
+				if id == "10001" {
+					return &user.Group{Gid: id, Name: "taken"}, nil
+				}
+				return nil, user.UnknownGroupIdError(id)
+			})
+		err := checkWorkerAccess(idCheckConfig())
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "worker gid 10001") || !strings.Contains(err.Error(), `"taken"`) {
+			t.Fatalf("err = %v, want ErrConfig naming worker gid 10001 and \"taken\"", err)
+		}
+	})
+
+	t.Run("account lookup fails", func(t *testing.T) {
+		stubAccounts(t,
+			func(id string) (*user.User, error) { return nil, errors.New("account database unavailable") },
+			func(id string) (*user.Group, error) { return nil, user.UnknownGroupIdError(id) })
+		err := checkWorkerAccess(idCheckConfig())
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "account database unavailable") {
+			t.Fatalf("err = %v, want ErrConfig naming the lookup failure", err)
+		}
+	})
+
+	t.Run("group lookup fails", func(t *testing.T) {
+		stubAccounts(t,
+			func(id string) (*user.User, error) { return nil, user.UnknownUserIdError(10001) },
+			func(id string) (*user.Group, error) { return nil, errors.New("group database unavailable") })
+		err := checkWorkerAccess(idCheckConfig())
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "group database unavailable") || !strings.Contains(err.Error(), "worker gid 10001") {
+			t.Fatalf("err = %v, want ErrConfig naming the gid lookup failure", err)
+		}
+	})
+
+	t.Run("a later worker's ids are looked up", func(t *testing.T) {
+		stubAccounts(t,
+			func(id string) (*user.User, error) {
+				if id == "10002" {
+					return &user.User{Uid: id, Username: "taken"}, nil
+				}
+				return nil, user.UnknownUserIdError(10001)
+			},
+			func(id string) (*user.Group, error) { return nil, user.UnknownGroupIdError(id) })
+		cfg := idCheckConfig()
+		cfg.Workers = []WorkerConfig{{DomainID: 1}, {DomainID: 2}}
+		err := checkWorkerAccess(cfg)
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "workers[1]") || !strings.Contains(err.Error(), "worker uid 10002") {
+			t.Fatalf("err = %v, want ErrConfig naming workers[1] and worker uid 10002", err)
+		}
+	})
+
+	t.Run("unused worker ids pass", func(t *testing.T) {
+		stubAccounts(t,
+			func(id string) (*user.User, error) { return nil, user.UnknownUserIdError(10001) },
+			func(id string) (*user.Group, error) { return nil, user.UnknownGroupIdError(id) })
+		if err := checkWorkerAccess(idCheckConfig()); err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+	})
+}
+
+// idCheckConfig is a configuration that passes every checkWorkerAccess
+// check before the account lookups.
+func idCheckConfig() Config {
+	return Config{
+		StoragePath:         "/",
+		SubmissionKeySource: KeySource{Kind: "ENV", Name: "K"},
+		Workers:             []WorkerConfig{{DomainID: 1}},
+		WorkerBinaries:      map[uint8]string{0: "/bin/sh"},
+	}
+}
+
+// stubAccounts replaces the account lookups for the test.
+func stubAccounts(t *testing.T, u func(string) (*user.User, error), g func(string) (*user.Group, error)) {
+	t.Helper()
+	oldUser, oldGroup := lookupUser, lookupGroup
+	lookupUser, lookupGroup = u, g
+	t.Cleanup(func() { lookupUser, lookupGroup = oldUser, oldGroup })
+}
+
+func TestCheckIsolation(t *testing.T) {
+	const reason = "probe says no"
+	pidsErr := errors.New("pids.max is 256, below the 1280 needed")
+
+	refusals := []struct {
+		name                string
+		limits, uids, netns bool
+		pids                error
+		want                []string
+	}{
+		{"limits off", false, true, true, nil, []string{"limits off", "allowUnisolatedWorkers", reason, "CAP_SYS_ADMIN"}},
+		{"uids off", true, false, true, nil, []string{"uids off", "allowUnisolatedWorkers", reason, "CAP_SYS_ADMIN"}},
+		{"netns off", true, true, false, nil, []string{"netns off", "allowUnisolatedWorkers", reason, "CAP_SYS_ADMIN"}},
+		{"pids too low", true, true, true, pidsErr, []string{pidsErr.Error(), "pids_limit", "allowUnisolatedWorkers"}},
+	}
+
+	if err := checkIsolation(true, true, true, "", nil, false); err != nil {
+		t.Fatalf("fully isolated host: got %v, want nil", err)
+	}
+	for _, tc := range refusals {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkIsolation(tc.limits, tc.uids, tc.netns, reason, tc.pids, false)
+			if !errors.Is(err, ErrConfig) {
+				t.Fatalf("err = %v, want ErrConfig", err)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Fatalf("err = %q, want it to contain %q", err, w)
+				}
+			}
+			if err := checkIsolation(tc.limits, tc.uids, tc.netns, reason, tc.pids, true); err != nil {
+				t.Fatalf("with allow: got %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestRunRefusesAnUnisolatedHost(t *testing.T) {
+	if limits, uids, netns, _ := workerproc.NewHost().Enforcement(); limits && uids && netns {
+		t.Skip("this host isolates workers, so Run has nothing to refuse")
+	}
+
+	storage := openTempDir(t)
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	cfg.AllowUnisolatedWorkers = false
+	sup := New(cfg, nil, Sources{Ready: func(context.Context) bool { return false }}, shrunkPolicy)
+
+	err := sup.Run(context.Background())
+	if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "allowUnisolatedWorkers") {
+		t.Fatalf("Run: err = %v, want ErrConfig naming allowUnisolatedWorkers", err)
+	}
+	if st := statusFor(sup, 1); st.State != StateStopped || st.Restarts != 0 {
+		t.Fatalf("worker 1 status = %+v, want StateStopped with no restarts", st)
+	}
+	if _, err := os.Stat(filepath.Join(storage, "1")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat domain directory: err = %v, want it not to exist", err)
+	}
+}
+
+func TestRunStartsAnUnisolatedHostWithTheOptIn(t *testing.T) {
+	if limits, uids, netns, _ := workerproc.NewHost().Enforcement(); limits && uids && netns {
+		t.Skip("this host isolates workers, so the opt-in changes nothing")
+	}
+
+	storage := openTempDir(t)
+	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
+	cfg.AllowUnisolatedWorkers = true
+	sup := New(cfg, nil, Sources{Ready: func(context.Context) bool { return false }}, shrunkPolicy)
+
+	if err := sup.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v, want nil with allowUnisolatedWorkers", err)
+	}
+	if _, err := os.Stat(filepath.Join(storage, "1")); err != nil {
+		t.Fatalf("stat domain directory: %v, want it prepared", err)
+	}
 }
 
 // --- commitment hand-off ---
@@ -1372,7 +1809,7 @@ func TestSubmitterStatus(t *testing.T) {
 		t.Fatalf("Error = %q, want the plasma text", got)
 	}
 	sup.sub.mu.Lock()
-	sup.sub.alertText = "unconfirmed"
+	sup.sub.alertText[laneBatch] = "unconfirmed"
 	sup.sub.mu.Unlock()
 	if got := sup.SubmitterStatus().Error; got != "unconfirmed" {
 		t.Fatalf("Error = %q, want the alert text to win over the plasma text", got)
@@ -1437,8 +1874,8 @@ func TestRunOpensTheSubmissionLog(t *testing.T) {
 		if last := r.sup.SubmitterStatus().Last; last == nil || *last != b3 {
 			t.Fatalf("Last = %+v, want %+v", last, b3)
 		}
-		if r.sup.sub.pending == nil || r.sup.sub.pending.unreadable != nil {
-			t.Fatalf("pending = %+v, want the readable send", r.sup.sub.pending)
+		if r.sup.sub.pending[laneBatch] == nil || r.sup.sub.pending[laneBatch].unreadable != nil {
+			t.Fatalf("pending = %+v, want the readable send", r.sup.sub.pending[laneBatch])
 		}
 		st := r.sup.slots[0].st
 		st.mu.Lock()
@@ -1470,7 +1907,7 @@ func TestRunOpensTheSubmissionLog(t *testing.T) {
 		if last := r.sup.SubmitterStatus().Last; last == nil || last.Hash != h {
 			t.Fatalf("Last = %+v, want hash %s", last, h)
 		}
-		if p := r.sup.sub.pending; p == nil || p.unreadable == nil || !strings.Contains(p.unreadable.Error(), "log-format version 2") {
+		if p := r.sup.sub.pending[laneBatch]; p == nil || p.unreadable == nil || !strings.Contains(p.unreadable.Error(), "log-format version 2") {
 			t.Fatalf("pending = %+v, want an unreadable send", p)
 		}
 	})
@@ -1502,6 +1939,100 @@ func TestRunWithoutNodeOpensNoLog(t *testing.T) {
 	if _, err := os.Stat(r.path); !os.IsNotExist(err) {
 		t.Fatalf("log file: %v, want none", err)
 	}
+}
+
+func TestRunChecksTheNodeChainBeforeWorkers(t *testing.T) {
+	type run struct {
+		network string
+		chain   uint64
+		readErr bool
+		ready   string // "cancel" (default), "true" or "false"
+	}
+	do := func(t *testing.T, r run) (error, int, string) {
+		t.Helper()
+		cfg := supervisorConfig(openTempDir(t), workerConfig(1, 1<<30, 1))
+		cfg.WorkerBinaries[definition.RuntimeKindWASM] = "/bin/true"
+		cfg.NetworkName = r.network
+		n := newSendNodeFake()
+		n.momentum = &nom.Momentum{ChainIdentifier: r.chain, Height: 42}
+		if r.readErr {
+			cfg.ZnndEndpoint = "http://user:secret@127.0.0.1:1/p"
+			n.momentumErr = fmt.Errorf("Post %q: connection refused", cfg.ZnndEndpoint)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ready := func(context.Context) bool { cancel(); return true }
+		switch r.ready {
+		case "true":
+			ready = func(context.Context) bool { return true }
+		case "false":
+			ready = func(context.Context) bool { return false }
+		}
+		// Run is bounded so a start without the chain check fails here
+		// instead of hanging with workers started.
+		done := make(chan error, 1)
+		go func() {
+			done <- New(cfg, testKeyPair(t), Sources{Ready: ready, Node: n, Anchors: fakeAnchors{}}, shrunkPolicy).Run(ctx)
+		}()
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(10 * time.Second):
+			cancel()
+			t.Fatal("Run did not return: it started past the chain check")
+		}
+		reads := 0
+		for _, c := range n.calls {
+			if c == "momentum" {
+				reads++
+			}
+		}
+		text := ""
+		if err != nil {
+			text = err.Error()
+		}
+		return err, reads, text
+	}
+	refused := func(t *testing.T, r run) {
+		t.Helper()
+		err, reads, _ := do(t, r)
+		if !errors.Is(err, ErrConfig) || !errors.Is(err, errWrongChain) {
+			t.Fatalf("Run = %v, want ErrConfig wrapping errWrongChain", err)
+		}
+		if !strings.Contains(err.Error(), "or set networkName") {
+			t.Fatalf("Run = %v, want the networkName hint", err)
+		}
+		if reads != 1 {
+			t.Fatalf("frontier reads = %d, want 1", reads)
+		}
+	}
+
+	t.Run("chain 1 under another name", func(t *testing.T) { refused(t, run{network: "test", chain: 1}) })
+	t.Run("another chain under mainnet", func(t *testing.T) { refused(t, run{network: "mainnet", chain: 3}) })
+	t.Run("Mainnet is not mainnet", func(t *testing.T) { refused(t, run{network: "Mainnet", chain: 1}) })
+	t.Run("matching chain", func(t *testing.T) {
+		err, reads, _ := do(t, run{network: "test", chain: 3})
+		if err != nil || reads != 1 {
+			t.Fatalf("Run = %v after %d reads, want nil after 1", err, reads)
+		}
+	})
+	t.Run("read fails", func(t *testing.T) {
+		err, _, text := do(t, run{network: "test", chain: 3, readErr: true, ready: "true"})
+		if err == nil || errors.Is(err, ErrConfig) || !strings.Contains(text, "frontier momentum") || strings.Contains(text, "secret") {
+			t.Fatalf("Run = %v, want a redacted frontier momentum read error", err)
+		}
+	})
+	t.Run("read fails after a signal", func(t *testing.T) {
+		if err, _, _ := do(t, run{network: "test", chain: 3, readErr: true}); err != nil {
+			t.Fatalf("Run = %v, want nil", err)
+		}
+	})
+	t.Run("Ready false", func(t *testing.T) {
+		err, reads, _ := do(t, run{network: "test", chain: 1, ready: "false"})
+		if err != nil || reads != 0 {
+			t.Fatalf("Run = %v after %d reads, want nil after 0", err, reads)
+		}
+	})
 }
 
 func TestRunWithTheLeaseHeldOpensNoLog(t *testing.T) {
@@ -1617,5 +2148,39 @@ func TestNewSetsAFreshRetrySchedule(t *testing.T) {
 		if sl.st.verify != want {
 			t.Fatalf("domain %d verify = %+v, want %+v", sl.w.DomainID, sl.st.verify, want)
 		}
+	}
+}
+
+func TestRollbackReorgCarriesOnlyTheNamedDomainsHashes(t *testing.T) {
+	s := New(supervisorConfig(t.TempDir(), workerConfig(1, 1<<30, 1), workerConfig(2, 1<<30, 1)), nil, Sources{}, shrunkPolicy)
+	h1, h2, h3 := types.Hash{0x01}, types.Hash{0x02}, types.Hash{0x03}
+	genesis := types.Hash{0x0A}
+
+	for i, sl := range s.slots {
+		if got := s.startConfig(sl, genesis).RollbackReorg; got != nil {
+			t.Fatalf("slot %d carries %v before RollbackReorg, want nil", i, got)
+		}
+	}
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	s.RollbackReorg(map[uint32][]types.Hash{1: {h1, h2}, 9: {h3}})
+	if !strings.Contains(buf.String(), "domain 9, which is not configured") {
+		t.Fatalf("log %q does not name the unconfigured domain 9", buf.String())
+	}
+
+	for call := 0; call < 2; call++ {
+		wc := s.startConfig(s.slots[0], genesis)
+		if !reflect.DeepEqual(wc.RollbackReorg, []types.Hash{h1, h2}) {
+			t.Fatalf("call %d: slot 0 carries %v, want [h1 h2]", call, wc.RollbackReorg)
+		}
+		if wc.GenesisStateRoot != genesis {
+			t.Fatalf("call %d: slot 0 carries genesis %s, want %s", call, wc.GenesisStateRoot, genesis)
+		}
+	}
+	wc := s.startConfig(s.slots[1], genesis)
+	if wc.RollbackReorg != nil || wc.DomainID != 2 {
+		t.Fatalf("slot 1 carries %v for domain %d, want nil for domain 2", wc.RollbackReorg, wc.DomainID)
 	}
 }

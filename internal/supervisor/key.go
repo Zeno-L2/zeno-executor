@@ -11,6 +11,8 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/wallet"
+
+	"github.com/Zeno-L2/zeno-executor/internal/workerproc"
 )
 
 // maxKeyFileBytes caps how much of a FILE key source LoadKey reads. A submission key is at most
@@ -99,10 +101,17 @@ func loadEnvKey(src KeySource) ([]byte, error) {
 	return []byte(v), nil
 }
 
-// LoadSigner reads the submission key named by src (LoadKey), decodes it as a hex-encoded
-// 32-byte ed25519 seed, and returns its key pair. It fails unless the key pair's address is
-// executor. Every error wraps ErrConfig and names the source, never the key bytes.
+// LoadSigner reads the submission key named by src (LoadKey), decodes
+// it as a hex-encoded 32-byte ed25519 seed, and returns its key pair.
+// It fails unless the key pair's address is executor. It first makes
+// this process non-dumpable, so no process of the same uid can read the
+// key from its memory once it is loaded. Every error but a failure to
+// turn non-dumpable wraps ErrConfig and names the source, never the key
+// bytes.
 func LoadSigner(src KeySource, executor types.Address) (*wallet.KeyPair, error) {
+	if err := workerproc.SetNonDumpable(); err != nil {
+		return nil, fmt.Errorf("supervisor: %w", err)
+	}
 	raw, err := LoadKey(src)
 	if err != nil {
 		return nil, err

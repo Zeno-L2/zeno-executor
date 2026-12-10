@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -20,14 +21,35 @@ import (
 // relayScanMax bounds the outbox ids one Relay read checks.
 const relayScanMax = 64
 
+// relayBoundThresholds is how many threshold() periods this executor
+// waits on another pillar's batch before it relays the batch's
+// remaining withdrawals, whatever the pillar relays meanwhile.
+const relayBoundThresholds = 3
+
 // relayBatch is the stored batch a domain's relays walk, loaded once
 // per batch.
 type relayBatch struct {
-	id   uint64
-	root types.Hash         // the file's OutboxRoot
-	ws   []StoredWithdrawal // the relayable withdrawals, in stored order
-	ids  []types.Hash       // ws[i]'s outboxId
-	next int                // ws[:next] are known to be processed
+	id    uint64
+	root  types.Hash         // the file's OutboxRoot
+	ws    []StoredWithdrawal // the relayable withdrawals, in stored order
+	ids   []types.Hash       // ws[i]'s outboxId
+	next  int                // ws[:next] are proven processed, or skipped
+	skips int                // how many of ws[:next] were skipped rather than proven processed
+
+	// For a batch another pillar submitted: waitID is its lowest
+	// unregistered withdrawal when the wait for it began at height
+	// waitSince, waited is set once a wait began, and takenOver once
+	// the withdrawal stayed unregistered for u.threshold() momenta;
+	// this executor then relays the batch's remaining withdrawals.
+	//
+	// bound is the height from which relayBoundThresholds x threshold()
+	// momenta make the takeover due whatever the other pillar relays:
+	// the batch's finality, or the height the walk reached it if later.
+	waitID    types.Hash
+	waitSince uint64
+	waited    bool
+	takenOver bool
+	bound     uint64
 }
 
 // relayRetry is a domain's backoff after a relay of one withdrawal
@@ -91,6 +113,9 @@ func (u *submitter) visitWithdrawals(ctx context.Context, i int) bool {
 	}
 	if rs.Paused {
 		u.warnf(fmt.Sprintf("relay-pause-%d", d), "supervisor: WARN: submitter: domain %d relays and releases not sent (Settlement at height %d): Settlement's relay pause is set; checking again", d, rs.Height)
+		if rb != nil {
+			rb.waitID = types.Hash{}
+		}
 		return false
 	}
 
@@ -120,6 +145,45 @@ func (u *submitter) visitWithdrawals(ctx context.Context, i int) bool {
 		return idle()
 	}
 	if rs.Entry.OutboxRoot != rb.root {
+		// The file holds the withdrawals of a batch another member's
+		// batch replaced: the entry names another pillar, or this
+		// pillar's batch lies above a foreign one and the file is a
+		// re-cut's report stored over it.
+		stale := rs.Entry.ExecutorPillar != s.cfg.PillarName
+		if !stale {
+			stale, err = foreignBelow(s.src.Anchors, d, rb.id, uint64(st.maxHeld), s.cfg.PillarName)
+			if err != nil {
+				if errors.Is(err, recovery.ErrHalted) {
+					u.halt(st, d, fmt.Errorf("%w: domain %d: Settlement read for relay: %w", ErrInconsistent, d, err))
+				} else {
+					u.outage(err)
+				}
+				return false
+			}
+		}
+		if stale {
+			// The file may have been replaced since this batch was
+			// loaded, by a verified file stored under the entry's root.
+			cur, found, err := st.withdrawals.Batch(rb.id)
+			if err != nil {
+				u.warnf(fmt.Sprintf("relay-store-%d", d), "supervisor: domain %d WARN: withdrawal store: %v; relays for the domain wait", d, err)
+				return idle()
+			}
+			if !found || cur.OutboxRoot != rb.root {
+				delete(u.relays, d)
+				delete(u.relayRetry, d)
+				return idle()
+			}
+			if err := st.withdrawals.Remove(rb.id); err != nil {
+				u.warnf(fmt.Sprintf("relay-remove-%d", d), "supervisor: domain %d WARN: withdrawal store: removing batch %d: %v; retrying", d, rb.id, err)
+				return idle()
+			}
+			delete(u.relays, d)
+			delete(u.relayRetry, d)
+			u.leftAt[d] = rs.Height
+			log.Printf("supervisor: domain %d batch %d: Settlement's accepted batch has outbox root %s, not the stored withdrawals' %s, and another member's batch was accepted at or below it; the file is removed", d, rb.id, rs.Entry.OutboxRoot, rb.root)
+			return idle()
+		}
 		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d: the stored withdrawals' outbox root %s differs from Settlement's accepted %s", ErrInconsistent, d, rb.id, rb.root, rs.Entry.OutboxRoot))
 		return false
 	}
@@ -129,12 +193,23 @@ func (u *submitter) visitWithdrawals(ctx context.Context, i int) bool {
 
 	rb.next += rs.Processed
 	if rb.next == len(rb.ids) {
+		if rb.skips > 0 {
+			if u.passed[d] == nil {
+				u.passed[d] = make(map[uint64]bool)
+			}
+			u.passed[d][rb.id] = true
+			delete(u.relays, d)
+			u.leftAt[d] = rs.Height
+			log.Printf("supervisor: domain %d batch %d: %d skipped withdrawals are not registered as far as this executor has proven; its withdrawals file is kept until a restart reads their flags again, and relays move to the next batch", d, rb.id, rb.skips)
+			return idle()
+		}
 		if err := st.withdrawals.Remove(rb.id); err != nil {
 			u.warnf(fmt.Sprintf("relay-remove-%d", d), "supervisor: domain %d WARN: withdrawal store: removing batch %d: %v; retrying", d, rb.id, err)
 		} else {
 			log.Printf("supervisor: domain %d batch %d: every withdrawal is registered or not relayable; its withdrawals file is removed", d, rb.id)
 			delete(u.relays, d)
-			u.dropRelayRetry(st, d)
+			delete(u.relayRetry, d)
+			u.leftAt[d] = rs.Height
 		}
 		return idle()
 	}
@@ -144,9 +219,47 @@ func (u *submitter) visitWithdrawals(ctx context.Context, i int) bool {
 	}
 
 	id := rb.ids[rb.next]
+	// The submitting pillar relays its own batch in batch order; this
+	// executor relays it only once that stalls. A batch nobody touched
+	// is timed from its finality, or from when this walk reached it if
+	// later; a change of the lowest unregistered withdrawal while
+	// waiting is that pillar's progress, which restarts the stall clock
+	// but not the batch's bound.
+	if q := rs.Entry.ExecutorPillar; q != s.cfg.PillarName && !rb.takenOver {
+		if !rb.waited {
+			rb.bound = rs.Height
+			if rb.next == 0 {
+				rb.bound = max(rs.Entry.FinalizeAtHeight, u.leftAt[d])
+			}
+		}
+		switch {
+		case !rb.waited && rb.next == 0:
+			start := rs.Entry.FinalizeAtHeight
+			if u.stalled[d] != q {
+				start = max(start, u.leftAt[d])
+			}
+			rb.waitID, rb.waitSince, rb.waited = id, start, true
+		case rb.waitID != id:
+			if rb.waitID != (types.Hash{}) {
+				delete(u.stalled, d)
+			}
+			rb.waitID, rb.waitSince, rb.waited = id, rs.Height, true
+		}
+		if rs.Height < rb.waitSince+u.threshold() && rs.Height < rb.bound+relayBoundThresholds*u.threshold() {
+			return idle()
+		}
+		rb.takenOver = true
+		u.stalled[d] = q
+		log.Printf("supervisor: domain %d batch %d: withdrawal %s of pillar %q's batch stayed unregistered for %d momenta (the batch has waited %d); this executor relays the batch's remaining withdrawals", d, rb.id, id, q, rs.Height-rb.waitSince, rs.Height-min(rs.Height, rb.bound))
+	}
+	if u.skipped[d][id] {
+		rb.next++
+		rb.skips++
+		return idle()
+	}
 	if rr := u.relayRetry[d]; rr != nil {
 		if rr.id != id {
-			u.dropRelayRetry(st, d)
+			delete(u.relayRetry, d)
 		} else if u.now().Before(rr.until) {
 			return idle()
 		}
@@ -161,15 +274,15 @@ func (u *submitter) visitWithdrawals(ctx context.Context, i int) bool {
 }
 
 // relayBatchFor returns the cached batch of domain d's lowest verified
-// stored batch below the observed nextBatchId, loading it when the
-// cache holds another. It returns nil when there is none or the store
-// cannot be read.
+// stored batch below the observed nextBatchId that this run has not
+// passed over, loading it when the cache holds another. It returns nil
+// when there is none or the store cannot be read.
 func (u *submitter) relayBatchFor(st *workerState, d uint32) *relayBatch {
 	st.mu.Lock()
 	mark := st.chainNext
 	st.mu.Unlock()
 
-	id, ok := st.withdrawals.lowestVerified(mark)
+	id, ok := st.withdrawals.lowestVerified(mark, u.passed[d])
 	if !ok {
 		delete(u.relays, d)
 		return nil
@@ -197,17 +310,18 @@ func (u *submitter) relayBatchFor(st *workerState, d uint32) *relayBatch {
 		if err != nil {
 			return fail(err)
 		}
-		l, ok := m.Target.(codec.L1Withdrawal)
+		_, amount, ok := handOffAmount(m)
 		if !ok {
-			return fail(fmt.Errorf("batch %d withdrawal (%d, %d) is not a kind 1 outbox message", id, m.InputIndex, m.OutboxIndex))
+			return fail(fmt.Errorf("batch %d withdrawal (%d, %d) is not a kind 1 or kind 2 outbox message", id, m.InputIndex, m.OutboxIndex))
 		}
 		// Settlement's send validation rejects both, so no relay by anyone
-		// can register them.
+		// can register them. A burn has no recipient.
+		l, isWithdrawal := m.Target.(codec.L1Withdrawal)
 		switch {
-		case l.Amount == (codec.U256{}):
+		case amount == (codec.U256{}):
 			log.Printf("supervisor: domain %d batch %d: withdrawal (%d, %d) is not relayed: its amount is zero", d, id, m.InputIndex, m.OutboxIndex)
 			continue
-		case types.IsEmbeddedAddress(l.RecipientL1):
+		case isWithdrawal && types.IsEmbeddedAddress(l.RecipientL1):
 			log.Printf("supervisor: domain %d batch %d: withdrawal (%d, %d) is not relayed: its recipient %s is an embedded contract", d, id, m.InputIndex, m.OutboxIndex, l.RecipientL1)
 			continue
 		}
@@ -227,7 +341,7 @@ func (u *submitter) sendWithdrawal(ctx context.Context, i int, r SendRecord, dat
 	d := sl.w.DomainID
 	release := r.Method == definition.SettlementReleaseWithdrawalsMethodName
 
-	b, err := buildSend(s.src.Node, s.key, data)
+	b, err := buildSend(s.src.Node, s.key, s.cfg.NetworkName, data)
 	if err != nil {
 		if errors.Is(err, errInsufficientPlasma) {
 			u.mu.Lock()
@@ -250,6 +364,10 @@ func (u *submitter) sendWithdrawal(ctx context.Context, i int, r SendRecord, dat
 	u.mu.Lock()
 	u.plasmaText = ""
 	u.mu.Unlock()
+	if o := u.pending[laneBatch]; o != nil && b.Height <= o.r.Height {
+		u.laneFrontier(b, o)
+		return true
+	}
 	if release {
 		delete(u.releaseRetry, d)
 	}
@@ -272,6 +390,8 @@ func (u *submitter) sendWithdrawal(ctx context.Context, i int, r SendRecord, dat
 	r.Height = b.Height
 	r.Hash = b.Hash
 	r.DataHash = types.NewHash(data)
+	r.DataHex = hex.EncodeToString(data)
+	r.PreviousHex = b.PreviousHash.String()
 	if err := u.log.Sent(r); err != nil {
 		u.logFailed(err)
 		return true
@@ -285,7 +405,7 @@ func (u *submitter) sendWithdrawal(ctx context.Context, i int, r SendRecord, dat
 		log.Printf("supervisor: domain %d %s: sent %s at account height %d", d, sendLabel(r), b.Hash, b.Height)
 	}
 
-	u.pending = &pendingSend{slot: i, r: r}
+	u.pending[laneWithdrawal] = &pendingSend{slot: i, r: r}
 	u.wnext = (i + 1) % len(s.slots)
 	return true
 }
@@ -305,17 +425,9 @@ func (u *submitter) withdrawalBackoff(m map[uint32]*relayRetry, d uint32, id typ
 	return rr
 }
 
-// dropRelayRetry forgets domain d's relay backoff and rejection count,
-// and clears its relay status. It leaves the release backoff alone.
-func (u *submitter) dropRelayRetry(st *workerState, d uint32) {
-	delete(u.relayRetry, d)
-	st.mu.Lock()
-	st.relayError = ""
-	st.mu.Unlock()
-}
-
 // finishRelay closes the pending relay with outcome o. other names the
-// block that superseded it.
+// block that superseded it, or the replacement below it that dropped
+// it.
 func (u *submitter) finishRelay(p *pendingSend, st *workerState, o Outcome, other types.Hash) {
 	r := p.r
 	d := r.DomainID
@@ -328,26 +440,28 @@ func (u *submitter) finishRelay(p *pendingSend, st *workerState, o Outcome, othe
 	label := sendLabel(r)
 	switch o {
 	case OutcomeAccepted:
-		u.dropRelayRetry(st, d)
+		delete(u.relayRetry, d)
 		log.Printf("supervisor: domain %d %s registered (send %s)", d, label, r.Hash)
+
+	case OutcomeRelayPaused:
+		rr := u.withdrawalBackoff(u.relayRetry, d, r.OutboxID)
+		log.Printf("supervisor: domain %d %s: send %s was not registered while a relay pause overlapped it; retrying in %s, not counted as a rejection", d, label, r.Hash, rr.delay)
 
 	case OutcomeRejected:
 		rr := u.withdrawalBackoff(u.relayRetry, d, r.OutboxID)
 		rr.rejections++
-		log.Printf("supervisor: domain %d %s rejected by Settlement (send %s); retrying in %s", d, label, r.Hash, rr.delay)
 		if rr.rejections >= rejectAlert {
-			text := fmt.Sprintf("Settlement rejected the relay of %s %d consecutive times (latest send %s); retrying without limit, and each attempt costs plasma", label, rr.rejections, r.Hash)
-			st.mu.Lock()
-			st.relayError = text
-			st.mu.Unlock()
-			if rr.rejections == rejectAlert {
-				log.Printf("supervisor: domain %d ERROR: %s", d, text)
-			} else {
-				log.Printf("supervisor: domain %d WARN: %s", d, text)
-			}
+			log.Printf("supervisor: domain %d %s rejected by Settlement (send %s)", d, label, r.Hash)
+			u.skipRelay(st, r)
+			return
 		}
+		log.Printf("supervisor: domain %d %s rejected by Settlement (send %s); retrying in %s", d, label, r.Hash, rr.delay)
 
 	case OutcomeDropped:
+		if other != (types.Hash{}) {
+			log.Printf("supervisor: domain %d %s: send %s at account height %d was dropped by the replacement %s below it; sending again", d, label, r.Hash, r.Height, other)
+			break
+		}
 		rr := u.withdrawalBackoff(u.relayRetry, d, r.OutboxID)
 		log.Printf("supervisor: domain %d %s: send %s at account height %d is unknown to the node; sending again in %s", d, label, r.Hash, r.Height, rr.delay)
 
@@ -357,10 +471,30 @@ func (u *submitter) finishRelay(p *pendingSend, st *workerState, o Outcome, othe
 	}
 }
 
+// skipRelay records r's withdrawal, which Settlement rejected
+// rejectAlert times in a row, as skipped by domain r.DomainID's relay
+// walk, forgets the domain's relay backoff, and records the skip in the
+// domain's relay status and the log.
+func (u *submitter) skipRelay(st *workerState, r SendRecord) {
+	d := r.DomainID
+	if u.skipped[d] == nil {
+		u.skipped[d] = make(map[types.Hash]bool)
+	}
+	u.skipped[d][r.OutboxID] = true
+	delete(u.relayRetry, d)
+	text := fmt.Sprintf("Settlement rejected the relay of %s %d consecutive times (latest send %s); this executor no longer relays it until it restarts, and anyone can relay it with the gateway's outbox proof", sendLabel(r), rejectAlert, r.Hash)
+	st.mu.Lock()
+	st.relayError = text
+	st.mu.Unlock()
+	log.Printf("supervisor: domain %d ERROR: %s", d, text)
+}
+
 // finishRelease closes the pending release with outcome o. other names
-// the block that superseded it. A release that was received has no
-// backoff: the next withdrawal pass reads the queue again. A release
-// that was dropped or superseded waits before it is sent again.
+// the block that superseded it, or the replacement below it that
+// dropped it; a release dropped by a replacement has no backoff. A
+// release that was received has no backoff: the next withdrawal pass
+// reads the queue again. A release that was dropped or superseded waits
+// before it is sent again.
 func (u *submitter) finishRelease(p *pendingSend, o Outcome, other types.Hash) {
 	r := p.r
 	r.Outcome = o
@@ -370,11 +504,15 @@ func (u *submitter) finishRelease(p *pendingSend, o Outcome, other types.Hash) {
 	u.release(p)
 
 	var by string
-	if other != (types.Hash{}) {
+	replaced := o == OutcomeDropped && other != (types.Hash{})
+	switch {
+	case replaced:
+		by = fmt.Sprintf(" (dropped by the replacement %s below it)", other)
+	case other != (types.Hash{}):
 		by = fmt.Sprintf(" (superseded by %s)", other)
 	}
 	log.Printf("supervisor: domain %d release: send %s finished %s%s", r.DomainID, r.Hash, o, by)
-	if o == OutcomeDropped || o == OutcomeSuperseded {
+	if !replaced && (o == OutcomeDropped || o == OutcomeSuperseded) {
 		rr := u.withdrawalBackoff(u.releaseRetry, r.DomainID, types.Hash{})
 		log.Printf("supervisor: domain %d release: sending again in %s", r.DomainID, rr.delay)
 	}
@@ -384,6 +522,14 @@ func (u *submitter) finishRelease(p *pendingSend, o Outcome, other types.Hash) {
 // processed flag of its outbox id. Settlement sets the flag only on a
 // successful registration and never clears it, so a set flag means the
 // id is registered, by this send or by anyone else.
+//
+// A relay that is not registered is rejected, unless a relay pause
+// overlapped it: Settlement refuses a relay when a relay pause is in
+// force at the receive's frontier momentum, which is at or above the
+// send's acknowledged momentum. A pause, lift or later set records its
+// own frontier height, so any pause in force there leaves PauseEnd at
+// or above that height in every later view, and the outcome is
+// OutcomeRelayPaused, which never counts toward a skip.
 func relayOutcome(anchors AnchorSource, r SendRecord, ss znnd.SendStatus) (sendCheck, error) {
 	rs, err := anchors.Relay(r.DomainID, &settlement.RelayQuery{BatchID: r.BatchID, IDs: []types.Hash{r.OutboxID}})
 	if err != nil {
@@ -397,6 +543,9 @@ func relayOutcome(anchors AnchorSource, r SendRecord, ss znnd.SendStatus) (sendC
 	}
 	if rs.Processed == 1 {
 		return sendCheck{Outcome: OutcomeAccepted}, nil
+	}
+	if rs.PauseEnd >= ss.Block.MomentumAcknowledged.Height {
+		return sendCheck{Outcome: OutcomeRelayPaused}, nil
 	}
 	return sendCheck{Outcome: OutcomeRejected}, nil
 }

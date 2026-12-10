@@ -529,30 +529,106 @@ func TestRemoteStalledUpstreams(t *testing.T) {
 		case <-release:
 		}
 	}
-	for name, h := range map[string]func(w http.ResponseWriter, r *http.Request){
-		"no headers": block,
-		"no body": func(w http.ResponseWriter, r *http.Request) {
+	for name, tc := range map[string]struct {
+		h    func(w http.ResponseWriter, r *http.Request)
+		line string
+	}{
+		"no headers": {block, "no bytes arrived for 400ms"},
+		"no body": {func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", "1000")
 			w.WriteHeader(200)
 			w.(http.Flusher).Flush()
 			block(w, r)
-		},
+		}, "no bytes arrived for 200ms"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			storage := t.TempDir()
-			stall := newUpstream(t, h)
+			stall := newUpstream(t, tc.h)
 			rc, rsrc, sink := openRemote(t, storage, up.remoteSettle(4), stall.URL, up.url)
 			rsrc.stallWait = 200 * time.Millisecond
+			rsrc.headerWait = 400 * time.Millisecond
 			if err := pollFor(rc, 5*time.Second); err != nil {
 				t.Fatalf("Poll: %v", err)
 			}
 			requireHead(t, rc, 4, 2, StatusOK)
-			if sink.count("upstreams[0]", "no bytes arrived for 200ms") == 0 {
+			if sink.count("upstreams[0]", tc.line) == 0 {
 				t.Fatalf("no stall skip line:\n%s", sink.dump())
 			}
 			noTmp(t, storage)
 		})
 	}
+}
+
+func TestRemoteBundleHeaderWait(t *testing.T) {
+	if fetchHeaderWait != 20*time.Second || fetchHeaderWait >= pollSlice {
+		t.Fatalf("fetchHeaderWait = %v, want 20s and under the %v poll slice", fetchHeaderWait, pollSlice)
+	}
+	up := newHonestUpstream(t)
+	// delayed answers a bundle request 600 ms late and others at once.
+	delayed := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if isBundle(r.URL.Path) {
+			time.Sleep(600 * time.Millisecond)
+		}
+		code, body := realGet(up.url, r.URL.Path)
+		w.WriteHeader(code)
+		_, _ = w.Write(body)
+	})
+	// blocker holds the headers of every path match selects and
+	// proxies the others.
+	blocker := func(match func(path string) bool) *testUpstream {
+		return newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			if match(r.URL.Path) {
+				<-r.Context().Done()
+				return
+			}
+			code, body := realGet(up.url, r.URL.Path)
+			w.WriteHeader(code)
+			_, _ = w.Write(body)
+		})
+	}
+	open := func(t *testing.T, upstreams ...string) (*Chain, *logSink) {
+		t.Helper()
+		rc, rsrc, sink := openRemote(t, t.TempDir(), up.remoteSettle(4), upstreams...)
+		if rsrc.headerWait != fetchHeaderWait {
+			t.Fatalf("headerWait = %v, want %v", rsrc.headerWait, fetchHeaderWait)
+		}
+		rsrc.stallWait = 200 * time.Millisecond
+		rsrc.headerWait = 2 * time.Second
+		return rc, sink
+	}
+
+	t.Run("bundle headers under the header wait", func(t *testing.T) {
+		rc, sink := open(t, delayed.URL)
+		if err := pollFor(rc, 10*time.Second); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		requireHead(t, rc, 4, 2, StatusOK)
+		if sink.count("skipped upstreams") != 0 {
+			t.Fatalf("an upstream was skipped:\n%s", sink.dump())
+		}
+	})
+
+	t.Run("bundle headers past the header wait", func(t *testing.T) {
+		rc, sink := open(t, blocker(isBundle).URL, up.url)
+		if err := pollFor(rc, 10*time.Second); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		requireHead(t, rc, 4, 2, StatusOK)
+		if sink.count("upstreams[0]", "for bundle", "no bytes arrived for 2s") == 0 {
+			t.Fatalf("no header skip line:\n%s", sink.dump())
+		}
+	})
+
+	t.Run("sidecar headers keep the stall wait", func(t *testing.T) {
+		rc, sink := open(t, blocker(func(p string) bool { return !isBundle(p) }).URL, up.url)
+		if err := pollFor(rc, 10*time.Second); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		requireHead(t, rc, 4, 2, StatusOK)
+		if sink.count("upstreams[0]", "receipt sidecar", "no bytes arrived for 200ms") == 0 {
+			t.Fatalf("no sidecar skip line:\n%s", sink.dump())
+		}
+	})
 }
 
 // hijackTrickle answers 200 for a large body and writes one byte every

@@ -1,5 +1,7 @@
 package codec
 
+import "github.com/zenon-network/go-zenon/vm/constants"
+
 // Version constants. Every version field this package encodes is one
 // of these, checked first on decode and rejected with
 // ErrUnknownVersion on mismatch.
@@ -17,15 +19,39 @@ const (
 // Limits enforced by the codec. Beyond these, the codec enforces only
 // the RuntimeConfig its encoders and decoders take.
 const (
-	MaxStateKeySize      = 32
-	MaxBatchInputs       = 64
+	MaxStateKeySize = 32
+	// MaxBatchInputs is Settlement's bound on the inputs of one batch.
+	MaxBatchInputs       = constants.MaxBatchInputs
 	MaxOutboxPayloadSize = 8 << 10
 	MaxAssetsPerBatch    = 16
-	// MaxMerkleProofDepth bounds the step count of a MerkleProof.
-	MaxMerkleProofDepth = 32
+	// MaxMerkleProofDepth bounds the step count of a MerkleProof. It is
+	// Settlement's bound: an outbox root has at most MaxBatchInputs x
+	// 2^16 leaves, a receipt root at most MaxBatchInputs, and an event
+	// root at most 2^16.
+	MaxMerkleProofDepth = constants.MaxMerkleProofDepth
+	// MaxStateProofBytes bounds one smt-v2 state proof: a 33-byte
+	// header, 256 siblings of 32 bytes and a kind-2 proof's 68-byte
+	// other leaf.
+	MaxStateProofBytes = 8293
+	// StorageReadGasPer32Bytes is the gas a storage_read charges for
+	// each 32 bytes of the value it returns under metering_version 1.
+	StorageReadGasPer32Bytes = 10
+	// RuntimeReadValueBytes is the most value bytes the WASM runtime
+	// reads itself in one input: the code hash, pre code hash and
+	// owner leaves of 32 bytes each, the 1-byte upgrade policy leaf
+	// and the 16-byte quota leaf.
+	RuntimeReadValueBytes = 32 + 32 + 32 + 1 + 16
+	// RuntimeReadKeys is the most distinct state keys the WASM runtime
+	// reads itself in one input: the keys of the leaves counted in
+	// RuntimeReadValueBytes.
+	RuntimeReadKeys = 5
+	// WitnessKeyGas is the gas the WASM runtime charges for each
+	// distinct state key an input proves (the gas table's
+	// witness_key.cost).
+	WitnessKeyGas = 16000
 )
 
-// The Phase 1 runtimeConfig bounds, which Phase1RuntimeConfig carries.
+// The Phase 1 runtimeConfig bounds, which Phase1RuntimeConfig returns.
 // No encoder or decoder in this package reads them; each enforces the
 // RuntimeConfig it takes. Code that reads one directly enforces the
 // Phase 1 bound whatever its domain's runtimeConfig.

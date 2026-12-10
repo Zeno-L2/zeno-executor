@@ -133,11 +133,11 @@ func sampleEvent(inputIndex uint64, eventIndex uint32) Event {
 
 func TestEventRoundTrip(t *testing.T) {
 	e := sampleEvent(5, 0)
-	b, err := e.Encode(Phase1RuntimeConfig)
+	b, err := e.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
-	got, err := DecodeEvent(b, Phase1RuntimeConfig)
+	got, err := DecodeEvent(b, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
@@ -151,14 +151,14 @@ func TestEventOverCapRejected(t *testing.T) {
 	t.Run("topics", func(t *testing.T) {
 		e := sampleEvent(0, 0)
 		e.Topics = make([]types.Hash, MaxTopicsPerEvent+1)
-		if _, err := e.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := e.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
 	t.Run("data", func(t *testing.T) {
 		e := sampleEvent(0, 0)
 		e.Data = make([]byte, MaxEventDataSize+1)
-		if _, err := e.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := e.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
@@ -166,12 +166,12 @@ func TestEventOverCapRejected(t *testing.T) {
 
 func TestEventTrailingBytes(t *testing.T) {
 	e := sampleEvent(0, 0)
-	b, err := e.Encode(Phase1RuntimeConfig)
+	b, err := e.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 	b = append(b, 0x00)
-	if _, err := DecodeEvent(b, Phase1RuntimeConfig); !errors.Is(err, ErrTrailingBytes) {
+	if _, err := DecodeEvent(b, Phase1RuntimeConfig()); !errors.Is(err, ErrTrailingBytes) {
 		t.Fatalf("got %v, want ErrTrailingBytes", err)
 	}
 }
@@ -389,11 +389,11 @@ func sampleContractEffects(globalInputIndex uint64) ContractEffects {
 
 func TestContractEffectsRoundTrip(t *testing.T) {
 	c := sampleContractEffects(3)
-	b, err := c.Encode(Phase1RuntimeConfig)
+	b, err := c.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
-	got, err := DecodeContractEffects(b, Phase1RuntimeConfig)
+	got, err := DecodeContractEffects(b, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
@@ -414,19 +414,19 @@ func TestContractEffectsVersionMismatchReadsNoFurtherField(t *testing.T) {
 	w := &writer{}
 	w.u16(c.Version)
 	w.raw([]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}) // garbage globalInputIndex
-	if _, err := DecodeContractEffects(w.buf, Phase1RuntimeConfig); !errors.Is(err, ErrUnknownVersion) {
+	if _, err := DecodeContractEffects(w.buf, Phase1RuntimeConfig()); !errors.Is(err, ErrUnknownVersion) {
 		t.Fatalf("got %v, want ErrUnknownVersion", err)
 	}
 }
 
 func TestContractEffectsTruncatedClaimedDeposit(t *testing.T) {
 	c := sampleContractEffects(0)
-	b, err := c.Encode(Phase1RuntimeConfig)
+	b, err := c.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 	truncated := b[:len(b)-1]
-	if _, err := DecodeContractEffects(truncated, Phase1RuntimeConfig); !errors.Is(err, ErrTruncated) {
+	if _, err := DecodeContractEffects(truncated, Phase1RuntimeConfig()); !errors.Is(err, ErrTruncated) {
 		t.Fatalf("got %v, want ErrTruncated", err)
 	}
 }
@@ -434,11 +434,11 @@ func TestContractEffectsTruncatedClaimedDeposit(t *testing.T) {
 func TestStateValuePresentEmptyVsEmptyVsReserved(t *testing.T) {
 	t.Run("present-empty", func(t *testing.T) {
 		w := &writer{}
-		if err := writeStateValue(w, []byte{}, Phase1RuntimeConfig); err != nil {
+		if err := writeStateValue(w, []byte{}, Phase1RuntimeConfig()); err != nil {
 			t.Fatalf("writeStateValue: %v", err)
 		}
 		r := newReader(w.buf)
-		v, err := readStateValue(r, Phase1RuntimeConfig)
+		v, err := readStateValue(r, Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("readStateValue: %v", err)
 		}
@@ -449,11 +449,11 @@ func TestStateValuePresentEmptyVsEmptyVsReserved(t *testing.T) {
 
 	t.Run("EMPTY sentinel decodes nil", func(t *testing.T) {
 		w := &writer{}
-		if err := writeStateValue(w, nil, Phase1RuntimeConfig); err != nil {
+		if err := writeStateValue(w, nil, Phase1RuntimeConfig()); err != nil {
 			t.Fatalf("writeStateValue: %v", err)
 		}
 		r := newReader(w.buf)
-		v, err := readStateValue(r, Phase1RuntimeConfig)
+		v, err := readStateValue(r, Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("readStateValue: %v", err)
 		}
@@ -466,7 +466,7 @@ func TestStateValuePresentEmptyVsEmptyVsReserved(t *testing.T) {
 		w := &writer{}
 		w.u32(MaxStateValueSize + 1)
 		r := newReader(w.buf)
-		if _, err := readStateValue(r, Phase1RuntimeConfig); !errors.Is(err, ErrReservedLength) {
+		if _, err := readStateValue(r, Phase1RuntimeConfig()); !errors.Is(err, ErrReservedLength) {
 			t.Fatalf("got %v, want ErrReservedLength", err)
 		}
 	})
@@ -475,14 +475,14 @@ func TestStateValuePresentEmptyVsEmptyVsReserved(t *testing.T) {
 		w := &writer{}
 		w.u32(0xFFFFFFFE)
 		r := newReader(w.buf)
-		if _, err := readStateValue(r, Phase1RuntimeConfig); !errors.Is(err, ErrReservedLength) {
+		if _, err := readStateValue(r, Phase1RuntimeConfig()); !errors.Is(err, ErrReservedLength) {
 			t.Fatalf("got %v, want ErrReservedLength", err)
 		}
 	})
 
 	t.Run("encode rejects over-limit value", func(t *testing.T) {
 		w := &writer{}
-		if err := writeStateValue(w, make([]byte, MaxStateValueSize+1), Phase1RuntimeConfig); !errors.Is(err, ErrReservedLength) {
+		if err := writeStateValue(w, make([]byte, MaxStateValueSize+1), Phase1RuntimeConfig()); !errors.Is(err, ErrReservedLength) {
 			t.Fatalf("got %v, want ErrReservedLength", err)
 		}
 	})
@@ -496,7 +496,7 @@ func TestDerivedStateDiffUnsortedAndDuplicate(t *testing.T) {
 	t.Run("unsorted rejected", func(t *testing.T) {
 		entries := []StateDiffEntry{{Key: pathOf(2), Value: []byte{1}}, {Key: pathOf(1), Value: []byte{2}}}
 		w := &writer{}
-		if err := writeDerivedStateDiffList(w, entries, Phase1RuntimeConfig); !errors.Is(err, ErrNotSorted) {
+		if err := writeDerivedStateDiffList(w, entries, Phase1RuntimeConfig()); !errors.Is(err, ErrNotSorted) {
 			t.Fatalf("got %v, want ErrNotSorted", err)
 		}
 	})
@@ -504,7 +504,7 @@ func TestDerivedStateDiffUnsortedAndDuplicate(t *testing.T) {
 	t.Run("duplicate rejected", func(t *testing.T) {
 		entries := []StateDiffEntry{{Key: pathOf(1), Value: []byte{1}}, {Key: pathOf(1), Value: []byte{2}}}
 		w := &writer{}
-		if err := writeDerivedStateDiffList(w, entries, Phase1RuntimeConfig); !errors.Is(err, ErrDuplicateKey) {
+		if err := writeDerivedStateDiffList(w, entries, Phase1RuntimeConfig()); !errors.Is(err, ErrDuplicateKey) {
 			t.Fatalf("got %v, want ErrDuplicateKey", err)
 		}
 	})
@@ -512,10 +512,10 @@ func TestDerivedStateDiffUnsortedAndDuplicate(t *testing.T) {
 	t.Run("decode side rejects unsorted", func(t *testing.T) {
 		w := &writer{}
 		w.u32(2)
-		_ = encodeStateDiffEntry(w, StateDiffEntry{Key: pathOf(2), Value: []byte{}}, Phase1RuntimeConfig)
-		_ = encodeStateDiffEntry(w, StateDiffEntry{Key: pathOf(1), Value: []byte{}}, Phase1RuntimeConfig)
+		_ = encodeStateDiffEntry(w, StateDiffEntry{Key: pathOf(2), Value: []byte{}}, Phase1RuntimeConfig())
+		_ = encodeStateDiffEntry(w, StateDiffEntry{Key: pathOf(1), Value: []byte{}}, Phase1RuntimeConfig())
 		r := newReader(w.buf)
-		if _, err := readDerivedStateDiffList(r, Phase1RuntimeConfig); !errors.Is(err, ErrNotSorted) {
+		if _, err := readDerivedStateDiffList(r, Phase1RuntimeConfig()); !errors.Is(err, ErrNotSorted) {
 			t.Fatalf("got %v, want ErrNotSorted", err)
 		}
 	})
@@ -540,11 +540,11 @@ func sampleExecutionResult(globalInputIndex uint64) ExecutionResult {
 
 func TestExecutionResultRoundTrip(t *testing.T) {
 	e := sampleExecutionResult(9)
-	b, err := e.Encode(Phase1RuntimeConfig)
+	b, err := e.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
-	got, err := DecodeExecutionResult(b, Phase1RuntimeConfig)
+	got, err := DecodeExecutionResult(b, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
@@ -559,7 +559,7 @@ func TestEventAndOutboxIndexMismatch(t *testing.T) {
 	t.Run("event index gap", func(t *testing.T) {
 		e := sampleExecutionResult(1)
 		e.Events = []Event{sampleEvent(1, 1)} // must start at 0
-		if _, err := e.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrIndexGap) {
+		if _, err := e.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrIndexGap) {
 			t.Fatalf("got %v, want ErrIndexGap", err)
 		}
 	})
@@ -567,7 +567,7 @@ func TestEventAndOutboxIndexMismatch(t *testing.T) {
 	t.Run("event input index mismatch", func(t *testing.T) {
 		e := sampleExecutionResult(1)
 		e.Events = []Event{sampleEvent(2, 0)} // disagrees with GlobalInputIndex
-		if _, err := e.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrIndexMismatch) {
+		if _, err := e.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrIndexMismatch) {
 			t.Fatalf("got %v, want ErrIndexMismatch", err)
 		}
 	})
@@ -575,7 +575,7 @@ func TestEventAndOutboxIndexMismatch(t *testing.T) {
 	t.Run("outbox index gap", func(t *testing.T) {
 		e := sampleExecutionResult(1)
 		e.Outbox = []OutboxMessage{sampleL2Delivery(1, 1)}
-		if _, err := e.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrIndexGap) {
+		if _, err := e.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrIndexGap) {
 			t.Fatalf("got %v, want ErrIndexGap", err)
 		}
 	})
@@ -583,35 +583,35 @@ func TestEventAndOutboxIndexMismatch(t *testing.T) {
 	t.Run("outbox input index mismatch", func(t *testing.T) {
 		e := sampleExecutionResult(1)
 		e.Outbox = []OutboxMessage{sampleL2Delivery(2, 0)}
-		if _, err := e.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrIndexMismatch) {
+		if _, err := e.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrIndexMismatch) {
 			t.Fatalf("got %v, want ErrIndexMismatch", err)
 		}
 	})
 
 	t.Run("decode side rejects event input index mismatch", func(t *testing.T) {
 		b := rawExecutionResult(1, []Event{sampleEvent(2, 0)}, nil)
-		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig); !errors.Is(err, ErrIndexMismatch) {
+		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig()); !errors.Is(err, ErrIndexMismatch) {
 			t.Fatalf("got %v, want ErrIndexMismatch", err)
 		}
 	})
 
 	t.Run("decode side rejects event index gap", func(t *testing.T) {
 		b := rawExecutionResult(1, []Event{sampleEvent(1, 1)}, nil)
-		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig); !errors.Is(err, ErrIndexGap) {
+		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig()); !errors.Is(err, ErrIndexGap) {
 			t.Fatalf("got %v, want ErrIndexGap", err)
 		}
 	})
 
 	t.Run("decode side rejects outbox input index mismatch", func(t *testing.T) {
 		b := rawExecutionResult(1, nil, []OutboxMessage{sampleL2Delivery(2, 0)})
-		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig); !errors.Is(err, ErrIndexMismatch) {
+		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig()); !errors.Is(err, ErrIndexMismatch) {
 			t.Fatalf("got %v, want ErrIndexMismatch", err)
 		}
 	})
 
 	t.Run("decode side rejects outbox index gap", func(t *testing.T) {
 		b := rawExecutionResult(1, nil, []OutboxMessage{sampleL2Delivery(1, 1)})
-		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig); !errors.Is(err, ErrIndexGap) {
+		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig()); !errors.Is(err, ErrIndexGap) {
 			t.Fatalf("got %v, want ErrIndexGap", err)
 		}
 	})
@@ -631,7 +631,7 @@ func rawExecutionResult(globalInputIndex uint64, events []Event, outbox []Outbox
 
 	w.u32(uint32(len(events)))
 	for _, e := range events {
-		if err := encodeEventBody(w, e, Phase1RuntimeConfig); err != nil {
+		if err := encodeEventBody(w, e, Phase1RuntimeConfig()); err != nil {
 			panic(err)
 		}
 	}
@@ -656,14 +656,14 @@ func TestEventListOverCapRejected(t *testing.T) {
 	}
 
 	t.Run("encode", func(t *testing.T) {
-		if _, err := e.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := e.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
 
 	t.Run("decode", func(t *testing.T) {
 		b := rawExecutionResult(0, e.Events, nil)
-		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
@@ -677,14 +677,14 @@ func TestOutboxListOverCapRejected(t *testing.T) {
 	}
 
 	t.Run("encode", func(t *testing.T) {
-		if _, err := e.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := e.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
 
 	t.Run("decode", func(t *testing.T) {
 		b := rawExecutionResult(0, nil, e.Outbox)
-		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
@@ -700,11 +700,11 @@ func TestExecutionResultOutboxAtMaxPerResultAccepted(t *testing.T) {
 	for i := range e.Outbox {
 		e.Outbox[i] = sampleL2Delivery(0, uint32(i))
 	}
-	b, err := e.Encode(Phase1RuntimeConfig)
+	b, err := e.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
-	got, err := DecodeExecutionResult(b, Phase1RuntimeConfig)
+	got, err := DecodeExecutionResult(b, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
@@ -744,14 +744,14 @@ func TestContractEffectsOutboxOverCapRejected(t *testing.T) {
 	}
 
 	t.Run("encode", func(t *testing.T) {
-		if _, err := c.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := c.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
 
 	t.Run("decode", func(t *testing.T) {
 		b := rawContractEffects(0, c.Outbox)
-		if _, err := DecodeContractEffects(b, Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := DecodeContractEffects(b, Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
@@ -767,12 +767,12 @@ func TestOutboxMessagePayloadOverCapRejected(t *testing.T) {
 
 func TestExecutionResultTrailingBytes(t *testing.T) {
 	e := sampleExecutionResult(0)
-	b, err := e.Encode(Phase1RuntimeConfig)
+	b, err := e.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 	b = append(b, 0x00)
-	if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig); !errors.Is(err, ErrTrailingBytes) {
+	if _, err := DecodeExecutionResult(b, Phase1RuntimeConfig()); !errors.Is(err, ErrTrailingBytes) {
 		t.Fatalf("got %v, want ErrTrailingBytes", err)
 	}
 }
@@ -830,12 +830,12 @@ func TestRootsPresentPinned(t *testing.T) {
 	}
 
 	// Sanity: it is a valid ExecutionResult.
-	if _, err := DecodeExecutionResult(buf.buf, Phase1RuntimeConfig); err != nil {
+	if _, err := DecodeExecutionResult(buf.buf, Phase1RuntimeConfig()); err != nil {
 		t.Fatalf("sanity DecodeExecutionResult: %v", err)
 	}
 
 	// Pinned assertion: DecodeContractEffects rejects it with exactly ErrRootsPresent.
-	if _, err := DecodeContractEffects(buf.buf, Phase1RuntimeConfig); !errors.Is(err, ErrRootsPresent) {
+	if _, err := DecodeContractEffects(buf.buf, Phase1RuntimeConfig()); !errors.Is(err, ErrRootsPresent) {
 		t.Fatalf("got %v, want ErrRootsPresent", err)
 	}
 
@@ -845,25 +845,25 @@ func TestRootsPresentPinned(t *testing.T) {
 	// ExecutionResult encoding (with a non-degenerate shape) still gets rejected by
 	// DecodeContractEffects with some error.
 	ordinary := sampleExecutionResult(0)
-	ob, err := ordinary.Encode(Phase1RuntimeConfig)
+	ob, err := ordinary.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode ordinary: %v", err)
 	}
-	if _, err := DecodeContractEffects(ob, Phase1RuntimeConfig); err == nil {
+	if _, err := DecodeContractEffects(ob, Phase1RuntimeConfig()); err == nil {
 		t.Fatalf("expected DecodeContractEffects to reject an ordinary ExecutionResult encoding")
 	}
 
 	// ContractEffects.Encode on the struct decoded from the crafted blob's ContractEffects
 	// reading must also return ErrRootsPresent.
 	r := newReader(buf.buf)
-	crafted, err := decodeContractEffectsBody(r, Phase1RuntimeConfig)
+	crafted, err := decodeContractEffectsBody(r, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("decodeContractEffectsBody on crafted blob: %v", err)
 	}
 	if err := r.end(); err != nil {
 		t.Fatalf("crafted blob ContractEffects reading did not consume exactly: %v", err)
 	}
-	if _, err := crafted.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrRootsPresent) {
+	if _, err := crafted.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrRootsPresent) {
 		t.Fatalf("ContractEffects.Encode on crafted struct: got %v, want ErrRootsPresent", err)
 	}
 }
@@ -874,13 +874,13 @@ func TestExecutionResultReturnDataBound(t *testing.T) {
 	}
 
 	t.Run("encode refuses MaxReturnData+1", func(t *testing.T) {
-		if _, err := withReturnData(MaxReturnData + 1).Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := withReturnData(MaxReturnData + 1).Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
 
 	t.Run("decode rejects MaxReturnData+1", func(t *testing.T) {
-		enc, err := withReturnData(MaxReturnData).Encode(Phase1RuntimeConfig)
+		enc, err := withReturnData(MaxReturnData).Encode(Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("Encode: %v", err)
 		}
@@ -889,18 +889,18 @@ func TestExecutionResultReturnDataBound(t *testing.T) {
 		binary.BigEndian.PutUint32(over[lenAt:], MaxReturnData+1)
 		over = append(over, 0xAB)
 		over = append(over, enc[len(enc)-32:]...)
-		if _, err := DecodeExecutionResult(over, Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		if _, err := DecodeExecutionResult(over, Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
 	})
 
 	t.Run("MaxReturnData round-trips", func(t *testing.T) {
 		in := withReturnData(MaxReturnData)
-		enc, err := in.Encode(Phase1RuntimeConfig)
+		enc, err := in.Encode(Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("Encode: %v", err)
 		}
-		out, err := DecodeExecutionResult(enc, Phase1RuntimeConfig)
+		out, err := DecodeExecutionResult(enc, Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("Decode: %v", err)
 		}
@@ -930,10 +930,10 @@ func TestRootsPresentProbeUnbounded(t *testing.T) {
 	buf.raw(make([]byte, m))
 	buf.raw(make([]byte, 32))
 
-	if _, err := DecodeExecutionResult(buf.buf, Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+	if _, err := DecodeExecutionResult(buf.buf, Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("DecodeExecutionResult: got %v, want ErrLimitExceeded", err)
 	}
-	if _, err := DecodeContractEffects(buf.buf, Phase1RuntimeConfig); !errors.Is(err, ErrRootsPresent) {
+	if _, err := DecodeContractEffects(buf.buf, Phase1RuntimeConfig()); !errors.Is(err, ErrRootsPresent) {
 		t.Fatalf("DecodeContractEffects: got %v, want ErrRootsPresent", err)
 	}
 
@@ -942,7 +942,7 @@ func TestRootsPresentProbeUnbounded(t *testing.T) {
 		GlobalInputIndex: 42,
 		ReturnData:       buf.buf[10+16 : len(buf.buf)-32],
 	}
-	if _, err := eff.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrRootsPresent) {
+	if _, err := eff.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrRootsPresent) {
 		t.Fatalf("ContractEffects.Encode: got %v, want ErrRootsPresent", err)
 	}
 }

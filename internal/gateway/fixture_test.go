@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/settlement"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 )
 
@@ -50,6 +53,32 @@ type fixtureInput struct {
 	args codec.InputArgs
 	// chunk is the input's source data, a chunked call's payload.
 	chunk []byte
+	// send is the input's send hash; zero keeps hashOfIndex(index).
+	send types.Hash
+}
+
+// fixtureSends holds the send hash of every input the running
+// top-level test built, by global index. buildFrom fills it through
+// admitFixture, and a fakeSettlement with no admitted list admits
+// these inputs in index order.
+var fixtureSends struct {
+	mu   sync.Mutex
+	test string // the top-level test whose inputs m holds
+	m    map[uint64]types.Hash
+}
+
+// admitFixture records that the running top-level test built input g
+// with send hash send, first dropping the inputs an earlier top-level
+// test recorded.
+func admitFixture(t *testing.T, g uint64, send types.Hash) {
+	t.Helper()
+	top := strings.SplitN(t.Name(), "/", 2)[0]
+	fixtureSends.mu.Lock()
+	defer fixtureSends.mu.Unlock()
+	if fixtureSends.test != top || fixtureSends.m == nil {
+		fixtureSends.test, fixtureSends.m = top, make(map[uint64]types.Hash)
+	}
+	fixtureSends.m[g] = send
 }
 
 // scriptedDomain returns the Effects registered for each input index.
@@ -99,7 +128,7 @@ func inputPayload(t *testing.T, index uint64, args codec.InputArgs) []byte {
 		}
 	}
 	in := codec.Input{SourceAccountBlockHash: hashOfIndex(index), Args: args}
-	b, err := in.Encode(codec.Phase1RuntimeConfig)
+	b, err := in.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("encode input: %v", err)
 	}
@@ -124,9 +153,13 @@ func buildHistoryWith(t *testing.T, storage string, genesis []domain.StateDiffEn
 	for i, b := range batches {
 		for _, in := range b {
 			dom.effects[in.index] = in.effects
+			payload := inputPayload(t, in.index, in.args)
+			if in.send != (types.Hash{}) {
+				copy(payload[1:33], in.send[:])
+			}
 			ledgerBatches[i] = append(ledgerBatches[i], ledger.Input{
-				Ctx:     domain.InputContext{GlobalInputIndex: in.index, SourceData: in.chunk},
-				Payload: inputPayload(t, in.index, in.args),
+				Ctx:     domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: in.index, SourceData: in.chunk},
+				Payload: payload,
 			})
 		}
 	}
@@ -161,16 +194,20 @@ func buildFrom(t *testing.T, storage string, genesis []domain.StateDiffEntry, do
 	for _, b := range batches {
 		inputs = append(inputs, b...)
 	}
+	for _, in := range inputs {
+		var send types.Hash
+		copy(send[:], in.Payload[1:33])
+		admitFixture(t, in.Ctx.GlobalInputIndex, send)
+	}
 	d, err := batch.New(batch.Config{
-		RuntimeConfig: codec.Phase1RuntimeConfig,
-		DomainID:      1,
-		ExecutorID:    types.Address{9},
-		Domain:        dom,
-		Store:         store,
-		Inputs:        &sliceSource{inputs: inputs},
-		Bundles:       bundles,
-		Receipts:      receipts,
-		FirstBatchID:  0,
+		DomainID:     1,
+		ExecutorID:   types.Address{9},
+		Domain:       dom,
+		Store:        store,
+		Inputs:       &sliceSource{inputs: inputs},
+		Bundles:      bundles,
+		Receipts:     receipts,
+		FirstBatchID: 0,
 	})
 	if err != nil {
 		t.Fatalf("batch.New: %v", err)
@@ -284,8 +321,14 @@ type fakeSettlement struct {
 	entries      map[uint64]definition.BatchEntry
 	hidden       map[uint64]bool
 	reads        map[uint64]int
-	// record is the domain record; nil makes it invisible.
-	record *definition.DomainRecord
+	// record is the domain record; nil makes it invisible. A non-nil
+	// recordAt replaces it: DomainRecord reports recordAt's answer for
+	// the view's height, and nil makes the record invisible there.
+	record   *definition.DomainRecord
+	recordAt func(h uint64) *definition.DomainRecord
+	// stateRootFrom is the height below which At returns an error
+	// wrapping settlement.ErrNoStateRoot; 0 returns none.
+	stateRootFrom uint64
 	// recordReads counts the DomainRecord reads.
 	recordReads int
 	// recordErr is returned by DomainRecord when set.
@@ -312,6 +355,132 @@ type fakeSettlement struct {
 	capsErr      error
 	capsCalls    int
 	capsHang     chan struct{}
+	// Admission. admitted is the inputs Settlement admitted for the
+	// domain, in ordinal order; nil admits the running test's
+	// fixtureSends in index order. admittedAt is the momentum that
+	// admitted an input, by global index; an input with no entry was
+	// admitted at 0. acceptAt is the momentum holding a batch's
+	// acceptance, by batch id; a batch with no entry was accepted one
+	// momentum after its entry's SubmittedAtHeight. absent holds the
+	// ordinals every view reports absent. ordinalFail is an ordinal
+	// read's error when it returns one, and ordinalReads counts those
+	// reads. received is the global counter; nil reports one past the
+	// last admitted index, or 0 when there is none. beforeErr is
+	// AdmittedBefore's error and beforeCalls its call count.
+	admitted     []admittedInput
+	admittedAt   map[uint64]uint64
+	acceptAt     map[uint64]uint64
+	absent       map[uint64]bool
+	ordinalFail  func(ordinal uint64) error
+	ordinalReads int
+	received     *uint64
+	beforeErr    error
+	beforeCalls  int
+	// Momentum links. hashAt is the hash of the view at a height; a
+	// height with no entry reports momentumHash. parent is the parent
+	// ParentHash reports for a height; a height with no entry reports
+	// the hash of the view below it. entryAt edits the entry a view at
+	// its height reads for a batch.
+	hashAt  map[uint64]types.Hash
+	parent  map[uint64]types.Hash
+	entryAt func(height uint64, e *definition.BatchEntry)
+	// pruned is the height below which every proven read fails with
+	// settlement.ErrStateNotRetained; 0 prunes nothing.
+	pruned uint64
+}
+
+// hashOfView returns the hash of the view at h.
+func (f *fakeSettlement) hashOfView(h uint64) types.Hash {
+	if x, ok := f.hashAt[h]; ok {
+		return x
+	}
+	return f.momentumHash
+}
+
+// ParentHash reports the parent of the momentum at height.
+func (f *fakeSettlement) ParentHash(height uint64, _ types.Hash) (types.Hash, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if x, ok := f.parent[height]; ok {
+		return x, nil
+	}
+	return f.hashOfView(height - 1), nil
+}
+
+// prunedErr is the error a proven read at h returns, nil unless the
+// fake prunes h. The caller holds f.mu.
+func (f *fakeSettlement) prunedErr(h uint64) error {
+	if h < f.pruned {
+		return fmt.Errorf("proof at height %d: %w", h, settlement.ErrStateNotRetained)
+	}
+	return nil
+}
+
+// fakeSubmittedAt is the SubmittedAtHeight accept stores, so every
+// batch is accepted at momentum 2 by default.
+const fakeSubmittedAt = 1
+
+// inputs returns the inputs the fake admits.
+func (f *fakeSettlement) inputs() []admittedInput {
+	if f.admitted != nil {
+		return f.admitted
+	}
+	fixtureSends.mu.Lock()
+	defer fixtureSends.mu.Unlock()
+	out := make([]admittedInput, 0, len(fixtureSends.m))
+	for g, h := range fixtureSends.m {
+		out = append(out, admittedInput{g, h})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].gidx < out[j].gidx })
+	return out
+}
+
+// acceptedAt returns the momentum holding batch id's acceptance.
+func (f *fakeSettlement) acceptedAt(id uint64) uint64 {
+	if h, ok := f.acceptAt[id]; ok {
+		return h
+	}
+	return f.entries[id].SubmittedAtHeight + 1
+}
+
+// nextAt returns the next batch id of the view at h.
+func (f *fakeSettlement) nextAt(h uint64) uint64 {
+	for id := uint64(0); id < f.next; id++ {
+		if f.acceptedAt(id) > h {
+			return id
+		}
+	}
+	return f.next
+}
+
+// consumedAt returns the consumed input count of the view at h.
+func (f *fakeSettlement) consumedAt(h uint64) uint64 {
+	next := f.nextAt(h)
+	if next == 0 {
+		return 0
+	}
+	e, ok := f.entries[next-1]
+	if !ok {
+		return 0
+	}
+	var n uint64
+	for _, in := range f.inputs() {
+		if in.gidx <= e.LastInputSeq {
+			n++
+		}
+	}
+	return n
+}
+
+// counterAt returns the domain input counter of the view at h.
+func (f *fakeSettlement) counterAt(h uint64) uint64 {
+	list := f.inputs()
+	for i, in := range list {
+		if f.admittedAt[in.gidx] > h {
+			return uint64(i)
+		}
+	}
+	return uint64(len(list))
 }
 
 func newFakeSettlement() *fakeSettlement {
@@ -319,7 +488,7 @@ func newFakeSettlement() *fakeSettlement {
 		entries: make(map[uint64]definition.BatchEntry),
 		hidden:  make(map[uint64]bool),
 		reads:   make(map[uint64]int),
-		record:  &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig.Encode()},
+		record:  &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig().Encode()},
 	}
 }
 
@@ -332,14 +501,79 @@ func (f *fakeSettlement) ConfirmedHeight() (uint64, error) {
 	return f.height, nil
 }
 
-func (f *fakeSettlement) At(uint64) (SettlementView, error) { return fakeView{f}, nil }
+func (f *fakeSettlement) At(h uint64) (SettlementView, error) {
+	if h < f.stateRootFrom {
+		return nil, fmt.Errorf("settlement: StateRootSpork is not active at height %d: %w", h, settlement.ErrNoStateRoot)
+	}
+	return fakeView{f: f, h: h}, nil
+}
 
-type fakeView struct{ f *fakeSettlement }
+func (f *fakeSettlement) AdmittedBefore(_ uint32, height uint64, _, _ types.Hash, _ uint64) ([]settlement.AdmittedInput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beforeCalls++
+	if f.beforeErr != nil {
+		return nil, f.beforeErr
+	}
+	var out []settlement.AdmittedInput
+	for _, in := range f.inputs() {
+		if f.admittedAt[in.gidx] == height {
+			out = append(out, settlement.AdmittedInput{Send: in.send, GlobalIndex: in.gidx})
+		}
+	}
+	return out, nil
+}
+
+type fakeView struct {
+	f *fakeSettlement
+	h uint64
+}
 
 func (v fakeView) InputSequenceCursor(domainID uint32) (*definition.InputSequenceCursor, error) {
 	v.f.mu.Lock()
 	defer v.f.mu.Unlock()
-	return &definition.InputSequenceCursor{DomainId: domainID, NextBatchId: v.f.next}, nil
+	if err := v.f.prunedErr(v.h); err != nil {
+		return nil, err
+	}
+	return &definition.InputSequenceCursor{DomainId: domainID, NextBatchId: v.f.nextAt(v.h), ConsumedInputCount: v.f.consumedAt(v.h)}, nil
+}
+
+func (v fakeView) DomainInputCounter(uint32) (uint64, error) {
+	v.f.mu.Lock()
+	defer v.f.mu.Unlock()
+	return v.f.counterAt(v.h), nil
+}
+
+func (v fakeView) DomainInputOrdinal(_ uint32, o uint64) (*definition.DomainInputOrdinal, bool, error) {
+	v.f.mu.Lock()
+	defer v.f.mu.Unlock()
+	if err := v.f.prunedErr(v.h); err != nil {
+		return nil, false, err
+	}
+	v.f.ordinalReads++
+	if v.f.ordinalFail != nil {
+		if err := v.f.ordinalFail(o); err != nil {
+			return nil, false, err
+		}
+	}
+	list := v.f.inputs()
+	if o < v.f.consumedAt(v.h) || o >= v.f.counterAt(v.h) || v.f.absent[o] || o >= uint64(len(list)) {
+		return nil, false, nil
+	}
+	return &definition.DomainInputOrdinal{DomainId: 1, Ordinal: o, GlobalInputIndex: list[o].gidx, SourceAccountBlockHash: list[o].send}, true, nil
+}
+
+func (v fakeView) ReceivedInputCounter() (uint64, error) {
+	v.f.mu.Lock()
+	defer v.f.mu.Unlock()
+	if v.f.received != nil {
+		return *v.f.received, nil
+	}
+	list := v.f.inputs()
+	if len(list) == 0 {
+		return 0, nil
+	}
+	return list[len(list)-1].gidx + 1, nil
 }
 
 func (v fakeView) DomainRecord(uint32) (*definition.DomainRecord, bool, error) {
@@ -349,10 +583,14 @@ func (v fakeView) DomainRecord(uint32) (*definition.DomainRecord, bool, error) {
 	if v.f.recordErr != nil {
 		return nil, false, v.f.recordErr
 	}
-	if v.f.record == nil {
+	record := v.f.record
+	if v.f.recordAt != nil {
+		record = v.f.recordAt(v.h)
+	}
+	if record == nil {
 		return nil, false, nil
 	}
-	rec := *v.f.record
+	rec := *record
 	return &rec, true, nil
 }
 
@@ -370,7 +608,7 @@ func (v fakeView) OutboxProcessed(id types.Hash) (bool, error) {
 func (v fakeView) Momentum() (uint64, uint64, types.Hash) {
 	v.f.mu.Lock()
 	defer v.f.mu.Unlock()
-	return v.f.height, v.f.momentumTime, v.f.momentumHash
+	return v.f.height, v.f.momentumTime, v.f.hashOfView(v.h)
 }
 
 func (v fakeView) AssetConfig(_ uint32, asset types.Hash) (*definition.AssetConfig, bool, error) {
@@ -398,6 +636,9 @@ func (v fakeView) BatchEntry(_ uint32, id uint64) (*definition.BatchEntry, bool,
 	if !ok || v.f.hidden[id] {
 		return nil, false, nil
 	}
+	if v.f.entryAt != nil {
+		v.f.entryAt(v.h, &e)
+	}
 	return &e, true, nil
 }
 
@@ -406,15 +647,16 @@ func (f *fakeSettlement) accept(c codec.BatchCommitment, finalizeAt uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.entries[c.BatchID] = definition.BatchEntry{
-		BatchEntryKey:    definition.BatchEntryKey{DomainId: 1, BatchId: c.BatchID},
-		FirstInputSeq:    c.FirstInputSeq,
-		LastInputSeq:     c.LastInputSeq,
-		PreStateRoot:     c.PreStateRoot,
-		PostStateRoot:    c.PostStateRoot,
-		ReceiptRoot:      c.ReceiptRoot,
-		OutboxRoot:       c.OutboxRoot,
-		DaHash:           c.DAHash,
-		FinalizeAtHeight: finalizeAt,
+		BatchEntryKey:     definition.BatchEntryKey{DomainId: 1, BatchId: c.BatchID},
+		FirstInputSeq:     c.FirstInputSeq,
+		LastInputSeq:      c.LastInputSeq,
+		PreStateRoot:      c.PreStateRoot,
+		PostStateRoot:     c.PostStateRoot,
+		ReceiptRoot:       c.ReceiptRoot,
+		OutboxRoot:        c.OutboxRoot,
+		DaHash:            c.DAHash,
+		FinalizeAtHeight:  finalizeAt,
+		SubmittedAtHeight: fakeSubmittedAt,
 	}
 	f.next = c.BatchID + 1
 }
@@ -484,7 +726,7 @@ func newTestChain(t *testing.T, storage string, s *fakeSettlement) *rig {
 	// The production layout, <storagePath>/<id>/snapshots, so the cache
 	// guard checks a storage path the test owns.
 	snaps := cachePathsFor(t.TempDir(), 1).snapshots
-	pin := codec.Phase1RuntimeConfig
+	pin := codec.Phase1RuntimeConfig()
 	c := NewChain(ChainConfig{
 		DomainID:      1,
 		Source:        NewLocalSource(storage, 1),
@@ -575,6 +817,14 @@ func (h *hangingSettlement) ConfirmedHeight() (uint64, error) {
 	return h.f.ConfirmedHeight()
 }
 
+func (h *hangingSettlement) ParentHash(height uint64, hash types.Hash) (types.Hash, error) {
+	return h.f.ParentHash(height, hash)
+}
+
+func (h *hangingSettlement) AdmittedBefore(domainID uint32, height uint64, hash, prevHash types.Hash, batchID uint64) ([]settlement.AdmittedInput, error) {
+	return h.f.AdmittedBefore(domainID, height, hash, prevHash, batchID)
+}
+
 func (h *hangingSettlement) At(height uint64) (SettlementView, error) {
 	v, err := h.f.At(height)
 	if err != nil {
@@ -607,6 +857,18 @@ func (v hangingView) BatchEntry(domainID uint32, id uint64) (*definition.BatchEn
 	}
 	time.Sleep(v.h.entryDelay)
 	return v.view.BatchEntry(domainID, id)
+}
+
+func (v hangingView) DomainInputOrdinal(domainID uint32, o uint64) (*definition.DomainInputOrdinal, bool, error) {
+	return v.view.DomainInputOrdinal(domainID, o)
+}
+
+func (v hangingView) DomainInputCounter(domainID uint32) (uint64, error) {
+	return v.view.DomainInputCounter(domainID)
+}
+
+func (v hangingView) ReceivedInputCounter() (uint64, error) {
+	return v.view.ReceivedInputCounter()
 }
 
 func (v hangingView) DomainRecord(domainID uint32) (*definition.DomainRecord, bool, error) {
@@ -711,14 +973,21 @@ type fakeSenders struct {
 	total int
 	// fail, when set and returning an error, fails the call.
 	fail func(types.Hash) error
+	// inputs holds the last input data each hash was called with.
+	inputs map[types.Hash][]byte
+	// confirmed is the confirmed height of the last call.
+	confirmed uint64
 }
 
-func (f *fakeSenders) Sender(_ uint32, h types.Hash) (types.Address, error) {
+func (f *fakeSenders) Sender(_ context.Context, _ uint32, h types.Hash, inputData []byte, _ codec.RuntimeConfig, confirmed uint64) (types.Address, error) {
 	f.mu.Lock()
+	f.confirmed = confirmed
 	if f.calls == nil {
 		f.calls = make(map[types.Hash]int)
+		f.inputs = make(map[types.Hash][]byte)
 	}
 	f.calls[h]++
+	f.inputs[h] = bytes.Clone(inputData)
 	f.total++
 	fail := f.fail
 	f.mu.Unlock()
@@ -730,10 +999,23 @@ func (f *fakeSenders) Sender(_ uint32, h types.Hash) (types.Address, error) {
 	return senderOf(h), nil
 }
 
+func (f *fakeSenders) lastConfirmed() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.confirmed
+}
+
 func (f *fakeSenders) callCount(h types.Hash) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls[h]
+}
+
+// inputOf returns the input data the last call for h carried.
+func (f *fakeSenders) inputOf(h types.Hash) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inputs[h]
 }
 
 func (f *fakeSenders) totalCalls() int {
@@ -833,6 +1115,7 @@ func synthInput(t *testing.T, g uint64, sendHash types.Hash, kind byte, status c
 		leaf:      leaf,
 		result:    codec.ExecutionResult{Version: 1, GlobalInputIndex: g, Events: evs},
 		events:    events,
+		cfg:       codec.Phase1RuntimeConfig(),
 	}
 }
 
@@ -844,6 +1127,7 @@ func deployerInput(call codec.DeployerCall) (codec.InputArgs, []byte) {
 		TargetContract: codec.WasmDeployer,
 		PayloadHash:    types.NewHash(payload),
 		TotalSize:      uint64(len(payload)),
+		ChunksHash:     codec.PayloadChunksHash(payload),
 	}, payload
 }
 
@@ -859,7 +1143,7 @@ func synthDeploy(t *testing.T, g uint64, sendHash types.Hash, contract types.Has
 	t.Helper()
 	in := synthInput(t, g, sendHash, 8, codec.StatusSuccess, contract, nil)
 	args, payload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata(), Bytecode: []byte("module")})
-	data, err := codec.Input{SourceAccountBlockHash: sendHash, Args: args}.Encode(codec.Phase1RuntimeConfig)
+	data, err := codec.Input{SourceAccountBlockHash: sendHash, Args: args}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("encode deployer input: %v", err)
 	}

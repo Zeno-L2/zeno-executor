@@ -226,12 +226,12 @@ func testHostContext(t *testing.T, accessor domain.StateAccess) HostContext {
 	for i := range contractID {
 		contractID[i] = byte(i + 1)
 	}
-	return HostContext{State: accessor, ContractID: contractID}
+	return HostContext{MaxReturnData: codec.MaxReturnData, State: accessor, ContractID: contractID}
 }
 
 func newTestEngine(t *testing.T) *Engine {
 	t.Helper()
-	e, err := New(codec.MaxReturnData)
+	e, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

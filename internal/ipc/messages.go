@@ -12,6 +12,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/batch"
@@ -22,32 +23,36 @@ import (
 type Type uint8
 
 const (
-	TypeConfig            Type = 0x01 // S→W
-	TypeFrontier          Type = 0x02 // S→W
-	TypeMomentum          Type = 0x03 // S→W
-	TypeRangeEnd          Type = 0x04 // S→W
-	TypeAnchor            Type = 0x05 // S→W
-	TypeSourceError       Type = 0x06 // S→W
-	TypeAssignment        Type = 0x07 // S→W
-	TypeCap               Type = 0x08 // S→W
-	TypeCursor            Type = 0x09 // S→W
-	TypeAccepted          Type = 0x0A // S→W
-	TypeFrontierRequest   Type = 0x81 // W→S
-	TypeMomentaRequest    Type = 0x82 // W→S
-	TypeAnchorRequest     Type = 0x83 // W→S
-	TypeCommitted         Type = 0x84 // W→S
-	TypeAssignmentRequest Type = 0x85 // W→S
-	TypeCapRequest        Type = 0x86 // W→S
-	TypeRetract           Type = 0x87 // W→S
-	TypeRecovered         Type = 0x88 // W→S
-	TypeCursorRequest     Type = 0x89 // W→S
-	TypeAcceptedRequest   Type = 0x8A // W→S
-	TypeWithdrawal        Type = 0x8B // W→S
-	TypeWithdrawalsEnd    Type = 0x8C // W→S
+	TypeConfig               Type = 0x01 // S→W
+	TypeFrontier             Type = 0x02 // S→W
+	TypeMomentum             Type = 0x03 // S→W
+	TypeRangeEnd             Type = 0x04 // S→W
+	TypeAnchor               Type = 0x05 // S→W
+	TypeSourceError          Type = 0x06 // S→W
+	TypeAssignment           Type = 0x07 // S→W
+	TypeCap                  Type = 0x08 // S→W
+	TypeCursor               Type = 0x09 // S→W
+	TypeAccepted             Type = 0x0A // S→W
+	TypeRuntimeConfigs       Type = 0x0B // S→W
+	TypeFrontierRequest      Type = 0x81 // W→S
+	TypeMomentaRequest       Type = 0x82 // W→S
+	TypeAnchorRequest        Type = 0x83 // W→S
+	TypeCommitted            Type = 0x84 // W→S
+	TypeAssignmentRequest    Type = 0x85 // W→S
+	TypeCapRequest           Type = 0x86 // W→S
+	TypeRetract              Type = 0x87 // W→S
+	TypeRecovered            Type = 0x88 // W→S
+	TypeCursorRequest        Type = 0x89 // W→S
+	TypeAcceptedRequest      Type = 0x8A // W→S
+	TypeWithdrawal           Type = 0x8B // W→S
+	TypeWithdrawalsEnd       Type = 0x8C // W→S
+	TypeProgress             Type = 0x8D // W→S
+	TypeRuntimeConfigRequest Type = 0x8E // W→S
 )
 
-// Side names the sender of a frame. Supervisor sends 0x01-0x0A and is read with MaxFrame;
-// Worker sends 0x81-0x8C and is read with MaxWorkerFrame.
+// Side names the sender of a frame. Supervisor sends 0x01-0x0B and is
+// read with MaxFrame; Worker sends 0x81-0x8E and is read with
+// MaxWorkerFrame.
 type Side uint8
 
 const (
@@ -63,19 +68,36 @@ const (
 	maxStoragePathLen  = 4096
 	runtimeConfigLen   = 40 // a version-1 RuntimeConfig's encoded size
 
-	// MaxHandOffWithdrawals bounds the Withdrawal frames of one batch's
-	// hand-off: MaxBatchInputs inputs, each with at most
-	// MaxOutboxPerResult outbox messages (2,112).
-	MaxHandOffWithdrawals = batch.MaxBatchInputs * codec.MaxOutboxPerResult
+	// MaxRollbackHashes is the most -rollback-reorg hashes one Config
+	// frame carries for its domain.
+	MaxRollbackHashes = 255
+
+	// MaxServedOutboxPerExecution is the highest
+	// max_outbox_per_execution this build serves. It sets
+	// MaxHandOffWithdrawals, which the supervisor holds in memory and
+	// stores as one file per batch.
+	MaxServedOutboxPerExecution = 255
+
+	// MaxHandOffWithdrawals bounds the Withdrawal frames of one
+	// batch's hand-off in every domain this build serves:
+	// MaxBatchInputs inputs, each with at most
+	// MaxServedOutboxPerExecution + 1 outbox messages (16,384).
+	MaxHandOffWithdrawals = batch.MaxBatchInputs * (MaxServedOutboxPerExecution + 1)
 
 	// withdrawalMessageLen is the encoded size of every kind 1
 	// OutboxMessage: sourceContract 32, inputIndex 8, outboxIndex 4, kind
 	// 1, recipient 20, asset 32, amount 32, payload length 4 (the payload
 	// is always empty).
 	withdrawalMessageLen = 133
+
+	// burnMessageLen is the encoded size of every kind 2
+	// OutboxMessage: sourceContract 32, inputIndex 8, outboxIndex 4,
+	// kind 1, asset 32, amount 32, payload length 4 (the payload is
+	// always empty).
+	burnMessageLen = 113
 )
 
-// Message is implemented by exactly the twenty-two types below, all
+// Message is implemented by exactly the twenty-five types below, all
 // with value receivers.
 type Message interface{ Type() Type }
 
@@ -87,8 +109,9 @@ type WorkerConfig struct {
 	NetworkName       string
 	StoragePath       string
 	MaxPendingBatches uint64
-	RuntimeConfig     codec.RuntimeConfig
 	GenesisStateRoot  types.Hash
+	RollbackReorg     []types.Hash
+	PillarName        string
 }
 
 func (WorkerConfig) Type() Type { return TypeConfig }
@@ -150,6 +173,24 @@ type Accepted struct {
 func (AcceptedRequest) Type() Type { return TypeAcceptedRequest }
 func (Accepted) Type() Type        { return TypeAccepted }
 
+// RuntimeConfigRequest asks for the worker's domain's runtimeConfig
+// at the momentum (Height, Hash) and at its parent, PreviousHash.
+type RuntimeConfigRequest struct {
+	Height       uint64
+	Hash         types.Hash
+	PreviousHash types.Hash
+}
+
+// RuntimeConfigs carries ledger.RuntimeConfigs. Before is the zero
+// value when it is absent.
+type RuntimeConfigs struct {
+	Before codec.RuntimeConfig
+	After  codec.RuntimeConfig
+}
+
+func (RuntimeConfigRequest) Type() Type { return TypeRuntimeConfigRequest }
+func (RuntimeConfigs) Type() Type       { return TypeRuntimeConfigs }
+
 func (Frontier) Type() Type { return TypeFrontier }
 func (Momentum) Type() Type { return TypeMomentum }
 func (RangeEnd) Type() Type { return TypeRangeEnd }
@@ -177,6 +218,17 @@ type Committed struct{ Commitment codec.BatchCommitment }
 // Retract tells the supervisor the worker holds no batch at or above FromBatchID.
 type Retract struct{ FromBatchID uint64 }
 
+// Progress reports that the worker executed the input whose
+// GlobalInputIndex is InputIndex, completed a step of writing or
+// loading the snapshot whose input sequence is InputIndex, or
+// completed a step of listing the domain's directories or batch
+// records, removing records above a position, checking their bundles or
+// deleting finalized ones at a boot, with the input sequence of the
+// position that step works against as InputIndex. It gets no reply.
+type Progress struct{ InputIndex uint64 }
+
+func (Progress) Type() Type { return TypeProgress }
+
 // Recovered re-reports a batch the worker committed earlier and holds above its finalized
 // anchor.
 type Recovered struct{ Commitment codec.BatchCommitment }
@@ -188,11 +240,11 @@ func (Committed) Type() Type       { return TypeCommitted }
 func (Retract) Type() Type         { return TypeRetract }
 func (Recovered) Type() Type       { return TypeRecovered }
 
-// Withdrawal carries one L1 withdrawal of batch BatchID. Message is a
-// canonical kind 1 OutboxMessage; its inputIndex and outboxIndex are
-// its position in the batch, and a batch's Withdrawal frames are
-// strictly ascending in that pair. Proof is its MerkleProof under the
-// batch's OutboxRoot.
+// Withdrawal carries one L1 withdrawal or burn of batch BatchID.
+// Message is a canonical kind 1 or kind 2 OutboxMessage; its
+// inputIndex and outboxIndex are its position in the batch, and a
+// batch's Withdrawal frames are strictly ascending in that pair.
+// Proof is its MerkleProof under the batch's OutboxRoot.
 type Withdrawal struct {
 	BatchID uint64
 	Message []byte
@@ -304,9 +356,9 @@ func (r *preader) end() error {
 
 func sideOfType(t Type) (Side, bool) {
 	switch t {
-	case TypeConfig, TypeFrontier, TypeMomentum, TypeRangeEnd, TypeAnchor, TypeSourceError, TypeAssignment, TypeCap, TypeCursor, TypeAccepted:
+	case TypeConfig, TypeFrontier, TypeMomentum, TypeRangeEnd, TypeAnchor, TypeSourceError, TypeAssignment, TypeCap, TypeCursor, TypeAccepted, TypeRuntimeConfigs:
 		return Supervisor, true
-	case TypeFrontierRequest, TypeMomentaRequest, TypeAnchorRequest, TypeCommitted, TypeAssignmentRequest, TypeCapRequest, TypeRetract, TypeRecovered, TypeCursorRequest, TypeAcceptedRequest, TypeWithdrawal, TypeWithdrawalsEnd:
+	case TypeFrontierRequest, TypeMomentaRequest, TypeAnchorRequest, TypeCommitted, TypeAssignmentRequest, TypeCapRequest, TypeRetract, TypeRecovered, TypeCursorRequest, TypeAcceptedRequest, TypeWithdrawal, TypeWithdrawalsEnd, TypeProgress, TypeRuntimeConfigRequest:
 		return Worker, true
 	default:
 		return 0, false
@@ -374,10 +426,16 @@ func Encode(m Message) ([]byte, error) {
 		payload = encodeAcceptedRequest(v)
 	case Accepted:
 		payload, err = encodeAccepted(v)
+	case RuntimeConfigRequest:
+		payload, err = encodeRuntimeConfigRequest(v)
+	case RuntimeConfigs:
+		payload, err = encodeRuntimeConfigs(v)
 	case Withdrawal:
 		payload, err = encodeWithdrawal(v)
 	case WithdrawalsEnd:
 		payload = encodeWithdrawalsEnd(v)
+	case Progress:
+		payload = encodeProgress(v)
 	default:
 		return nil, fmt.Errorf("ipc: encode: unhandled message type %T", m)
 	}
@@ -448,6 +506,8 @@ func decodePayload(t Type, payload []byte) (Message, error) {
 		return decodeWithdrawal(payload)
 	case TypeWithdrawalsEnd:
 		return decodeWithdrawalsEnd(payload)
+	case TypeProgress:
+		return decodeProgress(payload)
 	case TypeRecovered:
 		return decodeRecovered(payload)
 	case TypeAssignmentRequest:
@@ -466,6 +526,10 @@ func decodePayload(t Type, payload []byte) (Message, error) {
 		return decodeAcceptedRequest(payload)
 	case TypeAccepted:
 		return decodeAccepted(payload)
+	case TypeRuntimeConfigRequest:
+		return decodeRuntimeConfigRequest(payload)
+	case TypeRuntimeConfigs:
+		return decodeRuntimeConfigs(payload)
 	default:
 		return nil, fmt.Errorf("ipc: unknown type %#x", byte(t))
 	}
@@ -480,6 +544,12 @@ func encodeConfig(c WorkerConfig) ([]byte, error) {
 	if len(c.StoragePath) > maxStoragePathLen {
 		return nil, fmt.Errorf("storagePath exceeds %d bytes", maxStoragePathLen)
 	}
+	if len(c.RollbackReorg) > MaxRollbackHashes {
+		return nil, fmt.Errorf("rollbackReorg exceeds %d hashes", MaxRollbackHashes)
+	}
+	if len(c.PillarName) > constants.PillarNameLengthMax {
+		return nil, fmt.Errorf("pillarName exceeds %d bytes", constants.PillarNameLengthMax)
+	}
 	w := &pwriter{}
 	w.u32(c.DomainID)
 	w.raw(c.ExecutorAddress[:])
@@ -488,8 +558,12 @@ func encodeConfig(c WorkerConfig) ([]byte, error) {
 	w.str16(c.NetworkName)
 	w.str16(c.StoragePath)
 	w.u64(c.MaxPendingBatches)
-	w.raw(c.RuntimeConfig.Encode())
 	w.raw(c.GenesisStateRoot[:])
+	w.u8(uint8(len(c.RollbackReorg)))
+	for _, h := range c.RollbackReorg {
+		w.raw(h[:])
+	}
+	w.str16(c.PillarName)
 	return w.buf, nil
 }
 
@@ -524,22 +598,30 @@ func decodeConfig(p []byte) (Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := r.fixed(runtimeConfigLen)
-	if err != nil {
-		return nil, err
-	}
-	rc, err := codec.DecodeRuntimeConfig(raw)
-	if err != nil {
-		return nil, err
-	}
 	genesis, err := r.fixed(32)
+	if err != nil {
+		return nil, err
+	}
+	count, err := r.u8()
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; i < int(count); i++ {
+		raw, err := r.fixed(32)
+		if err != nil {
+			return nil, err
+		}
+		var h types.Hash
+		copy(h[:], raw)
+		c.RollbackReorg = append(c.RollbackReorg, h)
+	}
+	pillar, err := r.str16(constants.PillarNameLengthMax)
 	if err != nil {
 		return nil, err
 	}
 	if err := r.end(); err != nil {
 		return nil, err
 	}
-	c.RuntimeConfig = rc
 	copy(c.GenesisStateRoot[:], genesis)
 	c.DomainID = domainID
 	copy(c.ExecutorAddress[:], addr)
@@ -548,6 +630,7 @@ func decodeConfig(p []byte) (Message, error) {
 	c.NetworkName = network
 	c.StoragePath = storage
 	c.MaxPendingBatches = maxPending
+	c.PillarName = pillar
 	return c, nil
 }
 
@@ -591,25 +674,43 @@ func decodeRetract(p []byte) (Message, error) {
 	return Retract{FromBatchID: id}, nil
 }
 
+// --- Progress ---
+
+func encodeProgress(m Progress) []byte {
+	w := &pwriter{}
+	w.u64(m.InputIndex)
+	return w.buf
+}
+
+func decodeProgress(p []byte) (Message, error) {
+	r := newPReader(p)
+	idx, err := r.u64()
+	if err != nil {
+		return nil, err
+	}
+	if err := r.end(); err != nil {
+		return nil, err
+	}
+	return Progress{InputIndex: idx}, nil
+}
+
 // --- Withdrawal, WithdrawalsEnd ---
 
-// checkWithdrawalMessage requires msg to be a canonical kind 1
-// OutboxMessage of exactly withdrawalMessageLen bytes. The kind check
-// matters: a kind 0 leaf sits in the same tree, so its proof also
-// verifies, and a kind 0 message with a 52-byte payload has the same
+// checkWithdrawalMessage requires msg to be a canonical kind 1 or
+// kind 2 OutboxMessage. The kind check matters: a kind 0 leaf sits in
+// the same tree, so its proof also verifies, and a kind 0 message with
+// a 52-byte or 32-byte payload has a kind 1 or kind 2 message's
 // length.
 func checkWithdrawalMessage(msg []byte) error {
-	if len(msg) != withdrawalMessageLen {
-		return fmt.Errorf("withdrawal message is %d bytes, want %d", len(msg), withdrawalMessageLen)
-	}
 	m, err := codec.DecodeOutboxMessage(msg)
 	if err != nil {
 		return fmt.Errorf("withdrawal message: %w", err)
 	}
-	if _, ok := m.Target.(codec.L1Withdrawal); !ok {
-		return errors.New("withdrawal message is not a kind 1 outbox message")
+	switch m.Target.(type) {
+	case codec.L1Withdrawal, codec.L1Burn:
+		return nil
 	}
-	return nil
+	return errors.New("withdrawal message is not a kind 1 or kind 2 outbox message")
 }
 
 // CheckProof requires proof to be a well-formed MerkleProof: a u32 step
@@ -654,7 +755,12 @@ func decodeWithdrawal(p []byte) (Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	msg, err := r.fixed(withdrawalMessageLen)
+	// The message's kind byte, at offset 44, gives its length.
+	n := withdrawalMessageLen
+	if r.remaining() > 44 && r.buf[r.pos+44] == codec.KindL1Burn {
+		n = burnMessageLen
+	}
+	msg, err := r.fixed(n)
 	if err != nil {
 		return nil, err
 	}
@@ -1104,6 +1210,9 @@ func encodeAccepted(m Accepted) ([]byte, error) {
 		if e == nil {
 			return nil, fmt.Errorf("entry %d is nil", i)
 		}
+		if len(e.ExecutorPillar) > constants.PillarNameLengthMax {
+			return nil, fmt.Errorf("entry %d executorPillar exceeds %d bytes", i, constants.PillarNameLengthMax)
+		}
 		w.u64(e.BatchId)
 		w.u16(e.ProtocolVersion)
 		w.u64(e.FirstInputSeq)
@@ -1125,6 +1234,7 @@ func encodeAccepted(m Accepted) ([]byte, error) {
 		w.raw(fee[:])
 		w.u32(uint32(len(e.ProofData)))
 		w.raw(e.ProofData)
+		w.str16(e.ExecutorPillar)
 	}
 	return w.buf, nil
 }
@@ -1178,6 +1288,9 @@ func decodeAccepted(p []byte) (Message, error) {
 		if e.ProofData, err = r.lengthPrefixed(); err != nil {
 			return nil, err
 		}
+		if e.ExecutorPillar, err = r.str16(constants.PillarNameLengthMax); err != nil {
+			return nil, err
+		}
 		entries = append(entries, e)
 	}
 	if err := r.end(); err != nil {
@@ -1197,6 +1310,97 @@ func (r *preader) lengthPrefixed() ([]byte, error) {
 		return nil, err
 	}
 	return append([]byte{}, b...), nil
+}
+
+// --- RuntimeConfigRequest and RuntimeConfigs ---
+
+func encodeRuntimeConfigRequest(m RuntimeConfigRequest) ([]byte, error) {
+	if m.Height < 1 {
+		return nil, errors.New("height must be at least 1")
+	}
+	w := &pwriter{}
+	w.u64(m.Height)
+	w.raw(m.Hash[:])
+	w.raw(m.PreviousHash[:])
+	return w.buf, nil
+}
+
+func decodeRuntimeConfigRequest(p []byte) (Message, error) {
+	r := newPReader(p)
+	height, err := r.u64()
+	if err != nil {
+		return nil, err
+	}
+	hashBytes, err := r.fixed(32)
+	if err != nil {
+		return nil, err
+	}
+	prevBytes, err := r.fixed(32)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.end(); err != nil {
+		return nil, err
+	}
+	if height < 1 {
+		return nil, errPayload
+	}
+	m := RuntimeConfigRequest{Height: height}
+	copy(m.Hash[:], hashBytes)
+	copy(m.PreviousHash[:], prevBytes)
+	return m, nil
+}
+
+func encodeRuntimeConfigs(m RuntimeConfigs) ([]byte, error) {
+	w := &pwriter{}
+	if m.Before != (codec.RuntimeConfig{}) {
+		b := m.Before.Encode()
+		if _, err := codec.DecodeRuntimeConfig(b); err != nil {
+			return nil, fmt.Errorf("before runtimeConfig: %w", err)
+		}
+		w.u8(1)
+		w.raw(b)
+	} else {
+		w.u8(0)
+	}
+	b := m.After.Encode()
+	if _, err := codec.DecodeRuntimeConfig(b); err != nil {
+		return nil, fmt.Errorf("after runtimeConfig: %w", err)
+	}
+	w.raw(b)
+	return w.buf, nil
+}
+
+func decodeRuntimeConfigs(p []byte) (Message, error) {
+	r := newPReader(p)
+	present, err := r.u8()
+	if err != nil {
+		return nil, err
+	}
+	if present > 1 {
+		return nil, errPayload
+	}
+	var m RuntimeConfigs
+	if present == 1 {
+		raw, err := r.fixed(runtimeConfigLen)
+		if err != nil {
+			return nil, err
+		}
+		if m.Before, err = codec.DecodeRuntimeConfig(raw); err != nil {
+			return nil, err
+		}
+	}
+	raw, err := r.fixed(runtimeConfigLen)
+	if err != nil {
+		return nil, err
+	}
+	if m.After, err = codec.DecodeRuntimeConfig(raw); err != nil {
+		return nil, err
+	}
+	if err := r.end(); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 // --- MomentaRequest ---

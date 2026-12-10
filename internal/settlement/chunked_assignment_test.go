@@ -2,6 +2,7 @@ package settlement
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/znnd"
 	"github.com/Zeno-L2/zeno-executor/internal/znnd/znndtest"
@@ -60,7 +62,10 @@ func (c *rpcCounts) snapshot() map[string]int {
 	return out
 }
 
-const pagesMethod = "ledger.getAccountBlocksByHeight"
+const (
+	pagesMethod = "ledger.getAccountBlocksByHeight"
+	proofMethod = "ledger.getProof"
+)
 
 // withDetail encodes b as the node returns it, confirmed by the momentum at height.
 func withDetail(t *testing.T, b *nom.AccountBlock, height uint64) json.RawMessage {
@@ -84,16 +89,24 @@ func receiveBlock(send types.Hash, height uint64, status []byte) *nom.AccountBlo
 
 var receiveFailure = []byte{0, 0, 0, 0, 0, 0, 0, 2}
 
-// runChunkedAssignment replaces the fixture's admitted sends, in entry
-// order, with the senders' finalizes, makes Settlement receive the
-// senders' other sends in the receive momentum, adds noise further
-// successful receives, and runs Assignment through a counting node
-// proxy. It returns the entries and the proxy's request counts.
-func runChunkedAssignment(t *testing.T, senders []e2eSender, noise int, prev ...storedAttempt) ([]ledger.AssignmentEntry, error, map[string]int) {
+// chunkedNode is a node proxy over the momenta newChunkedNode builds,
+// and a Reader over it.
+type chunkedNode struct {
+	fx     *znndtest.Fixture
+	r      *Reader
+	srv    *znndtest.Server
+	rm     *nom.DetailedMomentum
+	counts *rpcCounts
+}
+
+// newChunkedNode replaces the fixture's admitted sends, in entry order,
+// with the senders' finalizes, makes Settlement receive the senders'
+// other sends in the receive momentum, adds noise further successful
+// receives, and serves them through a counting node proxy.
+func newChunkedNode(t *testing.T, senders []e2eSender, noise int, prev ...storedAttempt) chunkedNode {
 	t.Helper()
 	fx := znndtest.Load(t)
 	rh, sh := fx.Assignment.ReceiveHeight, fx.Assignment.SendHeight
-	c0 := fx.Expected.DomainInputCounter
 	if len(senders) > len(fx.Assignment.Entries) {
 		t.Fatalf("%d senders for %d entries", len(senders), len(fx.Assignment.Entries))
 	}
@@ -160,16 +173,6 @@ func runChunkedAssignment(t *testing.T, senders []e2eSender, noise int, prev ...
 		rm.Momentum.Content = append(rm.Momentum.Content, &h)
 		rm.AccountBlocks = append(rm.AccountBlocks, b)
 	}
-	for _, b := range rm.AccountBlocks {
-		fin, ok := replaced[b.FromBlockHash]
-		if b.BlockType != nom.BlockTypeContractReceive || !ok {
-			continue
-		}
-		oldH := b.Header()
-		b.FromBlockHash = fin
-		b.Hash = b.ComputeHash()
-		swapHeader(rm.Momentum, oldH, b.Header())
-	}
 	for _, s := range senders {
 		for _, b := range s.inC {
 			addReceive(b.Hash, receiveSuccess)
@@ -177,6 +180,18 @@ func runChunkedAssignment(t *testing.T, senders []e2eSender, noise int, prev ...
 		for _, b := range s.failedInC {
 			addReceive(b.Hash, receiveFailure)
 		}
+	}
+	for _, b := range rm.AccountBlocks {
+		fin, ok := replaced[b.FromBlockHash]
+		if b.BlockType != nom.BlockTypeContractReceive || !ok {
+			continue
+		}
+		oldH := b.Header()
+		b.FromBlockHash = fin
+		b.Height = nextHeight
+		nextHeight++
+		b.Hash = b.ComputeHash()
+		swapHeader(rm.Momentum, oldH, b.Header())
 	}
 	for i := 0; i < noise; i++ {
 		addReceive(types.Hash{0xEE, byte(i), byte(i >> 8)}, receiveSuccess)
@@ -222,6 +237,13 @@ func runChunkedAssignment(t *testing.T, senders []e2eSender, noise int, prev ...
 	synth.AccountBlocks = append([]json.RawMessage(nil), fx.AccountBlocks...)
 	for _, s := range senders {
 		synth.AccountBlocks = append(synth.AccountBlocks, withDetail(t, s.finalize(), sh))
+		for _, b := range s.chain[:len(s.chain)-1] {
+			at := sh
+			if o, ok := s.confirmAt[b.Hash]; ok {
+				at = o
+			}
+			synth.AccountBlocks = append(synth.AccountBlocks, withDetail(t, b, at))
+		}
 	}
 
 	srv := znndtest.NewServer(t, &synth, rh+10)
@@ -280,9 +302,16 @@ func runChunkedAssignment(t *testing.T, senders []e2eSender, noise int, prev ...
 	}))
 	t.Cleanup(proxy.Close)
 
-	r := NewReader(znnd.NewClient(proxy.URL))
-	got, err := r.Assignment(fx.DomainID, rh, rm.Momentum.Hash, c0)
-	return got, err, counts.snapshot()
+	return chunkedNode{fx: fx, r: NewReader(znnd.NewClient(proxy.URL)), srv: srv, rm: rm, counts: counts}
+}
+
+// runChunkedAssignment runs Assignment over newChunkedNode's node. It
+// returns the entries and the proxy's request counts.
+func runChunkedAssignment(t *testing.T, senders []e2eSender, noise int, prev ...storedAttempt) ([]ledger.AssignmentEntry, error, map[string]int) {
+	t.Helper()
+	n := newChunkedNode(t, senders, noise, prev...)
+	got, err := n.r.Assignment(n.fx.DomainID, n.rm.Momentum.Height, n.rm.Momentum.Hash, n.fx.Expected.DomainInputCounter)
+	return got, err, n.counts.snapshot()
 }
 
 // storedAttempt is the Settlement state at the receive momentum's parent for
@@ -331,6 +360,64 @@ func absentRecord(caller types.Address) storedAttempt {
 func senderOf(addr types.Address, blocks ...*nom.AccountBlock) e2eSender {
 	chain := linkChain(addr, append(blocks, mkFinalize(1, payloadP))...)
 	return e2eSender{chain: chain, inC: chain[:len(chain)-1]}
+}
+
+func TestFinalizeArgsThroughANode(t *testing.T) {
+	h0, h1 := hashN(73), hashN(74)
+	both := append(append([]byte(nil), h0[:]...), h1[:]...)
+	wantArgs := codec.ChunkedInputFinalizeArgs{TargetContract: targetT, PlasmaLimit: plasmaL, PayloadHash: payloadP, TotalSize: sizeS, ChunksHash: types.NewHash(both)}
+	finalizeOf := func(n chunkedNode, a e2eSender) (codec.ChunkedInputFinalizeArgs, bool, error) {
+		return n.r.FinalizeArgs(context.Background(), n.fx.DomainID, a.finalize(), n.rm.Momentum.Height)
+	}
+	noPages := func(t *testing.T, n chunkedNode) {
+		t.Helper()
+		if got := n.counts.snapshot()[pagesMethod]; got != 0 {
+			t.Fatalf("%d account chain page requests, want none", got)
+		}
+	}
+
+	t.Run("attempt received with the finalize", func(t *testing.T) {
+		a := senderOf(addrA, stdStart(2), stdChunk(0, h0), stdChunk(1, h1))
+		n := newChunkedNode(t, []e2eSender{a}, 0)
+		args, admitted, err := finalizeOf(n, a)
+		if err != nil || !admitted || args != wantArgs {
+			t.Fatalf("args %+v, admitted %v, err %v; want %+v, true, nil", args, admitted, err, wantArgs)
+		}
+		if got := n.counts.snapshot()[proofMethod]; got != 0 {
+			t.Fatalf("%d proof requests, want none", got)
+		}
+		noPages(t, n)
+	})
+	t.Run("attempt from the record proven at the parent", func(t *testing.T) {
+		a := senderOf(addrA, stdStart(2), stdChunk(0, h0), stdChunk(1, h1))
+		a.inC = nil
+		n := newChunkedNode(t, []e2eSender{a}, 0, storedFor(t, addrA, 40, h0, h1))
+		args, admitted, err := finalizeOf(n, a)
+		if err != nil || !admitted || args != wantArgs {
+			t.Fatalf("args %+v, admitted %v, err %v; want %+v, true, nil", args, admitted, err, wantArgs)
+		}
+		if got := n.counts.snapshot()[proofMethod]; got != 3 {
+			t.Fatalf("%d proof requests, want 3", got)
+		}
+		noPages(t, n)
+	})
+	t.Run("a momentum that changes during the reads", func(t *testing.T) {
+		a := senderOf(addrA, stdStart(2), stdChunk(0, h0), stdChunk(1, h1))
+		a.inC = nil
+		n := newChunkedNode(t, []e2eSender{a}, 0, storedFor(t, addrA, 40, h0, h1))
+		mm := *n.rm.Momentum
+		mm.TimestampUnix++
+		mm.Hash = mm.ComputeHash()
+		n.srv.TamperProof(func(*znndtest.Proof) {
+			n.srv.SetMomentum(&nom.DetailedMomentum{Momentum: &mm, AccountBlocks: n.rm.AccountBlocks})
+		})
+		_, _, err := finalizeOf(n, a)
+		mustPlain(t, "changed momentum", err)
+		if !strings.Contains(err.Error(), "changed during the read") {
+			t.Fatalf("err = %v, want the changed during the read error", err)
+		}
+		noPages(t, n)
+	})
 }
 
 func refsOf(entry ledger.AssignmentEntry) []types.Hash {

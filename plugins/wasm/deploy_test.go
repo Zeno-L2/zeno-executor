@@ -190,7 +190,7 @@ func TestApplyDeployTwoDeployersSameCodeHash(t *testing.T) {
 
 	p := newTestPlugin(t)
 	deploy := func(sender types.Address, idx uint64, metadata []byte) domain.Effects {
-		ctx := domain.InputContext{GlobalInputIndex: idx, L1Sender: sender}
+		ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: idx, L1Sender: sender}
 		return applyDeployerInput(t, p, &mapState{}, chunkedDeployer(ctx, deployCall(raw, metadata)))
 	}
 	effA := deploy(a, 7, immutableMetadata)
@@ -220,7 +220,7 @@ func TestApplyDeployTwoDeployersSameCodeHash(t *testing.T) {
 		for _, e := range eff.StateDiff {
 			state.values[e.Path] = e.Value
 		}
-		buy, err := p.Apply(state, Input{Ctx: domain.InputContext{GlobalInputIndex: callIndex}, Args: codec.BuyStorageArgs{ContractID: eff.ContractID, Bytes: 4096}})
+		buy, err := p.Apply(state, Input{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: callIndex}, Args: codec.BuyStorageArgs{ContractID: eff.ContractID, Bytes: 4096}})
 		if err != nil || buy.Status != codec.StatusSuccess {
 			t.Fatalf("contract %d: buy: status %v, err %v", i, buy.Status, err)
 		}
@@ -228,7 +228,7 @@ func TestApplyDeployTwoDeployersSameCodeHash(t *testing.T) {
 			state.values[e.Path] = e.Value
 		}
 		call, err := p.Apply(state, Input{
-			Ctx:  domain.InputContext{GlobalInputIndex: callIndex, L1Sender: a},
+			Ctx:  domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: callIndex, L1Sender: a},
 			Args: codec.CallL2Args{TargetContract: eff.ContractID, PlasmaLimit: 10_000_000},
 		})
 		if err != nil || call.Status != codec.StatusSuccess {
@@ -251,7 +251,7 @@ func TestApplyDeploySuccess(t *testing.T) {
 			sender := types.Address{1, 2, 3}
 			codeHash := CodeHash(tc.raw)
 
-			ctx := domain.InputContext{GlobalInputIndex: 42, L1Sender: sender}
+			ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 42, L1Sender: sender}
 			eff := applyDeployerInput(t, p, &mapState{}, chunkedDeployer(ctx, deployCall(tc.raw, immutableMetadata)))
 			if eff.Status != codec.StatusSuccess {
 				t.Fatalf("Status = %v, want StatusSuccess", eff.Status)
@@ -332,7 +332,7 @@ func TestApplyDeployOwnerUpgradeableWritesOwnerLeaf(t *testing.T) {
 	metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyOwnerUpgradeable, Owner: owner}.Encode()
 	codeHash := CodeHash(raw)
 
-	ctx := domain.InputContext{GlobalInputIndex: 42, L1Sender: sender}
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 42, L1Sender: sender}
 	eff := applyDeployerInput(t, p, &mapState{}, chunkedDeployer(ctx, deployCall(raw, metadata)))
 	if eff.Status != codec.StatusSuccess {
 		t.Fatalf("Status = %v, want StatusSuccess", eff.Status)
@@ -373,7 +373,7 @@ func TestApplyDeployMalformedMetadataValidationFailed(t *testing.T) {
 			sender := types.Address{1, 2, 3}
 			raw := buildModule(nil, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, 1)
 
-			eff := applyDeployerInput(t, p, &mapState{}, chunkedDeployer(domain.InputContext{L1Sender: sender}, deployCall(raw, tc.metadata)))
+			eff := applyDeployerInput(t, p, &mapState{}, chunkedDeployer(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: sender}, deployCall(raw, tc.metadata)))
 			if eff.Status != codec.StatusValidationFailed {
 				t.Fatalf("Status = %v, want StatusValidationFailed", eff.Status)
 			}
@@ -410,7 +410,7 @@ func TestApplyDeployModuleRejection(t *testing.T) {
 			sender := types.Address{1}
 			codeHash := CodeHash(tc.raw)
 
-			eff := applyDeployerInput(t, p, &mapState{}, chunkedDeployer(domain.InputContext{L1Sender: sender}, deployCall(tc.raw, immutableMetadata)))
+			eff := applyDeployerInput(t, p, &mapState{}, chunkedDeployer(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: sender}, deployCall(tc.raw, immutableMetadata)))
 			if tc.wantSuccess {
 				if eff.Status != codec.StatusSuccess {
 					t.Fatalf("Status = %v, want StatusSuccess", eff.Status)
@@ -438,7 +438,7 @@ func TestApplyDeployStoreFaultHalts(t *testing.T) {
 			t.Skip("root bypasses directory permissions")
 		}
 		root := t.TempDir()
-		p, err := New(Config{NetworkName: "testnet", CodeStorePath: root, RuntimeConfig: codec.Phase1RuntimeConfig})
+		p, err := New(Config{NetworkName: "testnet", CodeStorePath: root})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -452,7 +452,7 @@ func TestApplyDeployStoreFaultHalts(t *testing.T) {
 		}
 		t.Cleanup(func() { os.Chmod(dir, 0o755) })
 
-		if _, err := p.Apply(&mapState{}, chunkedDeployer(domain.InputContext{L1Sender: sender}, deployCall(raw, immutableMetadata))); err == nil {
+		if _, err := p.Apply(&mapState{}, chunkedDeployer(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: sender}, deployCall(raw, immutableMetadata))); err == nil {
 			t.Fatal("Apply: got nil error when the assembled tier cannot be written, want a halt")
 		}
 	})
@@ -485,7 +485,7 @@ func TestApplyUpgradeStatuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newTestPlugin(t)
 			state := upgradeState(id, oldCodeHash, tc.policyPresent, tc.policy, tc.ownerPresent, tc.owner)
-			ctx := domain.InputContext{L1Sender: sender}
+			ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: sender}
 			eff := applyDeployerInput(t, p, state, chunkedDeployer(ctx, upgradeCall(id, raw)))
 			if eff.Status != codec.StatusUnauthorized {
 				t.Fatalf("Status = %v, want StatusUnauthorized", eff.Status)
@@ -518,7 +518,7 @@ func TestApplyUpgradeSuccess(t *testing.T) {
 	contractPath := derive(id, []byte{0x01, 0x00})
 	state.values[contractPath] = []byte("contract state")
 
-	ctx := domain.InputContext{L1Sender: sender}
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: sender}
 	eff := applyDeployerInput(t, p, state, chunkedDeployer(ctx, upgradeCall(id, raw)))
 	if eff.Status != codec.StatusSuccess {
 		t.Fatalf("Status = %v, want StatusSuccess", eff.Status)
@@ -568,7 +568,7 @@ func TestApplyUpgradeSuccess(t *testing.T) {
 func TestApplyUpgradeHaltsOnStateReadError(t *testing.T) {
 	p := newTestPlugin(t)
 	state := &mapState{err: fmt.Errorf("boom")}
-	if _, err := p.Apply(state, chunkedDeployer(domain.InputContext{}, upgradeCall(types.Hash{1}, deployerRaw()))); err == nil {
+	if _, err := p.Apply(state, chunkedDeployer(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, upgradeCall(types.Hash{1}, deployerRaw()))); err == nil {
 		t.Fatal("Apply: got nil error when StateAccess.Read fails, want a halt")
 	}
 }
@@ -579,7 +579,7 @@ func TestApplyUpgradeHaltsOnMalformedCodeHashWidth(t *testing.T) {
 	state := &mapState{values: map[domain.Path][]byte{
 		derive(id, keyCodeHash): make([]byte, 31),
 	}}
-	if _, err := p.Apply(state, chunkedDeployer(domain.InputContext{}, upgradeCall(id, deployerRaw()))); err == nil {
+	if _, err := p.Apply(state, chunkedDeployer(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, upgradeCall(id, deployerRaw()))); err == nil {
 		t.Fatal("Apply: got nil error for a 31-byte keyCodeHash leaf, want a halt")
 	}
 }
@@ -596,7 +596,7 @@ func TestApplyUpgradeSucceedsWithMalformedPreCodeHashWidth(t *testing.T) {
 	state := upgradeState(id, oldCodeHash, true, []byte{policyOwnerUpgradeable}, true, owner[:])
 	state.values[derive(id, keyPreCodeHash)] = make([]byte, 31)
 
-	ctx := domain.InputContext{L1Sender: sender}
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: sender}
 	eff, err := p.Apply(state, chunkedDeployer(ctx, upgradeCall(id, raw)))
 	if err != nil {
 		t.Fatalf("Apply: got error %v, want nil", err)
@@ -631,7 +631,7 @@ func TestApplyTransferOwnershipRows(t *testing.T) {
 	t.Run("NoCodeHashLeafValidationFailed", func(t *testing.T) {
 		p := newTestPlugin(t)
 		state := &mapState{values: map[domain.Path][]byte{}}
-		eff, err := p.Apply(state, plainDeployer(domain.InputContext{}, transferCall(id, newOwnerAddr), 0))
+		eff, err := p.Apply(state, plainDeployer(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, transferCall(id, newOwnerAddr), 0))
 		if err != nil {
 			t.Fatalf("Apply: %v", err)
 		}
@@ -652,7 +652,7 @@ func TestApplyTransferOwnershipRows(t *testing.T) {
 		state := &mapState{values: map[domain.Path][]byte{
 			derive(id, keyCodeHash): codeHash[:],
 		}}
-		eff, err := p.Apply(state, plainDeployer(domain.InputContext{}, transferCall(id, newOwnerAddr), 0))
+		eff, err := p.Apply(state, plainDeployer(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, transferCall(id, newOwnerAddr), 0))
 		if err != nil {
 			t.Fatalf("Apply: %v", err)
 		}
@@ -672,7 +672,7 @@ func TestApplyTransferOwnershipRows(t *testing.T) {
 			derive(id, keyUpgradePolicy): {policyOwnerUpgradeable},
 			derive(id, keyOwner):         owner[:],
 		}}
-		ctx := domain.InputContext{L1Sender: types.Address{1, 2, 3}}
+		ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: types.Address{1, 2, 3}}
 		eff, err := p.Apply(state, plainDeployer(ctx, transferCall(id, newOwnerAddr), 0))
 		if err != nil {
 			t.Fatalf("Apply: %v", err)
@@ -704,7 +704,7 @@ func TestApplyTransferOwnershipRows(t *testing.T) {
 			derive(id, keyUpgradePolicy): {policyOwnerUpgradeable},
 			derive(id, keyOwner):         owner[:],
 		}}
-		ctx := domain.InputContext{L1Sender: types.Address{1, 2, 3}}
+		ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: types.Address{1, 2, 3}}
 		eff, err := p.Apply(state, plainDeployer(ctx, transferCall(id, types.Address{}), 0))
 		if err != nil {
 			t.Fatalf("Apply: %v", err)
@@ -727,7 +727,7 @@ func TestApplyTransferOwnershipRows(t *testing.T) {
 		state := &mapState{values: map[domain.Path][]byte{
 			derive(id, keyCodeHash): make([]byte, 31),
 		}}
-		if _, err := p.Apply(state, plainDeployer(domain.InputContext{}, transferCall(id, newOwnerAddr), 0)); err == nil {
+		if _, err := p.Apply(state, plainDeployer(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, transferCall(id, newOwnerAddr), 0)); err == nil {
 			t.Fatal("Apply: got nil error for a 31-byte keyCodeHash leaf, want a halt")
 		}
 	})
@@ -760,7 +760,7 @@ func TestApplyUpgradeWarmVsColdCodeStore(t *testing.T) {
 			}
 		}
 		state := upgradeState(id, oldCodeHash, true, []byte{policyOwnerUpgradeable}, true, owner[:])
-		ctx := domain.InputContext{L1Sender: sender}
+		ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: sender}
 		eff := applyDeployerInput(t, p, state, chunkedDeployer(ctx, upgradeCall(id, raw)))
 		return eff, state.reads
 	}

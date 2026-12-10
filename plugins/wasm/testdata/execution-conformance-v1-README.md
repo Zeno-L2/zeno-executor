@@ -85,6 +85,8 @@ Encoding rules:
 - `input`'s numeric/string fields that can legitimately be zero or empty for a kind that carries
   them (`plasma_limit`, `total_size`, `payload_hex`, `bytes`) are pointer
   types, so `omitempty` cannot be confused with a genuinely absent field.
+- A kind-8 `input` carries `chunks_hash`: the SHA3-256 over the SHA3-256 of each 15 360-byte
+  piece of the payload (`source_data_hex`), in order.
 - `deployer_call` renders a `WASM_DEPLOYER` call's `op`, `contract_id` and `metadata_hex`; with
   `module_wasm_hex` as the bytecode (empty when absent) it encodes to the call's payload.
 - `contract_effects_blob_hex` absent means the run returned no blob or a zero-length blob.

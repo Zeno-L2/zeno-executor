@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"log"
 	"net"
@@ -27,6 +26,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger/ledgertest"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery/recoverytest"
 	"github.com/Zeno-L2/zeno-executor/runtime"
 )
 
@@ -113,7 +113,7 @@ func validWorkerConfig(storagePath string) ipc.WorkerConfig {
 		NetworkName:       "test",
 		StoragePath:       storagePath,
 		MaxPendingBatches: 8,
-		RuntimeConfig:     codec.Phase1RuntimeConfig,
+		PillarName:        "dev1",
 	}
 }
 
@@ -230,6 +230,14 @@ func (f *fakeSupervisor) run() {
 			if err := ipc.WriteMessage(f.conn, reply); err != nil {
 				return
 			}
+		case ipc.RuntimeConfigRequest:
+			reply := ipc.RuntimeConfigs{After: codec.Phase1RuntimeConfig()}
+			if v.Height > 1 {
+				reply.Before = codec.Phase1RuntimeConfig()
+			}
+			if err := ipc.WriteMessage(f.conn, reply); err != nil {
+				return
+			}
 		case ipc.AnchorRequest:
 			if err := ipc.WriteMessage(f.conn, f.anchor()); err != nil {
 				return
@@ -253,7 +261,7 @@ func (f *fakeSupervisor) run() {
 			f.recovered = append(f.recovered, v.Commitment)
 			f.reports = append(f.reports, v)
 			f.mu.Unlock()
-		case ipc.Withdrawal, ipc.WithdrawalsEnd:
+		case ipc.Withdrawal, ipc.WithdrawalsEnd, ipc.Progress:
 			f.mu.Lock()
 			f.reports = append(f.reports, v)
 			f.mu.Unlock()
@@ -625,9 +633,9 @@ func TestStagedFrontierCommitsThreeBatches(t *testing.T) {
 	a.Close()
 	<-fake.done
 
-	records, err := recovery.ListBatchRecords(layout)
+	records, err := recoverytest.BatchRecords(layout)
 	if err != nil {
-		t.Fatalf("ListBatchRecords: %v", err)
+		t.Fatalf("BatchRecords: %v", err)
 	}
 	if len(records) != 3 {
 		t.Fatalf("%d batch records, want 3", len(records))
@@ -644,9 +652,20 @@ func TestStagedFrontierCommitsThreeBatches(t *testing.T) {
 	// WithdrawalsEnd{B}, before the next report.
 	var open *uint64
 	ends := 0
+	var progress []uint64
 	for i, m := range fake.reports {
 		switch v := m.(type) {
+		case ipc.Progress:
+			if open != nil {
+				t.Fatalf("frame %d: Progress %d inside batch %d's hand-off", i, v.InputIndex, *open)
+			}
+			progress = append(progress, v.InputIndex)
 		case ipc.Committed:
+			// The batch's last input reports, then the commit's snapshot
+			// write reports with the same input sequence.
+			if len(progress) < 2 || progress[len(progress)-1] != v.Commitment.LastInputSeq || progress[len(progress)-2] != v.Commitment.LastInputSeq {
+				t.Fatalf("frame %d: Committed %d with LastInputSeq %d, want the input's Progress then the snapshot write's, preceded by Progress %v", i, v.Commitment.BatchID, v.Commitment.LastInputSeq, progress)
+			}
 			if open != nil {
 				t.Fatalf("frame %d: Committed %d while batch %d has no WithdrawalsEnd", i, v.Commitment.BatchID, *open)
 			}
@@ -675,6 +694,22 @@ func TestStagedFrontierCommitsThreeBatches(t *testing.T) {
 	}
 	if ends < 3 {
 		t.Fatalf("%d WithdrawalsEnd frames, want at least 3", ends)
+	}
+	// Each commit repeats its last input's index for the snapshot write.
+	var inputs []uint64
+	for i, idx := range progress {
+		if i == 0 || idx != progress[i-1] {
+			inputs = append(inputs, idx)
+		}
+	}
+	progress = inputs
+	if len(progress) != 10 {
+		t.Fatalf("%d distinct Progress frames %v, want 10", len(progress), progress)
+	}
+	for i := 1; i < len(progress); i++ {
+		if progress[i] <= progress[i-1] {
+			t.Fatalf("Progress frames %v are not strictly ascending", progress)
+		}
 	}
 }
 
@@ -759,12 +794,13 @@ func TestEquivalence(t *testing.T) {
 	refCfg := runtime.Config{
 		DomainID:          cfg.DomainID,
 		ExecutorID:        cfg.ExecutorAddress.String(),
+		PillarName:        cfg.PillarName,
 		StoragePath:       refStorage,
 		STFSpecHash:       cfg.STFSpecHash,
-		RuntimeConfig:     cfg.RuntimeConfig,
 		ConfirmationDepth: cfg.ConfirmationDepth,
 		Momenta:           refSrc,
 		Assignments:       refSrc,
+		Configs:           ledgertest.Configs{New: codec.Phase1RuntimeConfig()},
 		Caps:              ledgertest.Caps{},
 		Anchors:           noAnchor{},
 		MaxPendingBatches: 1 << 30,
@@ -795,13 +831,13 @@ func TestEquivalence(t *testing.T) {
 		t.Fatalf("worker cursor = %+v, reference cursor = %+v", gotPos, wantPos)
 	}
 
-	gotRecords, err := recovery.ListBatchRecords(layout)
+	gotRecords, err := recoverytest.BatchRecords(layout)
 	if err != nil {
-		t.Fatalf("ListBatchRecords: %v", err)
+		t.Fatalf("BatchRecords: %v", err)
 	}
-	wantRecords, err := recovery.ListBatchRecords(refLayout)
+	wantRecords, err := recoverytest.BatchRecords(refLayout)
 	if err != nil {
-		t.Fatalf("ListBatchRecords: %v", err)
+		t.Fatalf("BatchRecords: %v", err)
 	}
 	if len(gotRecords) != 3 {
 		t.Fatalf("%d worker batch records, want 3", len(gotRecords))
@@ -827,35 +863,5 @@ func TestEquivalence(t *testing.T) {
 		if c.ExecutorID != (types.Address{0x42}) {
 			t.Fatalf("commitment %d ExecutorID = %v, want {0x42}", i, c.ExecutorID)
 		}
-	}
-}
-
-func TestRunUsesTheFrameRuntimeConfig(t *testing.T) {
-	storagePath := t.TempDir()
-	cfg := validWorkerConfig(storagePath)
-	cfg.RuntimeConfig.MaxCallPayload--
-	a, b := net.Pipe()
-	defer a.Close()
-	fake := newFake(t, b, cfg, nil, fixedFrontier(0))
-	fake.anchor = func() ipc.Message { return ipc.SourceError{Kind: ipc.SourceUnavailable, Message: "down"} }
-	go fake.run()
-
-	var seen codec.RuntimeConfig
-	status := run(context.Background(), a, func(c ipc.WorkerConfig) (domain.Domain, error) {
-		seen = c.RuntimeConfig
-		return payloadDomain{}, nil
-	})
-	if status != ipc.ExitTempFail {
-		t.Fatalf("status = %d, want %d", status, ipc.ExitTempFail)
-	}
-	if seen != cfg.RuntimeConfig {
-		t.Fatalf("plugin factory saw %+v, want the frame's %+v", seen, cfg.RuntimeConfig)
-	}
-	meta, err := os.ReadFile(recovery.ResolveLayout(storagePath, cfg.DomainID).Meta)
-	if err != nil {
-		t.Fatalf("ReadFile meta.json: %v", err)
-	}
-	if want := hex.EncodeToString(cfg.RuntimeConfig.Encode()); !strings.Contains(string(meta), want) {
-		t.Fatalf("meta.json = %s, want it to pin runtimeConfig %s", meta, want)
 	}
 }

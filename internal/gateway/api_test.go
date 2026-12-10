@@ -98,7 +98,7 @@ func TestChainInfo(t *testing.T) {
 	s2 := newFakeSettlement()
 	s2.height = 10
 	s2.accept(cs2[0], 20)
-	s2.record = &definition.DomainRecord{RuntimeKind: 7, StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig.Encode()}
+	s2.record = &definition.DomainRecord{RuntimeKind: 7, StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig().Encode()}
 	r2 := newTestChain(t, dir2, s2)
 	doPoll(t, r2)
 	srv2, _, _ := newTestServer(t, nil, r2.c)
@@ -271,6 +271,7 @@ func readRig(t *testing.T) (string, []codec.BatchCommitment, *fakeSettlement, *r
 	dir, cs := buildA(t)
 	s := newFakeSettlement()
 	s.height = 10
+	s.admitted = honestA()
 	r := newIndexedChain(t, dir, s)
 	srv, sink, _ := newTestServer(t, nil, r.c)
 	return dir, cs, s, r, srv, sink
@@ -1306,7 +1307,7 @@ func TestGetReceiptProof(t *testing.T) {
 	acceptFinal(s, cs, 4)
 	doPoll(t, r)
 
-	cfg := codec.Phase1RuntimeConfig
+	cfg := codec.Phase1RuntimeConfig()
 	withEvent, twoInputs := false, false
 	for k := range cs {
 		receipts, leaves, err := codec.DecodeReceiptSidecar(readFile(t, sidecarPath(dir, cs[k])))
@@ -1785,13 +1786,13 @@ func TestOutboxIndexDamage(t *testing.T) {
 }
 
 func TestBatchCaps(t *testing.T) {
-	if got := batchOutboxCap(codec.Phase1RuntimeConfig); got != 2112 {
+	if got := batchOutboxCap(codec.Phase1RuntimeConfig()); got != 2112 {
 		t.Fatalf("batchOutboxCap(Phase 1) = %d, want 2112", got)
 	}
-	if got := batchEventsCap(codec.Phase1RuntimeConfig); got != 4096 {
+	if got := batchEventsCap(codec.Phase1RuntimeConfig()); got != 4096 {
 		t.Fatalf("batchEventsCap(Phase 1) = %d, want 4096", got)
 	}
-	raised := codec.Phase1RuntimeConfig
+	raised := codec.Phase1RuntimeConfig()
 	raised.MaxOutboxPerExecution = 33
 	raised.MaxEventsPerExecution = 65
 	if got := batchOutboxCap(raised); got != 2176 {

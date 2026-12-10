@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 )
 
 // InputKind is the input type ordinal. Ordinals are fixed and MUST NOT
@@ -63,12 +65,14 @@ func (BuyStorageArgs) Kind() InputKind { return BuyStorage }
 
 // ChunkedInputFinalizeArgs is the input_kind = 8 tail, which Settlement
 // copies from the chunked-input record the finalize consumed. The
-// payload is committed by PayloadHash, not inlined.
+// payload is committed by PayloadHash, not inlined. The tail ends with
+// ChunksHash, the SHA3-256 of the concatenated chunk hashes.
 type ChunkedInputFinalizeArgs struct {
 	TargetContract types.Hash
 	PlasmaLimit    uint64
 	PayloadHash    types.Hash
 	TotalSize      uint64
+	ChunksHash     types.Hash
 }
 
 // Kind returns ChunkedInputFinalize.
@@ -127,6 +131,7 @@ func (in Input) Encode(cfg RuntimeConfig) ([]byte, error) {
 		w.u64(args.PlasmaLimit)
 		w.hash(args.PayloadHash)
 		w.u64(args.TotalSize)
+		w.hash(args.ChunksHash)
 	default:
 		return nil, fmt.Errorf("codec: encode input: %w", ErrInvalidKind)
 	}
@@ -218,10 +223,14 @@ func DecodeInput(b []byte, cfg RuntimeConfig) (Input, error) {
 		if err != nil {
 			return in, fmt.Errorf("codec: decode input: %w", err)
 		}
+		chunksHash, err := r.hash()
+		if err != nil {
+			return in, fmt.Errorf("codec: decode input: %w", err)
+		}
 		if totalSize > uint64(cfg.MaxChunkedPayload) {
 			return in, fmt.Errorf("codec: decode input: %w", ErrLimitExceeded)
 		}
-		in.Args = ChunkedInputFinalizeArgs{TargetContract: target, PlasmaLimit: plasmaLimit, PayloadHash: payloadHash, TotalSize: totalSize}
+		in.Args = ChunkedInputFinalizeArgs{TargetContract: target, PlasmaLimit: plasmaLimit, PayloadHash: payloadHash, TotalSize: totalSize, ChunksHash: chunksHash}
 	default:
 		return in, fmt.Errorf("codec: decode input: %w", ErrInvalidKind)
 	}
@@ -249,4 +258,19 @@ func CanonicalInput(payload []byte, cfg RuntimeConfig) ([]byte, error) {
 		return nil, err
 	}
 	return payload, nil
+}
+
+// PayloadChunksHash returns the chunks_hash of a chunked input whose
+// payload is payload: SHA3-256 over the concatenated SHA3-256 of each
+// constants.MaxChunkData piece of payload, in order. The last piece
+// holds the rest. It is the value Settlement stores from valid chunk
+// sends.
+func PayloadChunksHash(payload []byte) types.Hash {
+	var hashes []byte
+	for rest := payload; len(rest) > 0; {
+		n := min(len(rest), int(constants.MaxChunkData))
+		hashes = append(hashes, crypto.Hash(rest[:n])...)
+		rest = rest[n:]
+	}
+	return hashOf(crypto.Hash(hashes))
 }

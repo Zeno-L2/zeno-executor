@@ -152,6 +152,16 @@ func TestViewDetectsTampering(t *testing.T) {
 	}
 }
 
+func TestOutboxProcessedFlagIsProven(t *testing.T) {
+	fx, srv, v := viewAtRead(t, 10)
+	srv.TamperProof(func(p *znndtest.Proof) { p.Value = nil })
+	_, err := v.OutboxProcessed(fx.ProcessedOutboxID)
+	mustHalt(t, "processed flag cleared", err)
+	srv.TamperProof(func(p *znndtest.Proof) { p.Value = []byte{0x01} })
+	_, err = v.OutboxProcessed(fx.UnprocessedOutboxID)
+	mustHalt(t, "unprocessed flag set", err)
+}
+
 func TestViewPlainErrors(t *testing.T) {
 	fx, srv, r := newReader(t, 10)
 	v, err := r.At(fx.ReadHeight)
@@ -667,4 +677,58 @@ func TestParentView(t *testing.T) {
 			t.Fatalf("error %q lacks %q", err, "changed during the read")
 		}
 	})
+}
+
+// TestViewProofHaltWhileTheMomentumChanged covers a proof read that
+// fails against a header the node has since replaced: the node serves a
+// different momentum at the view's height by the time the proof is
+// read, so the failure is endpoint skew, not a consistency fault.
+func TestViewProofHaltWhileTheMomentumChanged(t *testing.T) {
+	skew := func(t *testing.T) (*znndtest.Fixture, *Reader) {
+		t.Helper()
+		fx, srv, r := newReader(t, 10)
+		other := fx.DetailedMomentum(t, fx.ReadHeight)
+		other.Momentum.StateRoot = types.Hash{0x06}
+		other.Momentum.Hash = other.Momentum.ComputeHash()
+		srv.TamperProof(func(p *znndtest.Proof) {
+			srv.SetMomentum(other)
+			p.Root = other.Momentum.StateRoot
+		})
+		return fx, r
+	}
+	wantChanged := func(t *testing.T, err error) {
+		t.Helper()
+		mustPlain(t, "momentum changed", err)
+		if !strings.Contains(err.Error(), "changed during the read") {
+			t.Fatalf("error %q lacks %q", err, "changed during the read")
+		}
+	}
+
+	t.Run("a view read", func(t *testing.T) {
+		fx, r := skew(t)
+		v, err := r.At(fx.ReadHeight)
+		if err != nil {
+			t.Fatalf("At: %v", err)
+		}
+		_, _, err = v.DomainRecord(fx.DomainID)
+		wantChanged(t, err)
+	})
+
+	t.Run("the anchor source", func(t *testing.T) {
+		fx, r := skew(t)
+		_, err := NewAnchorSource(r, 10).Domain(fx.DomainID)
+		wantChanged(t, err)
+	})
+}
+
+func TestAtBeforeStateRootSpork(t *testing.T) {
+	fx := znndtest.Load(t)
+	_, r := newAssignmentReader(t, fx)
+	_, err := r.At(fx.Assignment.PreStateRootEmptyHeight)
+	if !errors.Is(err, ErrNoStateRoot) || !strings.Contains(err.Error(), "StateRootSpork is not active") {
+		t.Fatalf("At before the spork = %v; want ErrNoStateRoot naming the spork", err)
+	}
+	if _, err := r.At(fx.ReadHeight); err != nil {
+		t.Fatalf("At(ReadHeight) = %v; want no error", err)
+	}
 }

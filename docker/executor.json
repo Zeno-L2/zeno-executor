@@ -3,6 +3,7 @@
   "networkName": "devnet",
   "pillarName": "dev1",
   "znndEndpoint": "http://znnd:35997",
+  "allowPlaintextZnndEndpoint": true,
   "confirmationDepth": 10,
   "storagePath": "/var/lib/executor",
   "submissionKeySource": { "kind": "FILE", "path": "/run/secrets/executor_key" },

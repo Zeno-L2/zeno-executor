@@ -12,6 +12,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/trie"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -22,10 +23,11 @@ import (
 // --- fakes ---
 
 // fakeStep is one input's scripted DecodeInput/Apply outcome: an error from either call, the
-// paths Apply should read against the accessor (to produce witnesses), and the Effects Apply
-// returns.
+// paths Apply should Len and then read against the accessor (to produce witnesses), and the
+// Effects Apply returns.
 type fakeStep struct {
 	decodeErr error
+	lens      []trie.Path
 	reads     []trie.Path
 	applyErr  error
 	effects   domain.Effects
@@ -37,6 +39,8 @@ type fakeDomain struct {
 	steps []fakeStep
 	idx   int
 	accs  []domain.StateAccess
+	// log, when set, receives "apply i" for the step each Apply runs.
+	log *[]string
 }
 
 func (d *fakeDomain) Genesis() domain.StateInit { return domain.StateInit{} }
@@ -52,7 +56,15 @@ func (d *fakeDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domai
 func (d *fakeDomain) Apply(acc domain.StateAccess, in domain.Input) (domain.Effects, error) {
 	d.accs = append(d.accs, acc)
 	s := d.steps[d.idx]
+	if d.log != nil {
+		*d.log = append(*d.log, fmt.Sprintf("apply %d", d.idx))
+	}
 	d.idx++
+	for _, p := range s.lens {
+		if _, _, err := acc.Len(p); err != nil {
+			panic(err)
+		}
+	}
 	for _, p := range s.reads {
 		if _, _, err := acc.Read(p); err != nil {
 			panic(err)
@@ -95,16 +107,24 @@ func (s *fakeInputSource) Next() (ledger.Input, bool, error) {
 type fakeBundleStore struct {
 	m        map[types.Hash][]byte
 	flipByte bool
+	// putErr and getErr, when set, are returned by Put and Get.
+	putErr, getErr error
 }
 
 func newFakeBundleStore() *fakeBundleStore { return &fakeBundleStore{m: map[types.Hash][]byte{}} }
 
 func (s *fakeBundleStore) Put(daHash types.Hash, bundle []byte) error {
+	if s.putErr != nil {
+		return s.putErr
+	}
 	s.m[daHash] = append([]byte(nil), bundle...)
 	return nil
 }
 
 func (s *fakeBundleStore) Get(daHash types.Hash) ([]byte, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
 	b, ok := s.m[daHash]
 	if !ok {
 		return nil, fmt.Errorf("fakeBundleStore: no bundle for %x", daHash)
@@ -150,15 +170,14 @@ func openTestStore(t *testing.T) *state.Store {
 func testConfig(t *testing.T, dom domain.Domain, inputs InputSource, bundles BundleStore) Config {
 	t.Helper()
 	return Config{
-		RuntimeConfig: codec.Phase1RuntimeConfig,
-		DomainID:      7,
-		ExecutorID:    types.Address{9},
-		Domain:        dom,
-		Store:         openTestStore(t),
-		Inputs:        inputs,
-		Bundles:       bundles,
-		Receipts:      newFakeReceiptStore(),
-		FirstBatchID:  100,
+		DomainID:     7,
+		ExecutorID:   types.Address{9},
+		Domain:       dom,
+		Store:        openTestStore(t),
+		Inputs:       inputs,
+		Bundles:      bundles,
+		Receipts:     newFakeReceiptStore(),
+		FirstBatchID: 100,
 	}
 }
 
@@ -196,7 +215,7 @@ func callPayload(t *testing.T, src, target types.Hash, asset codec.AssetID, amou
 		SourceAccountBlockHash: src,
 		Args:                   codec.CallL2Args{TargetContract: target, PlasmaLimit: 0, DepositAsset: asset, DepositAmount: amount},
 	}
-	b, err := in.Encode(codec.Phase1RuntimeConfig)
+	b, err := in.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("encode input: %v", err)
 	}
@@ -234,7 +253,7 @@ func allCaps(v codec.U256) capFunc {
 
 // ledgerInput's cap is 2^255 for every asset, the cap the driver tests were written against.
 func ledgerInput(idx uint64, payload []byte) ledger.Input {
-	return ledger.Input{Ctx: domain.InputContext{GlobalInputIndex: idx, Caps: allCaps(codec.U256{0x80})}, Payload: payload}
+	return ledger.Input{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: idx, Caps: allCaps(codec.U256{0x80})}, Payload: payload}
 }
 
 // withdrawalEffects is a SUCCESS Effects carrying one contract-emitted L1Withdrawal.
@@ -335,6 +354,14 @@ func TestDriverReplayDeterminism(t *testing.T) {
 // its receipt store.
 func twoInputDriver(t *testing.T) (*Driver, *fakeReceiptStore) {
 	t.Helper()
+	d, _, rs := twoInputDriverStores(t)
+	return d, rs
+}
+
+// twoInputDriverStores is twoInputDriver and also returns the
+// bundle store.
+func twoInputDriverStores(t *testing.T) (*Driver, *fakeBundleStore, *fakeReceiptStore) {
+	t.Helper()
 	contractID := hashN(2)
 	src := hashN(1)
 	inputs := []ledger.Input{
@@ -345,13 +372,14 @@ func twoInputDriver(t *testing.T) (*Driver, *fakeReceiptStore) {
 		{effects: withdrawalEffects(contractID, 0, assetN(1), u256N(10))},
 		{effects: withdrawalEffects(contractID, 1, assetN(1), u256N(20))},
 	}}
-	cfg := testConfig(t, dom, &fakeInputSource{inputs: inputs}, newFakeBundleStore())
+	bundles := newFakeBundleStore()
+	cfg := testConfig(t, dom, &fakeInputSource{inputs: inputs}, bundles)
 	rs := cfg.Receipts.(*fakeReceiptStore)
 	d, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	return d, rs
+	return d, bundles, rs
 }
 
 func TestDriverWritesReceiptSidecar(t *testing.T) {
@@ -387,14 +415,42 @@ func TestDriverReceiptStoreError(t *testing.T) {
 	boom := errors.New("receipt disk full")
 	rs.err = boom
 	got, ok, err := d.NextBatch()
-	if !errors.Is(err, boom) {
-		t.Fatalf("NextBatch err = %v, want it to wrap %v", err, boom)
+	if !errors.Is(err, boom) || !errors.Is(err, ErrStore) {
+		t.Fatalf("NextBatch err = %v, want it to wrap %v and ErrStore", err, boom)
 	}
 	if ok {
 		t.Fatalf("NextBatch ok = true on a receipt store error")
 	}
 	if !reflect.DeepEqual(got, Batch{}) {
 		t.Fatalf("NextBatch returned a non-zero Batch on error")
+	}
+}
+
+func TestDriverStoreErrorsAreErrStore(t *testing.T) {
+	boom := errors.New("disk fault")
+	cases := []struct {
+		name   string
+		inject func(b *fakeBundleStore, r *fakeReceiptStore)
+	}{
+		{"bundle put", func(b *fakeBundleStore, _ *fakeReceiptStore) { b.putErr = boom }},
+		{"bundle get", func(b *fakeBundleStore, _ *fakeReceiptStore) { b.getErr = boom }},
+		{"receipt put", func(_ *fakeBundleStore, r *fakeReceiptStore) { r.err = boom }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, bundles, rs := twoInputDriverStores(t)
+			tc.inject(bundles, rs)
+			got, ok, err := d.NextBatch()
+			if ok || !reflect.DeepEqual(got, Batch{}) {
+				t.Fatalf("NextBatch = %+v, ok=%v, want a zero batch and ok == false", got, ok)
+			}
+			if !errors.Is(err, ErrStore) || !errors.Is(err, boom) {
+				t.Fatalf("err = %v, want it to wrap ErrStore and %v", err, boom)
+			}
+			if errors.Is(err, ErrDAHashMismatch) {
+				t.Fatalf("err = %v, must not wrap ErrDAHashMismatch", err)
+			}
+		})
 	}
 }
 
@@ -423,8 +479,8 @@ func TestDriverDAHashRoundTripMismatch(t *testing.T) {
 	}
 
 	got, ok, err := d.NextBatch()
-	if !errors.Is(err, ErrDAHashMismatch) {
-		t.Fatalf("err = %v, want ErrDAHashMismatch", err)
+	if !errors.Is(err, ErrDAHashMismatch) || errors.Is(err, ErrStore) {
+		t.Fatalf("err = %v, want ErrDAHashMismatch and not ErrStore", err)
 	}
 	if ok {
 		t.Fatalf("ok = true, want false")
@@ -894,14 +950,14 @@ func TestDriverReceiptFields(t *testing.T) {
 			t.Fatalf("AbortCode = %d, want 7", rec.AbortCode)
 		}
 
-		decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+		decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("DecodeBundle: %v", err)
 		}
 		if len(decoded) != 1 {
 			t.Fatalf("len(decoded) = %d, want 1", len(decoded))
 		}
-		er, err := codec.DecodeExecutionResult(decoded[0].ExecutionResult, codec.Phase1RuntimeConfig)
+		er, err := codec.DecodeExecutionResult(decoded[0].ExecutionResult, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("DecodeExecutionResult: %v", err)
 		}
@@ -976,7 +1032,7 @@ func TestDriverReceiptFields(t *testing.T) {
 			t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
 		}
 		rec := got.Receipts[0]
-		wantSD, err := codec.StateDiffHash([]codec.StateDiffEntry{{Key: diff[0].Path, Value: diff[0].Value}}, codec.Phase1RuntimeConfig)
+		wantSD, err := codec.StateDiffHash([]codec.StateDiffEntry{{Key: diff[0].Path, Value: diff[0].Value}}, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("StateDiffHash: %v", err)
 		}
@@ -991,7 +1047,7 @@ func TestDriverReceiptFields(t *testing.T) {
 		// diff[0].Path is written but never read (the fake's step has
 		// no reads), so its witness must still carry a pre-state proof
 		// for it.
-		decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+		decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("DecodeBundle: %v", err)
 		}
@@ -1093,7 +1149,7 @@ func TestDriverUnknownKind(t *testing.T) {
 		t.Fatalf("InputHash = %x, want %x", rec.InputHash, wantHash)
 	}
 
-	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -1109,7 +1165,7 @@ func TestDriverBundlesChunkedPayload(t *testing.T) {
 	payload := bytes.Repeat([]byte{0x5}, 4096)
 	raw, err := codec.Input{SourceAccountBlockHash: hashN(1), Args: codec.ChunkedInputFinalizeArgs{
 		TargetContract: hashN(2), PlasmaLimit: 100, PayloadHash: hashN(3), TotalSize: uint64(len(payload)),
-	}}.Encode(codec.Phase1RuntimeConfig)
+	}}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("encode input: %v", err)
 	}
@@ -1124,7 +1180,7 @@ func TestDriverBundlesChunkedPayload(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
 	}
-	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -1409,6 +1465,147 @@ func TestDriverReleasesAccessor(t *testing.T) {
 	})
 }
 
+// --- witness forms ---
+
+func TestDriverWitnessForms(t *testing.T) {
+	contractID := hashN(2)
+	src := hashN(1)
+	p1, p2, p3, p4, p5 := pathN(1), pathN(2), pathN(3), pathN(4), pathN(5)
+	v1 := bytes.Repeat([]byte{0x01}, 16384)
+	v3 := bytes.Repeat([]byte{0x03}, 16384)
+
+	eff := domain.Effects{
+		Status:     codec.StatusSuccess,
+		ContractID: contractID,
+		CodeHash:   hashN(3),
+		StateDiff: []domain.StateDiffEntry{
+			{Path: p3, Value: []byte("new")},
+			{Path: p5, Value: []byte("new")},
+		},
+	}
+	inputs := []ledger.Input{ledgerInput(0, callPayload(t, src, contractID, codec.AssetID{}, codec.U256{}))}
+	dom := &fakeDomain{steps: []fakeStep{{lens: []trie.Path{p1}, reads: []trie.Path{p2, p4}, effects: eff}}}
+	cfg := testConfig(t, dom, &fakeInputSource{inputs: inputs}, newFakeBundleStore())
+	if _, err := cfg.Store.Apply([]domain.StateDiffEntry{{Path: p1, Value: v1}, {Path: p2, Value: []byte("v")}, {Path: p3, Value: v3}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	proofs := map[trie.Path][]byte{}
+	for _, p := range []trie.Path{p1, p2, p3, p4, p5} {
+		_, _, proof, err := cfg.Store.Prove(p)
+		if err != nil {
+			t.Fatalf("Prove: %v", err)
+		}
+		proofs[p] = proof
+	}
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, ok, err := d.NextBatch()
+	if err != nil || !ok {
+		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+	}
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
+	if err != nil || len(decoded) != 1 {
+		t.Fatalf("DecodeBundle: %v, %d records", err, len(decoded))
+	}
+
+	want := []codec.WitnessEntry{
+		{DerivedKey: p1, Form: codec.WitnessLengthAndHash, ValueLen: 16384, ValueHash: types.NewHash(v1)},
+		{DerivedKey: p2, Form: codec.WitnessValue, Value: []byte("v")},
+		{DerivedKey: p3, Form: codec.WitnessLengthAndHash, ValueLen: 16384, ValueHash: types.NewHash(v3)},
+		{DerivedKey: p4, Form: codec.WitnessAbsent},
+		{DerivedKey: p5, Form: codec.WitnessAbsent},
+	}
+	ws := decoded[0].Witnesses
+	if len(ws) != len(want) {
+		t.Fatalf("got %d witnesses, want %d", len(ws), len(want))
+	}
+	for i, w := range want {
+		g := ws[i]
+		if g.DerivedKey != w.DerivedKey || g.Form != w.Form || !bytes.Equal(g.Value, w.Value) ||
+			(g.Value == nil) != (w.Value == nil) || g.ValueLen != w.ValueLen || g.ValueHash != w.ValueHash {
+			t.Errorf("witness %d: got form %d len %d hash %x value %x, want form %d len %d hash %x value %x",
+				i, g.Form, g.ValueLen, g.ValueHash, g.Value, w.Form, w.ValueLen, w.ValueHash, w.Value)
+		}
+		if !bytes.Equal(g.Proof, proofs[w.DerivedKey]) {
+			t.Errorf("witness %d: proof is not the pre-state proof of %x", i, w.DerivedKey)
+		}
+	}
+}
+
+func TestDriverWitnessFormsOfWrittenAndEmptyKeys(t *testing.T) {
+	contractID := hashN(2)
+	src := hashN(1)
+	rw, wOnly, del, delRead, empty, emptyRead, absentDel := pathN(11), pathN(12), pathN(13), pathN(14), pathN(15), pathN(16), pathN(17)
+
+	eff := domain.Effects{
+		Status:     codec.StatusSuccess,
+		ContractID: contractID,
+		CodeHash:   hashN(3),
+		StateDiff: []domain.StateDiffEntry{
+			{Path: rw, Value: []byte("new")},
+			{Path: wOnly, Value: []byte("new")},
+			{Path: del, Value: nil},
+			{Path: delRead, Value: nil},
+			{Path: absentDel, Value: nil},
+		},
+	}
+	inputs := []ledger.Input{ledgerInput(0, callPayload(t, src, contractID, codec.AssetID{}, codec.U256{}))}
+	// rw is read twice, delRead and emptyRead are read, empty is only length-checked.
+	dom := &fakeDomain{steps: []fakeStep{{
+		lens:    []trie.Path{empty},
+		reads:   []trie.Path{rw, rw, delRead, emptyRead},
+		effects: eff,
+	}}}
+	cfg := testConfig(t, dom, &fakeInputSource{inputs: inputs}, newFakeBundleStore())
+	seed := []domain.StateDiffEntry{
+		{Path: rw, Value: []byte("old")}, {Path: wOnly, Value: []byte("old")},
+		{Path: del, Value: []byte("gone")}, {Path: delRead, Value: []byte("gone")},
+		{Path: empty, Value: []byte{}}, {Path: emptyRead, Value: []byte{}},
+	}
+	if _, err := cfg.Store.Apply(seed); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, ok, err := d.NextBatch()
+	if err != nil || !ok {
+		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+	}
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
+	if err != nil || len(decoded) != 1 {
+		t.Fatalf("DecodeBundle: %v, %d records", err, len(decoded))
+	}
+
+	want := map[trie.Path]codec.WitnessEntry{
+		rw:        {Form: codec.WitnessValue, Value: []byte("old")},
+		wOnly:     {Form: codec.WitnessLengthAndHash, ValueLen: 3, ValueHash: types.NewHash([]byte("old"))},
+		del:       {Form: codec.WitnessLengthAndHash, ValueLen: 4, ValueHash: types.NewHash([]byte("gone"))},
+		delRead:   {Form: codec.WitnessValue, Value: []byte("gone")},
+		empty:     {Form: codec.WitnessLengthAndHash, ValueLen: 0, ValueHash: types.NewHash(nil)},
+		emptyRead: {Form: codec.WitnessValue, Value: []byte{}},
+		absentDel: {Form: codec.WitnessAbsent},
+	}
+	ws := decoded[0].Witnesses
+	if len(ws) != len(want) {
+		t.Fatalf("got %d witnesses, want %d", len(ws), len(want))
+	}
+	for _, g := range ws {
+		w, ok := want[g.DerivedKey]
+		if !ok {
+			t.Fatalf("unexpected witness for %x", g.DerivedKey)
+		}
+		if g.Form != w.Form || !bytes.Equal(g.Value, w.Value) || (g.Value == nil) != (w.Value == nil) ||
+			g.ValueLen != w.ValueLen || g.ValueHash != w.ValueHash {
+			t.Errorf("witness %x: got form %d len %d hash %x value %x, want form %d len %d hash %x value %x",
+				g.DerivedKey, g.Form, g.ValueLen, g.ValueHash, g.Value, w.Form, w.ValueLen, w.ValueHash, w.Value)
+		}
+	}
+}
+
 // --- withdrawal caps ---
 
 func TestDriverHighestPerInputCap(t *testing.T) {
@@ -1581,5 +1778,523 @@ func TestDriverWritesSidecarAfterBundle(t *testing.T) {
 	}
 	if rs.puts != 1 {
 		t.Fatalf("receipt puts = %d, want 1", rs.puts)
+	}
+}
+
+// wantApplyProgress is the log of n inputs, each applied and then
+// reported, in input order.
+func wantApplyProgress(n int) []string {
+	var out []string
+	for i := 0; i < n; i++ {
+		out = append(out, fmt.Sprintf("apply %d", i), fmt.Sprintf("progress %d", i))
+	}
+	return out
+}
+
+func TestDriverReportsEachExecutedInput(t *testing.T) {
+	record := func(log *[]string) func(uint64) {
+		return func(i uint64) { *log = append(*log, fmt.Sprintf("progress %d", i)) }
+	}
+
+	t.Run("two batches", func(t *testing.T) {
+		f := newAligned(t, seq(0, 64)...)
+		var log []string
+		f.dom.log = &log
+		f.cfg.OnApplied = record(&log)
+		d, err := New(f.cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for i, n := range []int{MaxBatchInputs, 1} {
+			b, ok, err := d.NextBatch()
+			if err != nil || !ok || len(b.Receipts) != n {
+				t.Fatalf("batch %d: ok=%v err=%v receipts=%d, want %d", i, ok, err, len(b.Receipts), n)
+			}
+		}
+		if want := wantApplyProgress(65); !reflect.DeepEqual(log, want) {
+			t.Fatalf("log = %v, want %v", log, want)
+		}
+	})
+
+	t.Run("cap close and carry", func(t *testing.T) {
+		cap := new(big.Int).Lsh(big.NewInt(1), 255)
+		contractID, src, asset := hashN(2), hashN(1), assetN(1)
+		inputs := []ledger.Input{
+			ledgerInput(0, callPayload(t, src, contractID, codec.AssetID{}, codec.U256{})),
+			ledgerInput(1, callPayload(t, src, contractID, codec.AssetID{}, codec.U256{})),
+		}
+		dom := &fakeDomain{steps: []fakeStep{
+			{effects: withdrawalEffects(contractID, 0, asset, u256Big(new(big.Int).Sub(cap, big.NewInt(100))))},
+			{effects: withdrawalEffects(contractID, 1, asset, u256N(200))},
+		}}
+		var log []string
+		dom.log = &log
+		cfg := testConfig(t, dom, &fakeInputSource{inputs: inputs}, newFakeBundleStore())
+		cfg.OnApplied = record(&log)
+		d, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for i := 0; i < 2; i++ {
+			if b, ok, err := d.NextBatch(); err != nil || !ok || len(b.Receipts) != 1 {
+				t.Fatalf("batch %d: ok=%v err=%v", i, ok, err)
+			}
+		}
+		if want := wantApplyProgress(2); !reflect.DeepEqual(log, want) {
+			t.Fatalf("log = %v, want %v", log, want)
+		}
+	})
+
+	t.Run("aligned batch", func(t *testing.T) {
+		f := newAligned(t, 0, 1, 2)
+		var log []string
+		f.dom.log = &log
+		f.cfg.OnApplied = record(&log)
+		d, err := New(f.cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, ok, err := d.NextBatchTo(2); err != nil || !ok {
+			t.Fatalf("NextBatchTo: ok=%v err=%v", ok, err)
+		}
+		if want := wantApplyProgress(3); !reflect.DeepEqual(log, want) {
+			t.Fatalf("log = %v, want %v", log, want)
+		}
+	})
+}
+
+// --- check-byte close and carry ---
+
+// checkBytesDriver returns a driver over three inputs that each lens
+// the 16384-byte key pathN(0x80) and read an absent key, so each
+// record carries one form 2 witness and one kind 2 absence proof that
+// ends at the 16384-byte leaf.
+func checkBytesDriver(t *testing.T) *Driver {
+	t.Helper()
+	contractID := hashN(2)
+	src := hashN(1)
+	var inputs []ledger.Input
+	var steps []fakeStep
+	for i := 0; i < 3; i++ {
+		inputs = append(inputs, ledgerInput(uint64(i), callPayload(t, src, contractID, codec.AssetID{}, codec.U256{})))
+		steps = append(steps, fakeStep{
+			lens:    []trie.Path{pathN(0x80)},
+			reads:   []trie.Path{pathN(byte(0x10 + i))},
+			effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contractID},
+		})
+	}
+	cfg := testConfig(t, &fakeDomain{steps: steps}, &fakeInputSource{inputs: inputs}, newFakeBundleStore())
+	if _, err := cfg.Store.Apply([]domain.StateDiffEntry{{Path: pathN(0x80), Value: bytes.Repeat([]byte{0x80}, 16384)}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return d
+}
+
+func TestDriverCheckBytesCloseAndCarry(t *testing.T) {
+	ref, ok, err := checkBytesDriver(t).NextBatch()
+	if err != nil || !ok {
+		t.Fatalf("reference NextBatch: ok=%v err=%v", ok, err)
+	}
+	recs, err := codec.DecodeBundle(ref.Bundle, codec.Phase1RuntimeConfig())
+	if err != nil || len(recs) != 3 {
+		t.Fatalf("reference DecodeBundle: %v, %d records", err, len(recs))
+	}
+	var c [3]uint64
+	for i, rec := range recs {
+		rec.ExecutionResult = nil
+		c[i] = checkBytes(rec, codec.Phase1RuntimeConfig())
+		if want := codec.BundleRecordSize(rec) + 32768 + 16384 + 16384; c[i] != want {
+			t.Fatalf("record %d: checkBytes = %d, want %d", i, c[i], want)
+		}
+	}
+
+	// next returns the next batch's input count and first input seq.
+	next := func(t *testing.T, d *Driver) (int, uint64) {
+		t.Helper()
+		b, ok, err := d.NextBatch()
+		if err != nil || !ok {
+			t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+		}
+		return len(b.Receipts), b.Commitment.FirstInputSeq
+	}
+
+	t.Run("closes before the input that passes the budget", func(t *testing.T) {
+		d := checkBytesDriver(t)
+		d.maxCheckBytes = c[0] + c[1]
+		if n, first := next(t, d); n != 2 || first != 0 {
+			t.Fatalf("batch 1: %d inputs from %d, want 2 from 0", n, first)
+		}
+		if n, first := next(t, d); n != 1 || first != 2 {
+			t.Fatalf("batch 2: %d inputs from %d, want 1 from 2", n, first)
+		}
+	})
+
+	t.Run("one byte under", func(t *testing.T) {
+		d := checkBytesDriver(t)
+		d.maxCheckBytes = c[0] + c[1] - 1
+		for i := uint64(0); i < 3; i++ {
+			if n, first := next(t, d); n != 1 || first != i {
+				t.Fatalf("batch %d: %d inputs from %d, want 1 from %d", i+1, n, first, i)
+			}
+		}
+	})
+
+	t.Run("a lone input over the budget forms its own batch", func(t *testing.T) {
+		d := checkBytesDriver(t)
+		d.maxCheckBytes = 1
+		for i := uint64(0); i < 3; i++ {
+			if n, first := next(t, d); n != 1 || first != i {
+				t.Fatalf("batch %d: %d inputs from %d, want 1 from %d", i+1, n, first, i)
+			}
+		}
+		if b, ok, err := d.NextBatch(); ok || err != nil || len(b.Receipts) != 0 {
+			t.Fatalf("drained NextBatch = ok=%v err=%v, want (Batch{}, false, nil)", ok, err)
+		}
+	})
+}
+
+// burnMsg is one L1Burn outbox message from src.
+func burnMsg(src types.Hash, idx uint64, outbox uint32, asset codec.AssetID, amount codec.U256) codec.OutboxMessage {
+	return codec.OutboxMessage{SourceContract: src, InputIndex: idx, OutboxIndex: outbox, Target: codec.L1Burn{Asset: asset, Amount: amount}}
+}
+
+// burnEffects is a SUCCESS Effects from contractID around msgs.
+func burnEffects(contractID types.Hash, msgs ...codec.OutboxMessage) domain.Effects {
+	return domain.Effects{Status: codec.StatusSuccess, ContractID: contractID, OutboxMessages: msgs}
+}
+
+// burnDriver returns a driver over one input per effects, each input
+// carrying caps when it is not nil.
+func burnDriver(t *testing.T, caps capFunc, effects ...domain.Effects) *Driver {
+	t.Helper()
+	src, contractID := hashN(1), hashN(2)
+	inputs := make([]ledger.Input, len(effects))
+	steps := make([]fakeStep, len(effects))
+	for i, e := range effects {
+		inputs[i] = ledgerInput(uint64(i), callPayload(t, src, contractID, codec.AssetID{}, codec.U256{}))
+		if caps != nil {
+			inputs[i].Ctx.Caps = caps
+		}
+		steps[i] = fakeStep{effects: e}
+	}
+	d, err := New(testConfig(t, &fakeDomain{steps: steps}, &fakeInputSource{inputs: inputs}, newFakeBundleStore()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return d
+}
+
+func TestDriverCountsBurns(t *testing.T) {
+	contractID := hashN(2)
+	asset := assetN(1)
+
+	debitEffects := func() domain.Effects {
+		e := withdrawalEffects(contractID, 0, asset, u256N(5))
+		e.OutboxMessages = append(e.OutboxMessages, burnMsg(contractID, 0, 1, asset, u256N(7)))
+		return e
+	}
+
+	t.Run("debit", func(t *testing.T) {
+		b, ok, err := burnDriver(t, nil, debitEffects()).NextBatch()
+		if err != nil || !ok {
+			t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+		}
+		sum := b.Commitment.AssetFlowSummary
+		if len(sum) != 1 || sum[0].Asset != asset || sum[0].WithdrawalDebit != u256N(12) {
+			t.Fatalf("AssetFlowSummary = %+v, want one entry for asset 1 with WithdrawalDebit 12", sum)
+		}
+	})
+
+	t.Run("the cap closes the batch", func(t *testing.T) {
+		d := burnDriver(t, allCaps(u256N(10)),
+			burnEffects(contractID, burnMsg(contractID, 0, 0, asset, u256N(6))),
+			burnEffects(contractID, burnMsg(contractID, 1, 0, asset, u256N(6))))
+		for i := 0; i < 2; i++ {
+			b, ok, err := d.NextBatch()
+			if err != nil || !ok || len(b.Receipts) != 1 {
+				t.Fatalf("batch %d: ok=%v err=%v receipts=%d, want one input", i+1, ok, err, len(b.Receipts))
+			}
+		}
+	})
+
+	t.Run("a zero-source burn counts against the cap", func(t *testing.T) {
+		d := burnDriver(t, allCaps(u256N(10)),
+			burnEffects(contractID, burnMsg(types.Hash{}, 0, 0, asset, u256N(6))),
+			burnEffects(contractID, burnMsg(types.Hash{}, 1, 0, asset, u256N(6))))
+		for i := 0; i < 2; i++ {
+			b, ok, err := d.NextBatch()
+			if err != nil || !ok || len(b.Receipts) != 1 {
+				t.Fatalf("batch %d: ok=%v err=%v receipts=%d, want one input", i+1, ok, err, len(b.Receipts))
+			}
+		}
+	})
+
+	t.Run("the cap lookup asks for the burn's asset", func(t *testing.T) {
+		var seen []codec.AssetID
+		caps := capFunc(func(a codec.AssetID) (codec.U256, error) {
+			seen = append(seen, a)
+			return codec.U256{0x80}, nil
+		})
+		d := burnDriver(t, caps, burnEffects(contractID, burnMsg(contractID, 0, 0, assetN(2), u256N(1))))
+		if _, ok, err := d.NextBatch(); err != nil || !ok {
+			t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+		}
+		if len(seen) != 1 || seen[0] != assetN(2) {
+			t.Fatalf("cap lookup saw %v, want [%v]", seen, assetN(2))
+		}
+	})
+
+	t.Run("hand-off", func(t *testing.T) {
+		b, ok, err := burnDriver(t, nil, debitEffects()).NextBatch()
+		if err != nil || !ok {
+			t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+		}
+		ws, err := Withdrawals(b.Bundle, b.Commitment.OutboxRoot)
+		if err != nil || len(ws) != 2 {
+			t.Fatalf("Withdrawals: %d entries, err=%v, want 2", len(ws), err)
+		}
+		for i, w := range ws {
+			if err := codec.VerifyMerkleProof(b.Commitment.OutboxRoot, w.Message, w.Proof); err != nil {
+				t.Fatalf("entry %d proof: %v", i, err)
+			}
+		}
+		m, err := codec.DecodeOutboxMessage(ws[1].Message)
+		if err != nil {
+			t.Fatalf("decode entry 1: %v", err)
+		}
+		if burn, isBurn := m.Target.(codec.L1Burn); !isBurn || burn.Amount != u256N(7) {
+			t.Fatalf("entry 1 target = %+v, want an L1Burn of 7", m.Target)
+		}
+	})
+}
+
+// outboxEffects is a SUCCESS Effects from contractID with n messages of
+// target at outbox indices 0 to n-1.
+func outboxEffects(contractID types.Hash, idx uint64, n int, target codec.OutboxTarget) domain.Effects {
+	msgs := make([]codec.OutboxMessage, n)
+	for i := range msgs {
+		msgs[i] = codec.OutboxMessage{SourceContract: contractID, InputIndex: idx, OutboxIndex: uint32(i), Target: target}
+	}
+	return domain.Effects{Status: codec.StatusSuccess, ContractID: contractID, OutboxMessages: msgs}
+}
+
+func TestDriverSealsOnHandOffCount(t *testing.T) {
+	contractID := hashN(2)
+	src := hashN(1)
+
+	wide := codec.Phase1RuntimeConfig()
+	wide.MaxOutboxPerExecution = 3000
+	wide.MaxExecutionResult = constants.MaxRuntimeValueCeiling
+
+	withdraw := codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: assetN(1), Amount: u256N(1)}
+	burn := codec.L1Burn{Asset: assetN(1), Amount: u256N(1)}
+	delivery := codec.L2Delivery{TargetContract: hashN(9)}
+
+	driver := func(t *testing.T, target codec.OutboxTarget, counts ...int) *Driver {
+		t.Helper()
+		inputs := make([]ledger.Input, len(counts))
+		steps := make([]fakeStep, len(counts))
+		for i, n := range counts {
+			inputs[i] = ledgerInput(uint64(i), callPayload(t, src, contractID, codec.AssetID{}, codec.U256{}))
+			inputs[i].Ctx.RuntimeConfig = wide
+			steps[i] = fakeStep{effects: outboxEffects(contractID, uint64(i), n, target)}
+		}
+		d, err := New(testConfig(t, &fakeDomain{steps: steps}, &fakeInputSource{inputs: inputs}, newFakeBundleStore()))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return d
+	}
+
+	// wantBatches checks the input count of each NextBatch, then that
+	// the driver is drained.
+	wantBatches := func(t *testing.T, d *Driver, want ...int) {
+		t.Helper()
+		for i, w := range want {
+			b, ok, err := d.NextBatch()
+			if err != nil || !ok {
+				t.Fatalf("batch %d: ok=%v err=%v", i+1, ok, err)
+			}
+			if len(b.Receipts) != w {
+				t.Fatalf("batch %d holds %d inputs, want %d", i+1, len(b.Receipts), w)
+			}
+		}
+		if _, ok, err := d.NextBatch(); ok || err != nil {
+			t.Fatalf("drained NextBatch: ok=%v err=%v", ok, err)
+		}
+	}
+
+	t.Run("closes before the input that passes the bound", func(t *testing.T) {
+		wantBatches(t, driver(t, withdraw, 1000, 1000, 1000, 1000, 1000), 2, 2, 1)
+	})
+
+	t.Run("burns count", func(t *testing.T) {
+		wantBatches(t, driver(t, burn, 1000, 1000, 1000), 2, 1)
+	})
+
+	t.Run("kind 0 messages do not count", func(t *testing.T) {
+		wantBatches(t, driver(t, delivery, 1000, 1000, 1000), 3)
+	})
+
+	t.Run("a lone input above the bound forms its own batch", func(t *testing.T) {
+		wantBatches(t, driver(t, withdraw, 2200, 2200), 1, 1)
+	})
+
+	t.Run("NextBatchTo ignores it", func(t *testing.T) {
+		d := driver(t, withdraw, 1000, 1000, 1000)
+		b, ok, err := d.NextBatchTo(2)
+		if err != nil || !ok || len(b.Receipts) != 3 {
+			t.Fatalf("NextBatchTo(2): ok=%v err=%v receipts=%d, want one batch of 3", ok, err, len(b.Receipts))
+		}
+	})
+}
+
+// raisedRuntimeConfig is the Phase 1 config with the bounds that let a
+// 300 KiB chunked payload, 4097 bytes of return data and a 1025-byte
+// event through.
+func raisedRuntimeConfig() codec.RuntimeConfig {
+	c := codec.Phase1RuntimeConfig()
+	c.MaxCallPayload = 8193
+	c.MaxReturnData = 4097
+	c.MaxEventDataSize = 1025
+	c.MaxChunkedPayload = 512 << 10
+	return c
+}
+
+// TestDriverRunsEachInputUnderItsConfig builds one batch from an input
+// under the Phase 1 config and a kind-8 input under a raised one, and
+// checks that the batch encodes, stores and re-reads under both.
+func TestDriverRunsEachInputUnderItsConfig(t *testing.T) {
+	raised := raisedRuntimeConfig()
+	contractID := hashN(2)
+
+	in1 := ledgerInput(0, callPayload(t, hashN(1), contractID, codec.AssetID{}, codec.U256{}))
+
+	chunk := make([]byte, 300<<10)
+	raw, err := codec.Input{SourceAccountBlockHash: hashN(4), Args: codec.ChunkedInputFinalizeArgs{
+		TargetContract: contractID, PlasmaLimit: 100, PayloadHash: hashN(3), TotalSize: uint64(len(chunk)),
+	}}.Encode(raised)
+	if err != nil {
+		t.Fatalf("encode input: %v", err)
+	}
+	in2 := ledgerInput(1, raw)
+	in2.Ctx.RuntimeConfig = raised
+	in2.Ctx.SourceData = chunk
+
+	returnData := bytes.Repeat([]byte{0x7}, 4097)
+	dom := &fakeDomain{steps: []fakeStep{
+		{effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contractID}},
+		{effects: domain.Effects{
+			Status:     codec.StatusSuccess,
+			ContractID: contractID,
+			ReturnData: returnData,
+			Events:     []codec.Event{{ContractID: contractID, InputIndex: 1, Data: make([]byte, 1025)}},
+		}},
+	}}
+	cfg := testConfig(t, dom, &fakeInputSource{inputs: []ledger.Input{in1, in2}}, newFakeBundleStore())
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	b, ok, err := d.NextBatch()
+	if err != nil || !ok {
+		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+	}
+	if len(b.Receipts) != 2 {
+		t.Fatalf("batch holds %d records, want 2", len(b.Receipts))
+	}
+	widest := codec.WidestRuntimeConfig()
+	decoded, err := codec.DecodeBundle(b.Bundle, widest)
+	if err != nil || len(decoded) != 2 {
+		t.Fatalf("DecodeBundle: %v, %d records", err, len(decoded))
+	}
+	result, err := codec.DecodeExecutionResult(decoded[1].ExecutionResult, widest)
+	if err != nil {
+		t.Fatalf("DecodeExecutionResult: %v", err)
+	}
+	if !bytes.Equal(result.ReturnData, returnData) {
+		t.Fatalf("record 2 return data is %d bytes, want %d", len(result.ReturnData), len(returnData))
+	}
+
+	puts := cfg.Receipts.(*fakeReceiptStore).puts
+	sidecar := puts[len(puts)-1].sidecar
+	recs, err := Records(b.Commitment, b.Bundle, sidecar, b.Fees)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("Records: %v, %d records", err, len(recs))
+	}
+	ws, err := Withdrawals(b.Bundle, b.Commitment.OutboxRoot)
+	if err != nil || len(ws) != 0 {
+		t.Fatalf("Withdrawals = %d, %v, want none", len(ws), err)
+	}
+}
+
+// TestCheckBytesUsesEachInputsConfig closes a batch before an input
+// whose own max_execution_result raises its check bytes.
+func TestCheckBytesUsesEachInputsConfig(t *testing.T) {
+	phase1 := codec.Phase1RuntimeConfig()
+	wide := phase1
+	wide.MaxExecutionResult = 64 << 10
+
+	// run builds every batch over two callPayload inputs, the second
+	// under cfg2, and returns the batch count.
+	run := func(t *testing.T, cfg2 codec.RuntimeConfig) int {
+		t.Helper()
+		contractID := hashN(2)
+		mk := func(i uint64, cfg codec.RuntimeConfig) ledger.Input {
+			in := ledgerInput(i, callPayload(t, hashN(1), contractID, codec.AssetID{}, codec.U256{}))
+			in.Ctx.RuntimeConfig = cfg
+			return in
+		}
+		steps := []fakeStep{
+			{effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contractID}},
+			{effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contractID}},
+		}
+		d, err := New(testConfig(t, &fakeDomain{steps: steps}, &fakeInputSource{inputs: []ledger.Input{mk(0, phase1), mk(1, cfg2)}}, newFakeBundleStore()))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		var sum uint64
+		ref, ok, err := func() (Batch, bool, error) {
+			rd, err := New(testConfig(t, &fakeDomain{steps: steps}, &fakeInputSource{inputs: []ledger.Input{mk(0, phase1), mk(1, phase1)}}, newFakeBundleStore()))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			return rd.NextBatch()
+		}()
+		if err != nil || !ok {
+			t.Fatalf("reference NextBatch: ok=%v err=%v", ok, err)
+		}
+		recs, err := codec.DecodeBundle(ref.Bundle, codec.WidestRuntimeConfig())
+		if err != nil {
+			t.Fatalf("DecodeBundle: %v", err)
+		}
+		for _, rec := range recs {
+			rec.ExecutionResult = nil
+			sum += checkBytes(rec, phase1)
+		}
+		d.maxCheckBytes = sum
+		n := 0
+		for {
+			_, ok, err := d.NextBatch()
+			if err != nil {
+				t.Fatalf("NextBatch: %v", err)
+			}
+			if !ok {
+				return n
+			}
+			n++
+		}
+	}
+
+	if n := run(t, phase1); n != 1 {
+		t.Fatalf("both inputs under Phase 1 made %d batches, want 1", n)
+	}
+	if n := run(t, wide); n != 2 {
+		t.Fatalf("input 2 under a wider max_execution_result made %d batches, want 2", n)
 	}
 }

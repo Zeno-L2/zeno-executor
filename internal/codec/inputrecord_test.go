@@ -40,34 +40,40 @@ func mustHex(t *testing.T, s string) []byte {
 
 func vectorRecords(t *testing.T) (a, b InputRecord, wantA, wantB []byte) {
 	t.Helper()
-	kind8Hex := "08" + strings.Repeat("24", 32) + strings.Repeat("25", 32) + "0000000000000064" + strings.Repeat("26", 32) + "0000000000001000"
+	kind8Hex := "08" + strings.Repeat("24", 32) + strings.Repeat("25", 32) + "0000000000000064" + strings.Repeat("26", 32) + "0000000000001000" + strings.Repeat("27", 32)
 	var fee U256
 	fee[30], fee[31] = 0x01, 0x2c
 	a = InputRecord{
-		InputEncoding:  mustHex(t, kind8Hex),
-		MomentumHeight: 100,
-		MomentumTime:   1700000000,
-		MomentumHash:   repHash(0x31),
-		L1Sender:       repAddr(0x32),
-		UsedPlasma:     21000,
-		Fee:            fee,
+		InputEncoding:        mustHex(t, kind8Hex),
+		GlobalInputIndex:     5,
+		MomentumInputOrdinal: 2,
+		MomentumHeight:       100,
+		MomentumTime:         1700000000,
+		MomentumHash:         repHash(0x31),
+		L1Sender:             repAddr(0x32),
+		UsedPlasma:           21000,
+		Fee:                  fee,
+		RuntimeConfigHash:    repHash(0x35),
 	}
-	wantA = mustHex(t, "00000071"+kind8Hex+"0000000000000064"+"000000006553f100"+strings.Repeat("31", 32)+strings.Repeat("32", 20)+"0000000000005208"+strings.Repeat("00", 30)+"012c")
+	wantA = mustHex(t, "00000091"+kind8Hex+"0000000000000005"+"00000002"+"0000000000000064"+"000000006553f100"+strings.Repeat("31", 32)+strings.Repeat("32", 20)+"0000000000005208"+strings.Repeat("00", 30)+"012c"+strings.Repeat("35", 32))
 	b = InputRecord{
-		InputEncoding:  mustHex(t, "01"+strings.Repeat("41", 32)),
-		MomentumHeight: 101,
-		MomentumTime:   1700000010,
-		MomentumHash:   repHash(0x33),
-		L1Sender:       repAddr(0x34),
+		InputEncoding:        mustHex(t, "01"+strings.Repeat("41", 32)),
+		GlobalInputIndex:     9,
+		MomentumInputOrdinal: 0,
+		MomentumHeight:       101,
+		MomentumTime:         1700000010,
+		MomentumHash:         repHash(0x33),
+		L1Sender:             repAddr(0x34),
+		RuntimeConfigHash:    repHash(0x36),
 	}
-	wantB = mustHex(t, "00000021"+"01"+strings.Repeat("41", 32)+"0000000000000065"+"000000006553f10a"+strings.Repeat("33", 32)+strings.Repeat("34", 20)+strings.Repeat("00", 8)+strings.Repeat("00", 32))
+	wantB = mustHex(t, "00000021"+"01"+strings.Repeat("41", 32)+"0000000000000009"+"00000000"+"0000000000000065"+"000000006553f10a"+strings.Repeat("33", 32)+strings.Repeat("34", 20)+strings.Repeat("00", 8)+strings.Repeat("00", 32)+strings.Repeat("36", 32))
 	return
 }
 
 func TestInputRecordVectors(t *testing.T) {
 	a, b, wantA, wantB := vectorRecords(t)
-	if len(wantA) != 225 || len(wantB) != 145 {
-		t.Fatalf("vector lengths %d, %d; want 225, 145", len(wantA), len(wantB))
+	if len(wantA) != 301 || len(wantB) != 189 {
+		t.Fatalf("vector lengths %d, %d; want 301, 189", len(wantA), len(wantB))
 	}
 	if got := a.Encode(); !bytes.Equal(got, wantA) {
 		t.Fatalf("A.Encode = %x, want %x", got, wantA)
@@ -93,7 +99,7 @@ func TestInputRecordMatchesSettlement(t *testing.T) {
 		DepositAsset:   AssetIDFromZTS(types.ZnnTokenStandard),
 		DepositAmount:  U256{31: 7},
 		Payload:        []byte("call"),
-	}}.Encode(Phase1RuntimeConfig)
+	}}.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,25 +108,31 @@ func TestInputRecordMatchesSettlement(t *testing.T) {
 		maxFee[i] = 0xff
 	}
 	edge := InputRecord{
-		InputEncoding:  callL2,
-		MomentumHeight: math.MaxUint64,
-		MomentumTime:   math.MaxUint64,
-		MomentumHash:   repHash(0x63),
-		L1Sender:       repAddr(0x64),
-		UsedPlasma:     math.MaxUint64,
-		Fee:            maxFee,
+		InputEncoding:        callL2,
+		GlobalInputIndex:     math.MaxUint64,
+		MomentumInputOrdinal: math.MaxUint32,
+		MomentumHeight:       math.MaxUint64,
+		MomentumTime:         math.MaxUint64,
+		MomentumHash:         repHash(0x63),
+		L1Sender:             repAddr(0x64),
+		UsedPlasma:           math.MaxUint64,
+		Fee:                  maxFee,
+		RuntimeConfigHash:    repHash(0x65),
 	}
 	rows := map[string]InputRecord{"A": a, "B": b, "zero": {}, "call l2 edge": edge}
 	for name, r := range rows {
 		t.Run(name, func(t *testing.T) {
 			d := definition.InputRecord{
-				InputEncoding:  r.InputEncoding,
-				MomentumHeight: r.MomentumHeight,
-				MomentumTime:   r.MomentumTime,
-				MomentumHash:   r.MomentumHash,
-				L1Sender:       r.L1Sender,
-				UsedPlasma:     r.UsedPlasma,
-				Fee:            new(big.Int).SetBytes(r.Fee[:]),
+				InputEncoding:        r.InputEncoding,
+				GlobalInputIndex:     r.GlobalInputIndex,
+				MomentumInputOrdinal: r.MomentumInputOrdinal,
+				MomentumHeight:       r.MomentumHeight,
+				MomentumTime:         r.MomentumTime,
+				MomentumHash:         r.MomentumHash,
+				L1Sender:             r.L1Sender,
+				UsedPlasma:           r.UsedPlasma,
+				Fee:                  new(big.Int).SetBytes(r.Fee[:]),
+				RuntimeConfigHash:    r.RuntimeConfigHash,
 			}
 			if got, want := r.Encode(), d.Encode(); !bytes.Equal(got, want) {
 				t.Fatalf("Encode = %x, Settlement's %x", got, want)

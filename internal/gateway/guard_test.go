@@ -344,13 +344,18 @@ func TestPrepareStorageStepOrder(t *testing.T) {
 		if err := os.Symlink(real, link); err != nil {
 			t.Fatal(err)
 		}
-		// The link is owned by this user, so it is foreign to a
-		// gateway running as the next uid.
+		// The link is foreign to a gateway running as the next uid:
+		// this user owns it, or uid 12345 when the test runs as root.
+		if os.Geteuid() == 0 {
+			if err := os.Lchown(link, 12345, 12345); err != nil {
+				t.Fatal(err)
+			}
+		}
 		restore := euid
 		euid = func() int { return os.Geteuid() + 1 }
 		t.Cleanup(func() { euid = restore })
 		_, err := PrepareStorage(filepath.Join(link, "gw"))
-		if err == nil || !strings.Contains(err.Error(), "symlink") {
+		if err == nil || !strings.Contains(err.Error(), "symlink "+link+" is owned by uid") {
 			t.Fatalf("PrepareStorage = %v, want a symlink ownership refusal", err)
 		}
 		if exists(filepath.Join(real, "gw")) {
@@ -380,7 +385,7 @@ func TestPrepareStorageStepOrder(t *testing.T) {
 			t.Fatalf("PrepareStorage = %q, %v; want a writable-ancestor refusal", got, err)
 		}
 	})
-	t.Run("returned path is the resolved path after a swap", func(t *testing.T) {
+	t.Run("ancestor swapped for a link to a trusted directory refused", func(t *testing.T) {
 		base := resolvedTemp(t)
 		other := filepath.Join(base, "other")
 		mkdirMode(t, other, 0o700)
@@ -397,11 +402,75 @@ func TestPrepareStorageStepOrder(t *testing.T) {
 			}
 		})
 		got, err := PrepareStorage(filepath.Join(parent, "gw"))
-		if err != nil {
+		if err == nil || !strings.Contains(err.Error(), "resolves to "+filepath.Join(other, "gw")) {
+			t.Fatalf("PrepareStorage = %q, %v; want a resolved-path refusal", got, err)
+		}
+	})
+	t.Run("created leaf swapped for a link to a victim directory refused", func(t *testing.T) {
+		base := resolvedTemp(t)
+		victim := filepath.Join(base, "victim")
+		mkdirMode(t, victim, 0o755)
+		leaf := filepath.Join(base, "gw")
+		setAfterMkdir(t, func() {
+			if err := os.Remove(leaf); err != nil {
+				t.Error(err)
+			}
+			if err := os.Symlink(victim, leaf); err != nil {
+				t.Error(err)
+			}
+		})
+		got, err := PrepareStorage(leaf)
+		if err == nil || !strings.Contains(err.Error(), "resolves to "+victim) {
+			t.Fatalf("PrepareStorage = %q, %v; want a resolved-path refusal", got, err)
+		}
+		fi, statErr := os.Stat(victim)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("victim mode = %o, want 755: PrepareStorage changed a directory it does not own", fi.Mode().Perm())
+		}
+	})
+}
+
+func TestPrepareStorageRefusesLinkInUntrustedDirectory(t *testing.T) {
+	t.Run("writable directory", func(t *testing.T) {
+		base := resolvedTemp(t)
+		open := filepath.Join(base, "open")
+		mkdirMode(t, open, 0o777)
+		target := resolvedTemp(t)
+		link := filepath.Join(open, "link")
+		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
 		}
-		if got != filepath.Join(other, "gw") {
-			t.Fatalf("PrepareStorage = %q, want %q", got, filepath.Join(other, "gw"))
+		_, err := PrepareStorage(filepath.Join(link, "gw"))
+		if err == nil || !strings.Contains(err.Error(), "ancestor "+open+" is writable") {
+			t.Fatalf("PrepareStorage = %v, want a writable-ancestor refusal", err)
+		}
+		if exists(filepath.Join(target, "gw")) {
+			t.Fatal("PrepareStorage created a directory through the refused link")
+		}
+	})
+	t.Run("directory of another uid", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("changing a directory's owner needs root")
+		}
+		dir := filepath.Join(resolvedTemp(t), "foreign")
+		mkdirMode(t, dir, 0o755)
+		target := resolvedTemp(t)
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(dir, 12345, 12345); err != nil {
+			t.Fatal(err)
+		}
+		_, err := PrepareStorage(filepath.Join(link, "gw"))
+		if err == nil || !strings.Contains(err.Error(), "ancestor "+dir+" is owned by uid 12345") {
+			t.Fatalf("PrepareStorage = %v, want an owner refusal", err)
+		}
+		if exists(filepath.Join(target, "gw")) {
+			t.Fatal("PrepareStorage created a directory through the refused link")
 		}
 	})
 }
@@ -495,7 +564,7 @@ type swapSettlement struct {
 }
 
 func (s swapSettlement) At(h uint64) (SettlementView, error) {
-	return swapView{fakeView{s.fakeSettlement}, s.swap}, nil
+	return swapView{fakeView{f: s.fakeSettlement, h: h}, s.swap}, nil
 }
 
 type swapView struct {
@@ -595,7 +664,7 @@ func TestPrepareStorageSymlinkComponents(t *testing.T) {
 		}
 		// The link is owned by this user, so it is foreign to a
 		// gateway running as the next uid.
-		err := checkSymlinks(filepath.Join(link, "gw"), os.Geteuid()+1)
+		_, err := checkSymlinks(filepath.Join(link, "gw"), os.Geteuid()+1)
 		if err == nil || !strings.Contains(err.Error(), "symlink") || !strings.Contains(err.Error(), "owned by uid") {
 			t.Fatalf("checkSymlinks = %v, want a symlink ownership refusal", err)
 		}

@@ -7,9 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +29,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger/ledgertest"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery/recoverytest"
 )
 
 // --- fixtures ---
@@ -198,14 +202,15 @@ func (noAnchor) FinalizedAnchor(uint32) (recovery.Anchor, bool, error) {
 func validConfig(t *testing.T, src testSource) Config {
 	t.Helper()
 	return Config{
-		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          1,
 		ExecutorID:        types.Address{0x42}.String(),
+		PillarName:        "dev1",
 		StoragePath:       t.TempDir(),
 		STFSpecHash:       types.Hash{0xAA},
 		ConfirmationDepth: 2,
 		Momenta:           src,
 		Assignments:       src,
+		Configs:           ledgertest.Configs{New: codec.Phase1RuntimeConfig()},
 		Caps:              ledgertest.Caps{0x80},
 		Anchors:           noAnchor{},
 		MaxPendingBatches: 1 << 30,
@@ -217,8 +222,14 @@ func validConfig(t *testing.T, src testSource) Config {
 // runUntil runs the runtime until done reports true, then cancels and returns Run's error.
 func runUntil(t *testing.T, cfg Config, done func() bool) error {
 	t.Helper()
+	return runUntilWith(t, cfg, scriptDomain{}, done)
+}
+
+// runUntilWith is runUntil with d registered.
+func runUntilWith(t *testing.T, cfg Config, d domain.Domain, done func() bool) error {
+	t.Helper()
 	rt := New(cfg)
-	rt.Register(scriptDomain{})
+	rt.Register(d)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	result := make(chan error, 1)
@@ -258,6 +269,39 @@ func cursorAt(t *testing.T, cfg Config) (recovery.Position, bool) {
 
 // --- tests ---
 
+func TestBatchRecordCarriesInputFees(t *testing.T) {
+	c := codec.BatchCommitment{
+		Versions: codec.Versions{
+			ProtocolVersion: codec.ProtocolVersion,
+			OutboxVersion:   codec.OutboxVersion,
+			DAModeVersion:   codec.DAModeVersion,
+		},
+		BatchID: 4, FirstInputSeq: 3, LastInputSeq: 12, DAMode: 1,
+		FeeTotal: codec.U256{31: 11},
+	}
+	fees := map[uint64]codec.U256{9: {31: 6}, 5: {31: 5}}
+
+	rec, err := batchRecord(built{c: c, fees: fees})
+	if err != nil {
+		t.Fatalf("batchRecord: %v", err)
+	}
+	want := []recovery.InputFee{{InputSeq: 5, Fee: big.NewInt(5)}, {InputSeq: 9, Fee: big.NewInt(6)}}
+	if !reflect.DeepEqual(rec.InputFees, want) {
+		t.Fatalf("InputFees = %+v, want %+v", rec.InputFees, want)
+	}
+	if rec.BatchID != 4 || rec.FirstInputSeq != 3 || rec.LastInputSeq != 12 {
+		t.Fatalf("record = %+v, want the commitment's batch 4 over inputs 3-12", rec)
+	}
+
+	rec, err = batchRecord(built{c: c})
+	if err != nil {
+		t.Fatalf("batchRecord without fees: %v", err)
+	}
+	if rec.InputFees != nil {
+		t.Fatalf("InputFees = %+v, want nil", rec.InputFees)
+	}
+}
+
 func TestConfigValidation(t *testing.T) {
 	src := &chainSource{}
 	cases := map[string]func(*Config){
@@ -265,7 +309,7 @@ func TestConfigValidation(t *testing.T) {
 		"executor id not address":  func(c *Config) { c.ExecutorID = "not-an-address" },
 		"empty storage path":       func(c *Config) { c.StoragePath = "" },
 		"zero stf spec hash":       func(c *Config) { c.STFSpecHash = types.Hash{} },
-		"zero runtime config":      func(c *Config) { c.RuntimeConfig = codec.RuntimeConfig{} },
+		"nil config source":        func(c *Config) { c.Configs = nil },
 		"zero confirmation depth":  func(c *Config) { c.ConfirmationDepth = 0 },
 		"depth above the maximum":  func(c *Config) { c.ConfirmationDepth = recovery.MaxConfirmationDepth + 1 },
 		"nil momentum source":      func(c *Config) { c.Momenta = nil },
@@ -291,6 +335,81 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
+// splitSource answers the assignment with the first five of the
+// domain's inputs folded under Phase 1 and the rest under the raised
+// config.
+type splitSource struct {
+	*chainSource
+	before, after codec.RuntimeConfig
+	from          uint64
+}
+
+func (s splitSource) Assignment(domainID uint32, height uint64, hash types.Hash, nextOrdinal uint64) ([]ledger.AssignmentEntry, error) {
+	s.mu.Lock()
+	moms := append([]*nom.DetailedMomentum(nil), s.moms...)
+	s.mu.Unlock()
+	return ledgertest.AssignSplit(s.before, s.after, s.from, moms, domainID, height, hash, nextOrdinal)
+}
+
+// recordingDomain is scriptDomain that records the runtimeConfig each
+// input decoded under, by global index.
+type recordingDomain struct {
+	scriptDomain
+	mu  *sync.Mutex
+	cfg map[uint64]codec.RuntimeConfig
+}
+
+func (d recordingDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.Input, error) {
+	d.mu.Lock()
+	d.cfg[ctx.GlobalInputIndex] = ctx.RuntimeConfig
+	d.mu.Unlock()
+	return d.scriptDomain.DecodeInput(ctx, payload)
+}
+
+func TestRunAcrossARuntimeConfigChange(t *testing.T) {
+	phase1, raised := codec.Phase1RuntimeConfig(), codec.Phase1RuntimeConfig()
+	raised.MaxCallPayload = 8193
+	chain := buildShape(1, 10, zeroSalt, func(h uint64) int {
+		if h == 5 {
+			return 3
+		}
+		return 1
+	})
+	src := splitSource{chainSource: &chainSource{frontier: 12, moms: chain}, before: phase1, after: raised, from: 5}
+	cfg := validConfig(t, src)
+	cfg.Assignments = src
+	cfg.Configs = ledgertest.Configs{Old: phase1, New: raised, Change: 5}
+
+	d := recordingDomain{mu: &sync.Mutex{}, cfg: map[uint64]codec.RuntimeConfig{}}
+	err := runUntilWith(t, cfg, d, func() bool {
+		pos, ok := cursorAt(t, cfg)
+		return ok && pos.MomentumHeight == 10
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var idx []uint64
+	for i := range d.cfg {
+		idx = append(idx, i)
+	}
+	sort.Slice(idx, func(a, b int) bool { return idx[a] < idx[b] })
+	if len(idx) != 12 {
+		t.Fatalf("domain decoded %d inputs, want 12", len(idx))
+	}
+	for n, i := range idx {
+		want := raised
+		if n < 5 {
+			want = phase1
+		}
+		if d.cfg[i] != want {
+			t.Errorf("input %d (global index %d) ran under %+v, want %+v", n, i, d.cfg[i], want)
+		}
+	}
+}
+
 func TestRunCommitsAndRecovers(t *testing.T) {
 	src := &chainSource{frontier: 12, moms: buildChain(t, 10, 0)}
 	cfg := validConfig(t, src)
@@ -308,7 +427,7 @@ func TestRunCommitsAndRecovers(t *testing.T) {
 		t.Fatalf("cursor = %+v", pos)
 	}
 	layout, _ := recovery.NewLayout(cfg.StoragePath, cfg.DomainID)
-	records, err := recovery.ListBatchRecords(layout)
+	records, err := recoverytest.BatchRecords(layout)
 	if err != nil || len(records) == 0 {
 		t.Fatalf("batch records = %v, %v", records, err)
 	}
@@ -350,8 +469,7 @@ func TestRunCommitsAndRecovers(t *testing.T) {
 
 	// A fresh boot lands on the cursor's root.
 	rdy, err := recovery.Boot(recovery.Config{
-		RuntimeConfig: codec.Phase1RuntimeConfig,
-		Layout:        layout, DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID,
+		Layout: layout, DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID,
 		STFSpecHash: cfg.STFSpecHash, ConfirmationDepth: cfg.ConfirmationDepth, Domain: scriptDomain{},
 		Momenta: src, Anchors: noAnchor{}, Bundles: bundles, Retry: cfg.Retry,
 	})
@@ -372,7 +490,7 @@ func TestRunCommitsAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Run: %v", err)
 	}
-	all, _ := recovery.ListBatchRecords(layout)
+	all, _ := recoverytest.BatchRecords(layout)
 	next = 0
 	for _, r := range all {
 		if r.FirstInputSeq != next {
@@ -498,7 +616,7 @@ func TestCapErrorMapping(t *testing.T) {
 	})
 }
 
-func TestRunRecoversFromReorgAboveCommit(t *testing.T) {
+func TestRunHaltsOnAReorgOfTheCursorMomentum(t *testing.T) {
 	src := &chainSource{frontier: 12, moms: buildChain(t, 10, 0)}
 	cfg := validConfig(t, src)
 	rt := New(cfg)
@@ -527,23 +645,17 @@ func TestRunRecoversFromReorgAboveCommit(t *testing.T) {
 		}
 		return 0
 	}), 14)
-	final := waitFor(func(p recovery.Position) bool { return p.MomentumHeight == 12 })
-	cancel()
-	if err := <-result; err != nil {
-		t.Fatalf("Run: %v", err)
+	var err error
+	select {
+	case err = <-result:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("Run did not halt")
 	}
-
-	if final.LastInputSeq != 22 || final.MomentumHash != momHash(12, 1) {
-		t.Fatalf("final cursor = %+v", final)
+	if !errors.Is(err, recovery.ErrHalted) || !strings.Contains(err.Error(), "deeper than confirmationDepth") {
+		t.Fatalf("Run = %v, want an ErrHalted naming a reorg deeper than confirmationDepth", err)
 	}
-	layout, _ := recovery.NewLayout(cfg.StoragePath, cfg.DomainID)
-	records, _ := recovery.ListBatchRecords(layout)
-	var next uint64
-	for _, r := range records {
-		if r.FirstInputSeq != next {
-			t.Fatalf("record %d starts at %d, want %d", r.BatchID, r.FirstInputSeq, next)
-		}
-		next = r.LastInputSeq + 2
+	if final, _ := cursorAt(t, cfg); final.LastInputSeq != 18 || final.MomentumHash != momHash(10, 0) {
+		t.Fatalf("cursor = %+v, want it unmoved at momentum 10", final)
 	}
 }
 
@@ -697,7 +809,7 @@ func layoutOf(t *testing.T, cfg Config) recovery.Layout {
 func derivedInputs(t *testing.T, cfg Config) []uint64 {
 	t.Helper()
 	layout := layoutOf(t, cfg)
-	records, err := recovery.ListBatchRecords(layout)
+	records, err := recoverytest.BatchRecords(layout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -711,7 +823,7 @@ func derivedInputs(t *testing.T, cfg Config) []uint64 {
 		if err != nil {
 			t.Fatalf("bundle of record %d: %v", r.BatchID, err)
 		}
-		inputs, err := codec.DecodeBundle(raw, codec.Phase1RuntimeConfig)
+		inputs, err := codec.DecodeBundle(raw, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("decode bundle of record %d: %v", r.BatchID, err)
 		}
@@ -729,16 +841,31 @@ func derivedInputs(t *testing.T, cfg Config) []uint64 {
 	return out
 }
 
-// assertRecordsContiguous checks the batch records on disk: ids run 0..n-1 and ranges ascend
-// without overlap.
+// anchored reports whether cfg's anchor source names a finalized
+// anchor, and returns its input.
+func anchored(cfg Config) (uint64, bool) {
+	a, ok := cfg.Anchors.(fixedAnchor)
+	if !ok || !a.ok {
+		return 0, false
+	}
+	return a.anchor.LastInputSeq, true
+}
+
+// assertRecordsContiguous checks the batch records on disk: ids run
+// consecutively from the first record's id and ranges ascend without
+// overlap. The first id is 0 unless cfg names a finalized anchor, whose
+// boot deletes the records of the batches that end below it.
 func assertRecordsContiguous(t *testing.T, cfg Config) {
 	t.Helper()
-	records, err := recovery.ListBatchRecords(layoutOf(t, cfg))
+	records, err := recoverytest.BatchRecords(layoutOf(t, cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, ok := anchored(cfg); len(records) > 0 && records[0].BatchID != 0 && !ok {
+		t.Fatalf("first record has batch id %d, want 0", records[0].BatchID)
+	}
 	for i, r := range records {
-		if r.BatchID != uint64(i) {
+		if r.BatchID != records[0].BatchID+uint64(i) {
 			t.Fatalf("record %d has batch id %d", i, r.BatchID)
 		}
 		if r.FirstInputSeq > r.LastInputSeq {
@@ -754,7 +881,7 @@ func assertRecordsContiguous(t *testing.T, cfg Config) {
 func rootAtIndex(t *testing.T, cfg Config, seq uint64) types.Hash {
 	t.Helper()
 	layout := layoutOf(t, cfg)
-	records, err := recovery.ListBatchRecords(layout)
+	records, err := recoverytest.BatchRecords(layout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -767,13 +894,13 @@ func rootAtIndex(t *testing.T, cfg Config, seq uint64) types.Hash {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := codec.DecodeBundle(raw, codec.Phase1RuntimeConfig)
+		inputs, err := codec.DecodeBundle(raw, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, in := range inputs {
 			if in.GlobalInputIndex == seq {
-				res, err := codec.DecodeExecutionResult(in.ExecutionResult, codec.Phase1RuntimeConfig)
+				res, err := codec.DecodeExecutionResult(in.ExecutionResult, codec.Phase1RuntimeConfig())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -804,8 +931,12 @@ func reference(t *testing.T, chain []*nom.DetailedMomentum, frontier uint64) (Co
 	return cfg, pos, derivedInputs(t, cfg)
 }
 
-// assertMatchesReference checks that the run in cfg ended where a fresh run over the final chain
-// ends: the same cursor, the same root, the same derived input indices, contiguous records.
+// assertMatchesReference checks that the run in cfg ended where a fresh
+// run over the final chain ends: the same cursor, the same root, the
+// same derived input indices, contiguous records. A boot under an
+// anchor deletes the records of batches that end below the anchor's
+// input, so the derived indices may then lack a prefix that ends below
+// it.
 func assertMatchesReference(t *testing.T, cfg Config, want recovery.Position, wantInputs []uint64) {
 	t.Helper()
 	got, ok := cursorAt(t, cfg)
@@ -817,8 +948,11 @@ func assertMatchesReference(t *testing.T, cfg Config, want recovery.Position, wa
 	if got != want {
 		t.Fatalf("cursor = %+v, a fresh run over the final chain ends at %+v", got, want)
 	}
-	if inputs := derivedInputs(t, cfg); !reflect.DeepEqual(inputs, wantInputs) {
-		t.Fatalf("derived input indices = %v, want %v", inputs, wantInputs)
+	floor, _ := anchored(cfg)
+	inputs := derivedInputs(t, cfg)
+	k := len(wantInputs) - len(inputs)
+	if k < 0 || !slices.Equal(inputs, wantInputs[k:]) || (k > 0 && wantInputs[k-1] >= floor) {
+		t.Fatalf("derived input indices = %v, want %v, or a suffix that follows indices below %d", inputs, wantInputs, floor)
 	}
 	assertRecordsContiguous(t, cfg)
 }
@@ -930,9 +1064,23 @@ func TestCrashRecoveryAgainstFinalizedAnchor(t *testing.T) {
 	})
 }
 
-// --- reorg within the window ---
+// --- reorg shapes ---
 
-func TestReorgWithinWindowRederivesOnTheNewChain(t *testing.T) {
+func haltNames(t *testing.T, err error, parts ...string) {
+	t.Helper()
+	if !errors.Is(err, recovery.ErrHalted) {
+		t.Fatalf("Run = %v, want an error wrapping ErrHalted", err)
+	}
+	for _, p := range parts {
+		if !strings.Contains(err.Error(), p) {
+			t.Fatalf("halt %q does not name %q", err, p)
+		}
+	}
+}
+
+func never() bool { return false }
+
+func TestRollbackReorgReverifiesTheAnchor(t *testing.T) {
 	t.Parallel()
 	// Momenta 9 and up are replaced by momenta holding two inputs for the domain instead of one,
 	// so the post-reorg index stream differs from the pre-reorg one.
@@ -944,30 +1092,6 @@ func TestReorgWithinWindowRederivesOnTheNewChain(t *testing.T) {
 		return 1
 	})
 	refCfg, refPos, refInputs := reference(t, b, 18)
-
-	run := func(t *testing.T, cfg Config, src *chainSource) *live {
-		l := startRun(t, cfg, src, scriptDomain{})
-		l.step(a, 4)
-		l.step(a, 8)
-		l.step(a, 12)
-		return l
-	}
-
-	t.Run("no anchor", func(t *testing.T) {
-		t.Parallel()
-		src := &chainSource{}
-		cfg := validConfig(t, src)
-		l := run(t, cfg, src)
-		pre, _ := cursorAt(t, cfg)
-		l.step(b, 18)
-		if err := l.stop(); err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		if got, _ := cursorAt(t, cfg); got.PostStateRoot == pre.PostStateRoot {
-			t.Fatalf("root did not change across the reorg")
-		}
-		assertMatchesReference(t, cfg, refPos, refInputs)
-	})
 
 	// The anchor lies beyond everything the pre-reorg chain reached and inside a batch of the
 	// post-reorg chain, so the check can only fire on the re-derived stream.
@@ -983,13 +1107,29 @@ func TestReorgWithinWindowRederivesOnTheNewChain(t *testing.T) {
 		cfg.Anchors = fixedAnchor{recovery.Anchor{LastInputSeq: x, PostStateRoot: root}, true}
 		return cfg, src
 	}
+	haltedOnReorg := func(t *testing.T, cfg Config, src *chainSource) {
+		t.Helper()
+		l := startRun(t, cfg, src, scriptDomain{})
+		l.step(a, 4)
+		l.step(a, 8)
+		l.step(a, 12)
+		if pre, _ := cursorAt(t, cfg); pre.MomentumHeight != 10 {
+			t.Fatalf("pre-reorg cursor = %+v", pre)
+		}
+		src.set(b, 18)
+		haltNames(t, l.exit(), "deeper than confirmationDepth")
+	}
 
 	t.Run("anchor ahead of the fork with the correct root", func(t *testing.T) {
 		t.Parallel()
 		cfg, src := anchorAhead(t, func(*types.Hash) {})
-		l := run(t, cfg, src)
-		l.step(b, 18)
-		if err := l.stop(); err != nil {
+		haltedOnReorg(t, cfg, src)
+		cfg.RollbackReorg = []types.Hash{momHash(10, 0)}
+		err := runUntil(t, cfg, func() bool {
+			pos, ok := cursorAt(t, cfg)
+			return ok && pos.MomentumHeight == 16
+		})
+		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
 		assertMatchesReference(t, cfg, refPos, refInputs)
@@ -998,19 +1138,125 @@ func TestReorgWithinWindowRederivesOnTheNewChain(t *testing.T) {
 	t.Run("anchor ahead of the fork with another root halts on the re-derived stream", func(t *testing.T) {
 		t.Parallel()
 		cfg, src := anchorAhead(t, func(h *types.Hash) { h[0] ^= 0xff })
-		l := run(t, cfg, src)
-		if pre, _ := cursorAt(t, cfg); pre.MomentumHeight != 10 {
-			t.Fatalf("pre-reorg cursor = %+v", pre)
-		}
-		src.set(b, 18)
-		err := l.exit()
-		if !errors.Is(err, recovery.ErrHalted) || !strings.Contains(err.Error(), "differs from the finalized root") {
-			t.Fatalf("Run = %v, want an ErrHalted root mismatch", err)
-		}
+		haltedOnReorg(t, cfg, src)
+		cfg.RollbackReorg = []types.Hash{momHash(10, 0)}
+		haltNames(t, runUntil(t, cfg, never), "differs from the finalized root")
 	})
 }
 
-// --- reorg shapes ---
+func TestReorgDepthAgainstConfirmationDepth(t *testing.T) {
+	t.Parallel()
+	a := buildShape(1, 14, saltFrom(1<<62, 0), dense)
+	start := func(t *testing.T) (Config, *chainSource, *live) {
+		t.Helper()
+		src := &chainSource{}
+		cfg := validConfig(t, src)
+		l := startRun(t, cfg, src, scriptDomain{})
+		l.step(a, 12)
+		if pos, _ := cursorAt(t, cfg); pos.MomentumHeight != 10 {
+			t.Fatalf("cursor = %+v, want momentum 10", pos)
+		}
+		return cfg, src, l
+	}
+
+	t.Run("a reorg confirmationDepth deep is followed", func(t *testing.T) {
+		t.Parallel()
+		cfg, _, l := start(t)
+		b := buildShape(1, 14, saltFrom(11, 1), dense)
+		l.step(b, 14)
+		if pos, _ := cursorAt(t, cfg); pos.MomentumHash != momHash(12, 1) {
+			t.Fatalf("cursor = %+v, want momentum 12 on the new branch", pos)
+		}
+		if err := l.stop(); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	})
+
+	t.Run("a reorg one momentum deeper halts", func(t *testing.T) {
+		t.Parallel()
+		cfg, src, l := start(t)
+		two := func(h uint64) int {
+			if h >= 10 {
+				return 2
+			}
+			return 1
+		}
+		b := buildShape(1, 14, saltFrom(10, 1), two)
+		src.set(b, 14)
+		haltNames(t, l.exit(), "deeper than confirmationDepth", "committed cursor is momentum 10 "+momHash(10, 0).String())
+		if pos, _ := cursorAt(t, cfg); pos.MomentumHeight != 10 || pos.MomentumHash != momHash(10, 0) {
+			t.Fatalf("cursor = %+v, want it unmoved at momentum 10", pos)
+		}
+
+		t.Run("a plain restart halts again", func(t *testing.T) {
+			before, _ := cursorAt(t, cfg)
+			haltNames(t, runUntil(t, cfg, never), "fork parent is height 9", "-rollback-reorg 1:"+momHash(10, 0).String())
+			if after, _ := cursorAt(t, cfg); after != before {
+				t.Fatalf("cursor = %+v, want %+v", after, before)
+			}
+		})
+
+		t.Run("the operator rollback reaches a fresh sync's roots", func(t *testing.T) {
+			_, refPos, refInputs := reference(t, b, 14)
+			cfg.RollbackReorg = []types.Hash{momHash(10, 0)}
+			err := runUntil(t, cfg, func() bool {
+				pos, ok := cursorAt(t, cfg)
+				return ok && pos.MomentumHeight == 12
+			})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			assertMatchesReference(t, cfg, refPos, refInputs)
+		})
+	})
+}
+
+func TestResumeHaltsOnAFirstMomentumThatDoesNotLink(t *testing.T) {
+	t.Parallel()
+	a := buildShape(1, 14, saltFrom(1<<62, 0), dense)
+	src := &chainSource{}
+	cfg := validConfig(t, src)
+	l := startRun(t, cfg, src, scriptDomain{})
+	l.step(a, 12)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Heights 1 to 10 are untouched, so boot's window check passes;
+	// momentum 11 does not link to the cursor's momentum.
+	bad := append([]*nom.DetailedMomentum(nil), a...)
+	dm := *bad[10]
+	m := *dm.Momentum
+	m.PreviousHash = types.Hash{0xbb}
+	dm.Momentum = &m
+	bad[10] = &dm
+	src.set(bad, 14)
+	l = startRun(t, cfg, src, scriptDomain{})
+	haltNames(t, l.exit(), "deeper than confirmationDepth")
+	if pos, _ := cursorAt(t, cfg); pos.MomentumHeight != 10 {
+		t.Fatalf("cursor = %+v, want it unmoved at momentum 10", pos)
+	}
+}
+
+func TestFrontierBelowTheConsumedTipWaits(t *testing.T) {
+	t.Parallel()
+	a := buildShape(1, 14, saltFrom(1<<62, 0), dense)
+	src := &chainSource{}
+	cfg := validConfig(t, src)
+	l := startRun(t, cfg, src, scriptDomain{})
+	l.step(a, 12)
+
+	src.set(a, 9)
+	l.settle()
+	l.settle()
+	if pos, _ := cursorAt(t, cfg); pos.MomentumHeight != 10 {
+		t.Fatalf("cursor = %+v, want it still at momentum 10", pos)
+	}
+	l.step(a, 14)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
 
 func TestReorgDeeperThanTheWindowHalts(t *testing.T) {
 	t.Parallel()
@@ -1027,16 +1273,22 @@ func TestReorgDeeperThanTheWindowHalts(t *testing.T) {
 	}
 
 	src.set(b, 16)
-	err := l.exit()
-	if !errors.Is(err, recovery.ErrHalted) || !strings.Contains(err.Error(), "below every") {
-		t.Fatalf("Run = %v, want an ErrHalted naming a fork below every recorded height", err)
+	haltNames(t, l.exit(), "deeper than confirmationDepth")
+	atTen := func() {
+		t.Helper()
+		if pos, _ := cursorAt(t, cfg); pos.MomentumHeight != 10 {
+			t.Fatalf("cursor = %+v, a halted reorg must not move it", pos)
+		}
 	}
-	if pos, _ := cursorAt(t, cfg); pos.MomentumHeight != 10 {
-		t.Fatalf("cursor = %+v, a halted reorg must not move it", pos)
-	}
+	atTen()
+	haltNames(t, runUntil(t, cfg, never), "every momentum height")
+	atTen()
+	cfg.RollbackReorg = []types.Hash{momHash(10, 0)}
+	haltNames(t, runUntil(t, cfg, never), "every momentum height")
+	atTen()
 }
 
-func TestReorgBeforeTheFirstCommitRollsBackToGenesis(t *testing.T) {
+func TestReorgBeforeTheFirstCommitHaltsAndARestartResyncs(t *testing.T) {
 	t.Parallel()
 	// Momenta 1-6 hold nothing for the domain, so the follower consumes them without any commit.
 	a := buildShape(1, 6, saltFrom(1<<62, 0), func(uint64) int { return 0 })
@@ -1061,84 +1313,23 @@ func TestReorgBeforeTheFirstCommitRollsBackToGenesis(t *testing.T) {
 		t.Fatalf("window = %v before the first commit", w)
 	}
 
-	l.step(b, 12)
-	if err := l.stop(); err != nil {
+	src.set(b, 12)
+	haltNames(t, l.exit(), "deeper than confirmationDepth", "no committed cursor yet")
+	if _, ok := cursorAt(t, cfg); ok {
+		t.Fatalf("a cursor exists after the halt")
+	}
+
+	err := runUntil(t, cfg, func() bool {
+		pos, ok := cursorAt(t, cfg)
+		return ok && pos.MomentumHeight == 10
+	})
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	assertMatchesReference(t, cfg, refPos, refInputs)
 }
 
-// rolledBelowWindow drives a run whose first reorg lands below every recorded window entry: two
-// commits (cursors 4 and 10, window 8-10), then a fork at 9 that selects the snapshot at 4. The
-// post-fork chain holds nothing for the domain, so nothing commits afterwards and the recorded
-// window stays the single cursor entry.
-func rolledBelowWindow(t *testing.T) *live {
-	t.Helper()
-	a := buildShape(1, 10, saltFrom(1<<62, 0), func(h uint64) int {
-		if h <= 4 || h == 10 {
-			return 1
-		}
-		return 0
-	})
-	b := buildShape(1, 12, saltFrom(9, 1), func(h uint64) int {
-		if h <= 4 {
-			return 1
-		}
-		return 0
-	})
-	src := &chainSource{}
-	cfg := validConfig(t, src)
-	l := startRun(t, cfg, src, scriptDomain{})
-	l.step(a, 6)
-	l.step(a, 12)
-	if w := windowOf(t, cfg); !reflect.DeepEqual(w, refs(8, 10, 0)) {
-		t.Fatalf("window before the reorg = %v", w)
-	}
-
-	src.set(b, 14)
-	l.waitFor("re-derivation from momentum 5", func() bool { return src.requestedFrom(5) })
-	l.settle()
-	pos, _ := cursorAt(t, cfg)
-	if pos.MomentumHeight != 4 || pos.MomentumHash != momHash(4, 0) {
-		t.Fatalf("cursor after the rollback = %+v, want the snapshot at momentum 4", pos)
-	}
-	if w := windowOf(t, cfg); !reflect.DeepEqual(w, refs(4, 4, 0)) {
-		t.Fatalf("window after the rollback = %v, want the single cursor entry", w)
-	}
-	return l
-}
-
-func TestSecondReorgAfterSingleEntryWindow(t *testing.T) {
-	t.Parallel()
-
-	t.Run("below the single entry halts", func(t *testing.T) {
-		t.Parallel()
-		l := rolledBelowWindow(t)
-		c := buildShape(1, 14, saltFrom(4, 2), dense)
-		l.src.set(c, 16)
-		err := l.exit()
-		if !errors.Is(err, recovery.ErrHalted) || !strings.Contains(err.Error(), "below every") {
-			t.Fatalf("Run = %v, want an ErrHalted naming a fork below every recorded height", err)
-		}
-		if pos, _ := cursorAt(t, l.cfg); pos.MomentumHeight != 4 {
-			t.Fatalf("cursor = %+v, a halted reorg must not move it", pos)
-		}
-	})
-
-	t.Run("at or above the single entry rolls back and completes", func(t *testing.T) {
-		t.Parallel()
-		l := rolledBelowWindow(t)
-		c := buildShape(1, 14, saltFrom(5, 2), dense)
-		_, refPos, refInputs := reference(t, c, 16)
-		l.step(c, 16)
-		if err := l.stop(); err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		assertMatchesReference(t, l.cfg, refPos, refInputs)
-	})
-}
-
-func TestReorgAboveTheLastCommitKeepsTheFullWindow(t *testing.T) {
+func TestReorgAboveTheCursorHaltsAndARestartResumes(t *testing.T) {
 	t.Parallel()
 	// Momenta 11 and 12 hold nothing for the domain: the follower consumes past the last commit
 	// (momentum 10) without committing again.
@@ -1149,9 +1340,8 @@ func TestReorgAboveTheLastCommitKeepsTheFullWindow(t *testing.T) {
 		return 0
 	}
 	x := buildShape(1, 12, saltFrom(1<<62, 0), inputsThrough10)
-	b := buildShape(1, 14, saltFrom(11, 1), inputsThrough10)
-	c := buildShape(1, 16, saltFrom(10, 2), dense)
-	_, refPos, refInputs := reference(t, c, 18)
+	b := buildShape(1, 16, saltFrom(11, 1), dense)
+	_, refPos, refInputs := reference(t, b, 16)
 
 	src := &chainSource{}
 	cfg := validConfig(t, src)
@@ -1167,8 +1357,7 @@ func TestReorgAboveTheLastCommitKeepsTheFullWindow(t *testing.T) {
 
 	// Only momenta strictly above the committed height are rewritten.
 	src.set(b, 16)
-	l.waitFor("re-derivation from momentum 11", func() bool { return src.requestedFrom(11) })
-	l.settle()
+	haltNames(t, l.exit(), "deeper than confirmationDepth")
 	if after, _ := cursorAt(t, cfg); after != before {
 		t.Fatalf("cursor = %+v after a reorg above it, want %+v", after, before)
 	}
@@ -1176,9 +1365,11 @@ func TestReorgAboveTheLastCommitKeepsTheFullWindow(t *testing.T) {
 		t.Fatalf("window = %v, want the full three-entry window 8-10", w)
 	}
 
-	// A second reorg forking inside that window, before any further commit.
-	l.step(c, 18)
-	if err := l.stop(); err != nil {
+	err := runUntil(t, cfg, func() bool {
+		pos, ok := cursorAt(t, cfg)
+		return ok && pos.MomentumHeight == 14
+	})
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	assertMatchesReference(t, cfg, refPos, refInputs)
@@ -1233,7 +1424,7 @@ func TestAnchorVerificationDuringTheRun(t *testing.T) {
 				t.Fatalf("cursor = %+v", pos)
 			}
 			if seq == 10 {
-				records, _ := recovery.ListBatchRecords(layoutOf(t, cfg))
+				records, _ := recoverytest.BatchRecords(layoutOf(t, cfg))
 				inside := false
 				for _, r := range records {
 					inside = inside || (r.FirstInputSeq < seq && seq < r.LastInputSeq)
@@ -1589,7 +1780,7 @@ func TestCommitWaitsForCarriedInput(t *testing.T) {
 	if inputs := derivedInputs(t, cfg); !reflect.DeepEqual(inputs, refInputs) {
 		t.Fatalf("derived inputs = %v, want %v", inputs, refInputs)
 	}
-	records, _ := recovery.ListBatchRecords(layoutOf(t, cfg))
+	records, _ := recoverytest.BatchRecords(layoutOf(t, cfg))
 	if len(records) != 6 {
 		t.Fatalf("%d batch records, want one per input (6)", len(records))
 	}
@@ -1604,8 +1795,8 @@ func TestCommitBoundaryClosesAtAMomentumBoundary(t *testing.T) {
 	t.Cleanup(func() { commitInputInterval = old })
 
 	f, err := ledger.New(ledger.Config{
-		RuntimeConfig: codec.Phase1RuntimeConfig,
-		DomainID:      1, ConfirmationDepth: 2, StartHeight: 1,
+		Configs:  ledgertest.Configs{New: codec.Phase1RuntimeConfig()},
+		DomainID: 1, ConfirmationDepth: 2, StartHeight: 1,
 		Source: streamSource{perRead: 1}, Assignments: streamSource{perRead: 1},
 	})
 	if err != nil {
@@ -1731,7 +1922,7 @@ func TestOnCommitReportsDurableCommitments(t *testing.T) {
 		}
 		all = append(all, c...)
 	}
-	records, err := recovery.ListBatchRecords(layout)
+	records, err := recoverytest.BatchRecords(layout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1875,6 +2066,106 @@ func TestWithdrawalsRebuiltOnCommitAndRecover(t *testing.T) {
 	}
 }
 
+// TestWithdrawalsMissingBundleHalts checks that a committed bundle
+// that disappears after boot halts the run on the withdrawals path
+// of a commit hand-off, where an unreadable one ends it unhalted. The
+// OnCommit hook deletes the bundle just before it calls the
+// withdrawals function, so boot's bundle check has already passed.
+func TestWithdrawalsMissingBundleHalts(t *testing.T) {
+	src := &chainSource{}
+	cfg := validConfig(t, src)
+	layout := layoutOf(t, cfg)
+	var deleted uint64
+	cfg.OnCommit = func(cs []codec.BatchCommitment, fn Withdrawals) error {
+		if len(cs) == 0 {
+			return nil
+		}
+		files, err := filepath.Glob(filepath.Join(layout.Bundles, fmt.Sprintf("%x*", cs[0].DAHash[:])))
+		if err != nil || len(files) != 1 {
+			return fmt.Errorf("bundle files for batch %d: %v, %v", cs[0].BatchID, files, err)
+		}
+		if err := os.Remove(files[0]); err != nil {
+			return err
+		}
+		deleted = cs[0].BatchID
+		_, err = fn(cs[0])
+		return err
+	}
+
+	chain := buildChain(t, 10, 0)
+	l := startRun(t, cfg, src, capDomain{})
+	err := l.advance(chain, 4)
+	if err == nil {
+		err = l.exit()
+	}
+	if !errors.Is(err, recovery.ErrHalted) || errors.Is(err, recovery.ErrBundleRead) {
+		t.Fatalf("Run = %v, want ErrHalted and not ErrBundleRead", err)
+	}
+	if want := fmt.Sprintf("batch %d withdrawals", deleted); !strings.Contains(err.Error(), want) {
+		t.Fatalf("Run = %v, want it to name %q", err, want)
+	}
+}
+
+// TestWithdrawalsBundleReadFailureIsTransient checks that a committed
+// bundle the file system fails to read ends Run unhalted, and that a
+// later run reads it again once it is readable.
+func TestWithdrawalsBundleReadFailureIsTransient(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file modes do not restrict the root user")
+	}
+	src := &chainSource{}
+	cfg := validConfig(t, src)
+	layout := layoutOf(t, cfg)
+	var first withdrawalsLog
+	first.attach(&cfg)
+
+	chain := buildChain(t, 10, 0)
+	l := startRun(t, cfg, src, capDomain{})
+	l.step(chain, 4)
+	l.step(chain, 8)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(first.commits) < 2 {
+		t.Fatalf("%d committed batches, want at least 2", len(first.commits))
+	}
+
+	bad := first.commits[len(first.commits)-1]
+	files, err := filepath.Glob(filepath.Join(layout.Bundles, fmt.Sprintf("%x*", bad.DAHash[:])))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("bundle files for batch %d: %v, %v", bad.BatchID, files, err)
+	}
+	if err := os.Chmod(files[0], 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(files[0], 0o644) })
+
+	var second withdrawalsLog
+	second.attach(&cfg)
+	l = startRun(t, cfg, src, capDomain{})
+	err = l.exit()
+	if !errors.Is(err, recovery.ErrBundleRead) || errors.Is(err, recovery.ErrHalted) || errors.Is(err, recovery.ErrSourceUnavailable) {
+		t.Fatalf("Run = %v, want ErrBundleRead and neither sentinel", err)
+	}
+	if want := fmt.Sprintf("batch %d withdrawals", bad.BatchID); !strings.Contains(err.Error(), want) {
+		t.Fatalf("Run = %v, want it to name %q", err, want)
+	}
+
+	if err := os.Chmod(files[0], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var third withdrawalsLog
+	third.attach(&cfg)
+	l = startRun(t, cfg, src, capDomain{})
+	l.settle()
+	if err := l.stop(); err != nil {
+		t.Fatalf("third Run: %v", err)
+	}
+	for _, c := range first.commits {
+		requireHandOff(t, c, third.recovered[c.BatchID])
+	}
+}
+
 // --- OnRecover ---
 
 // recoverEvent is one OnCommit or OnRecover call, in call order.
@@ -2001,46 +2292,6 @@ func TestOnRecoverReportsUnfinalizedBatches(t *testing.T) {
 		return 1
 	})
 
-	t.Run("in-loop rollback sends OnRecover before the next commit", func(t *testing.T) {
-		t.Parallel()
-		src := &chainSource{}
-		cfg := validConfig(t, src)
-		var log eventLog
-		log.attach(&cfg)
-		l := startRun(t, cfg, src, scriptDomain{})
-		l.step(a, 4)
-		l.step(a, 8)
-		l.step(a, 12)
-		l.settle() // the cursor moves before OnCommit runs; wait for the loop to finish the commit
-		pre, _ := cursorAt(t, cfg)
-		preLen := len(log.snapshot())
-		l.step(b, 18)
-		if err := l.stop(); err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		evs := log.snapshot()
-		commitAt := -1
-		for i := preLen; i < len(evs); i++ {
-			if !evs[i].recovered {
-				commitAt = i
-				break
-			}
-		}
-		if commitAt < 0 {
-			t.Fatalf("no OnCommit after the reorg")
-		}
-		if commitAt == preLen {
-			t.Fatalf("no OnRecover between the reorg and the next OnCommit")
-		}
-		rec := evs[commitAt-1]
-		if rec.next >= pre.NextBatchID {
-			t.Fatalf("OnRecover nextBatchID = %d, want below %d", rec.next, pre.NextBatchID)
-		}
-		if got := evs[commitAt].cs[0].BatchID; got != rec.next {
-			t.Fatalf("first OnCommit batchId = %d, want the OnRecover nextBatchID %d", got, rec.next)
-		}
-	})
-
 	t.Run("boot rollback sends one OnRecover before any commit", func(t *testing.T) {
 		t.Parallel()
 		src := &chainSource{}
@@ -2056,6 +2307,7 @@ func TestOnRecoverReportsUnfinalizedBatches(t *testing.T) {
 
 		var log eventLog
 		log.attach(&cfg)
+		cfg.RollbackReorg = []types.Hash{pre.MomentumHash}
 		src.set(b, 18)
 		l = startRun(t, cfg, src, scriptDomain{})
 		l.waitFor("cursor past the pre-reorg height", func() bool {
@@ -2079,8 +2331,9 @@ func TestOnRecoverReportsUnfinalizedBatches(t *testing.T) {
 
 // --- transient vs. halted local failures ---
 
-// TestCommitAndLocalWriteFailures checks that a failed recovery.Commit and a failed OnCommit are
-// transient, while a local write outside recovery.Commit still halts.
+// TestCommitAndLocalWriteFailures checks that a failed
+// recovery.Commit, a failed OnCommit and a failed bundle or receipt
+// sidecar write are all transient.
 func TestCommitAndLocalWriteFailures(t *testing.T) {
 	chain := buildChain(t, 10, 0)
 
@@ -2125,7 +2378,7 @@ func TestCommitAndLocalWriteFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("bundle write failure halts", func(t *testing.T) {
+	t.Run("bundle write failure is transient", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses directory permissions")
 		}
@@ -2138,15 +2391,16 @@ func TestCommitAndLocalWriteFailures(t *testing.T) {
 		}
 		denyWritesOnRecover(t, &cfg, layout.Bundles)
 		runErr := runUntil(t, cfg, func() bool { return false })
-		if !errors.Is(runErr, recovery.ErrHalted) || errors.Is(runErr, recovery.ErrSourceUnavailable) {
-			t.Fatalf("Run = %v, want ErrHalted, not ErrSourceUnavailable", runErr)
+		if !errors.Is(runErr, batch.ErrStore) || errors.Is(runErr, recovery.ErrHalted) || errors.Is(runErr, recovery.ErrSourceUnavailable) {
+			t.Fatalf("Run = %v, want batch.ErrStore and neither sentinel", runErr)
 		}
 		if _, ok := cursorAt(t, cfg); ok {
 			t.Fatalf("cursor exists after a bundle write failure")
 		}
+		requireRestartCommits(t, cfg)
 	})
 
-	t.Run("receipt write failure halts", func(t *testing.T) {
+	t.Run("receipt write failure is transient", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses directory permissions")
 		}
@@ -2159,17 +2413,31 @@ func TestCommitAndLocalWriteFailures(t *testing.T) {
 		}
 		denyWritesOnRecover(t, &cfg, layout.Receipts)
 		runErr := runUntil(t, cfg, func() bool { return false })
-		if !errors.Is(runErr, recovery.ErrHalted) || errors.Is(runErr, recovery.ErrSourceUnavailable) {
-			t.Fatalf("Run = %v, want ErrHalted, not ErrSourceUnavailable", runErr)
+		if !errors.Is(runErr, batch.ErrStore) || errors.Is(runErr, recovery.ErrHalted) || errors.Is(runErr, recovery.ErrSourceUnavailable) {
+			t.Fatalf("Run = %v, want batch.ErrStore and neither sentinel", runErr)
 		}
 		if _, ok := cursorAt(t, cfg); ok {
 			t.Fatalf("cursor exists after a receipt write failure")
 		}
-		records, err := recovery.ListBatchRecords(layout)
+		records, err := recoverytest.BatchRecords(layout)
 		if err != nil || len(records) != 0 {
 			t.Fatalf("batch records = %v, %v, want none", records, err)
 		}
+		requireRestartCommits(t, cfg)
 	})
+}
+
+// requireRestartCommits runs cfg again without its OnRecover hook
+// and requires a nil result and a cursor.
+func requireRestartCommits(t *testing.T, cfg Config) {
+	t.Helper()
+	cfg.OnRecover = nil
+	if err := runUntil(t, cfg, func() bool { _, ok := cursorAt(t, cfg); return ok }); err != nil {
+		t.Fatalf("restarted Run = %v, want nil", err)
+	}
+	if _, ok := cursorAt(t, cfg); !ok {
+		t.Fatalf("no cursor after the restarted Run")
+	}
 }
 
 // denyWritesOnRecover makes dir read-only from cfg's OnRecover hook, which the loop calls after
@@ -2189,8 +2457,8 @@ func denyWritesOnRecover(t *testing.T, cfg *Config, dir string) {
 // --- lagging source during a reorg ---
 
 // lagSource makes a ranged read below a chosen height return nothing once armed, without
-// touching FrontierHeight, so a reorg's ForkParent search finds the source unavailable rather
-// than forked.
+// touching FrontierHeight, so a boot's window read finds the source
+// unavailable rather than forked.
 type lagSource struct {
 	*chainSource
 	below uint64
@@ -2204,11 +2472,14 @@ func (s *lagSource) DetailedMomentumsByHeight(height, count uint64) ([]*nom.Deta
 	return s.chainSource.DetailedMomentumsByHeight(height, count)
 }
 
-// TestReorgWithLaggingSourceIsUnavailable checks that a reorg whose ForkParent search cannot
-// read far enough back ends unavailable rather than halted.
-func TestReorgWithLaggingSourceIsUnavailable(t *testing.T) {
+// TestRollbackReorgWaitsOutALaggingSource checks that a boot whose
+// window read cannot reach far enough back ends unavailable rather than
+// halted, and that the same entry rolls back once the source catches
+// up.
+func TestRollbackReorgWaitsOutALaggingSource(t *testing.T) {
 	a := buildShape(1, 12, saltFrom(1<<62, 0), dense)
 	b := buildShape(1, 16, saltFrom(9, 1), dense)
+	_, refPos, refInputs := reference(t, b, 18)
 
 	inner := &chainSource{}
 	src := &lagSource{chainSource: inner, below: 10}
@@ -2217,17 +2488,30 @@ func TestReorgWithLaggingSourceIsUnavailable(t *testing.T) {
 	l.step(a, 4)
 	l.step(a, 8)
 	l.step(a, 12)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 
 	src.lag.Store(true)
 	inner.set(b, 18)
-
-	err := l.exit()
+	cfg.RollbackReorg = []types.Hash{momHash(10, 0)}
+	err := runUntil(t, cfg, never)
 	if !errors.Is(err, recovery.ErrSourceUnavailable) || errors.Is(err, recovery.ErrHalted) {
 		t.Fatalf("Run = %v, want ErrSourceUnavailable, not ErrHalted", err)
 	}
 	if pos, ok := cursorAt(t, cfg); !ok || pos.MomentumHeight != 10 {
 		t.Fatalf("cursor = %+v, ok %v, want momentum height 10", pos, ok)
 	}
+
+	src.lag.Store(false)
+	err = runUntil(t, cfg, func() bool {
+		pos, ok := cursorAt(t, cfg)
+		return ok && pos.MomentumHeight == 16
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	assertMatchesReference(t, cfg, refPos, refInputs)
 }
 
 func TestRunPersistsInputTrailInCursor(t *testing.T) {
@@ -2296,8 +2580,10 @@ func (s valuedSource) Assignment(domainID uint32, height uint64, hash types.Hash
 			}
 			trail = ledger.InputTrail{MomentumHeight: in.Ctx.MomentumHeight, MomentumOrdinal: in.Ctx.MomentumInputOrdinal}
 			prev = codec.NextInputChainValue(prev, codec.InputRecord{
-				InputEncoding: in.Payload, MomentumHeight: in.Ctx.MomentumHeight, MomentumTime: in.Ctx.MomentumTime,
+				InputEncoding: in.Payload, GlobalInputIndex: in.Ctx.GlobalInputIndex, MomentumInputOrdinal: in.Ctx.MomentumInputOrdinal,
+				MomentumHeight: in.Ctx.MomentumHeight, MomentumTime: in.Ctx.MomentumTime,
 				MomentumHash: in.Ctx.MomentumHash, L1Sender: in.Ctx.L1Sender, UsedPlasma: in.Ctx.UsedPlasma, Fee: in.Fee,
+				RuntimeConfigHash: types.NewHash(s.cfg.Encode()),
 			})
 			e.InputChainValueAfter = prev
 			if dm.Momentum.Height == height {
@@ -2318,7 +2604,7 @@ func (s valuedSource) Assignment(domainID uint32, height uint64, hash types.Hash
 
 func TestRunResumesInputChainFromPersistedTrail(t *testing.T) {
 	chain := &chainSource{frontier: 12, moms: buildChain(t, 10, 0)}
-	src := valuedSource{chainSource: chain, cfg: codec.Phase1RuntimeConfig}
+	src := valuedSource{chainSource: chain, cfg: codec.Phase1RuntimeConfig()}
 	cfg := validConfig(t, chain)
 	cfg.Assignments = src
 
@@ -2342,5 +2628,62 @@ func TestRunResumesInputChainFromPersistedTrail(t *testing.T) {
 	second, _ := cursorAt(t, cfg)
 	if second.Trail.ChainValue == first.Trail.ChainValue || second.Trail.MomentumHeight <= first.Trail.MomentumHeight {
 		t.Fatalf("trail after resume = %+v, want it advanced from %+v", second.Trail, first.Trail)
+	}
+}
+
+// bigKind8Bundle encodes a one-record bundle whose record sits under a
+// config wider than Phase 1: a chunked input with 300 KiB of chunk data
+// and a result with 4097 bytes of return data.
+func bigKind8Bundle(t *testing.T, index uint64, root types.Hash) []byte {
+	t.Helper()
+	raised := codec.Phase1RuntimeConfig()
+	raised.MaxCallPayload = 8193
+	raised.MaxReturnData = 4097
+	raised.MaxEventDataSize = 1025
+	raised.MaxChunkedPayload = 512 << 10
+
+	chunk := make([]byte, 300<<10)
+	inputData, err := codec.Input{Args: codec.ChunkedInputFinalizeArgs{TotalSize: uint64(len(chunk))}}.Encode(raised)
+	if err != nil {
+		t.Fatalf("encode input: %v", err)
+	}
+	result, err := codec.ExecutionResult{
+		Version:          codec.ExecutionResultVersion,
+		GlobalInputIndex: index,
+		PostStateRoot:    root,
+		ReturnData:       make([]byte, 4097),
+	}.Encode(raised)
+	if err != nil {
+		t.Fatalf("encode result: %v", err)
+	}
+	bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{
+		GlobalInputIndex: index,
+		InputData:        inputData,
+		ExecutionResult:  result,
+		ChunkData:        chunk,
+	}}, raised)
+	if err != nil {
+		t.Fatalf("encode bundle: %v", err)
+	}
+	return bundle
+}
+
+// TestCheckAnchorDecodesAnyConfig checks the anchor against a built
+// batch whose bundle and result a Phase 1 config refuses.
+func TestCheckAnchorDecodesAnyConfig(t *testing.T) {
+	root := types.Hash{0xAB}
+	l := &loop{
+		anchor: recovery.Anchor{LastInputSeq: 9, PostStateRoot: root},
+		verify: true,
+	}
+	b := batch.Batch{
+		Commitment: codec.BatchCommitment{BatchID: 1, FirstInputSeq: 9, LastInputSeq: 9},
+		Bundle:     bigKind8Bundle(t, 9, root),
+	}
+	if err := l.checkAnchor(b); err != nil {
+		t.Fatalf("checkAnchor = %v, want nil", err)
+	}
+	if l.verify {
+		t.Fatal("checkAnchor left verify set, want it cleared")
 	}
 }

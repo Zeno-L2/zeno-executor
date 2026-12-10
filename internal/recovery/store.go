@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -46,10 +48,11 @@ const (
 
 // Layout is the per-domain on-disk tree, rooted at
 // <storagePath>/<domainId>. Momenta is the path of
-// momentum_hashes/window.json; every other field that names a directory
-// (Snapshots, Bundles, Receipts, Batches) is that directory.
+// momentum_hashes/window.json and Recut the path of recut.json; every
+// other field that names a directory (Snapshots, Bundles, Receipts,
+// Batches) is that directory.
 type Layout struct {
-	Root, Snapshots, Bundles, Receipts, Batches, Cursor, Momenta, Meta string
+	Root, Snapshots, Bundles, Receipts, Batches, Cursor, Momenta, Meta, Pruned, Recut string
 }
 
 // ResolveLayout returns the tree for domainID under storagePath
@@ -66,6 +69,8 @@ func ResolveLayout(storagePath string, domainID uint32) Layout {
 		Cursor:    filepath.Join(root, "cursor"),
 		Momenta:   filepath.Join(root, "momentum_hashes", "window.json"),
 		Meta:      filepath.Join(root, "meta.json"),
+		Pruned:    filepath.Join(root, "pruned.json"),
+		Recut:     filepath.Join(root, "recut.json"),
 	}
 }
 
@@ -92,19 +97,21 @@ func NewLayout(storagePath string, domainID uint32) (Layout, error) {
 type Meta struct {
 	DomainID   uint32 `json:"domainId"`
 	ExecutorID string `json:"executorId"`
-	// RuntimeConfig is the hex of the runtimeConfig encoding the tree
-	// was created under.
-	RuntimeConfig string `json:"runtimeConfig"`
+	// StateFormat is the state tree format of the tree's roots.
+	// OpenMeta writes state.TreeFormat and ignores the caller's value.
+	StateFormat string `json:"stateFormat"`
 }
 
 // OpenMeta creates meta.json from want on first boot. On every later
 // boot it reads the file back and rejects a tree created for a
-// different domainId, executorId or runtimeConfig: a storage path
-// reused under another identity is a consistency fault, not a fresh
-// start. It never rewrites an existing file.
+// different domainId or executorId: a storage path reused under another
+// identity is a consistency fault, not a fresh start. It checks the
+// state tree format first: a tree that records none, or another one, is
+// refused with the resync remedy. It never rewrites an existing file.
 func OpenMeta(l Layout, want Meta) error {
+	want.StateFormat = state.TreeFormat
 	var got Meta
-	found, err := readJSON(l.Meta, &got)
+	found, err := readJSON(l.Meta, maxRootFileSize, &got)
 	if err != nil {
 		return fmt.Errorf("recovery: read meta: %w", err)
 	}
@@ -114,17 +121,18 @@ func OpenMeta(l Layout, want Meta) error {
 		}
 		return nil
 	}
+	switch got.StateFormat {
+	case state.TreeFormat:
+	case "":
+		return fmt.Errorf("recovery: storage tree records no state format, so a build before the %s state tree created it: "+resyncRemedy, state.TreeFormat, l.Root)
+	default:
+		return fmt.Errorf("recovery: storage tree is in state format %q, this build reads only %q: "+resyncRemedy, got.StateFormat, state.TreeFormat, l.Root)
+	}
 	if got.DomainID != want.DomainID {
 		return fmt.Errorf("recovery: storage tree belongs to domain %d, configured for %d", got.DomainID, want.DomainID)
 	}
 	if got.ExecutorID != want.ExecutorID {
 		return fmt.Errorf("recovery: storage tree belongs to executor %q, configured for %q", got.ExecutorID, want.ExecutorID)
-	}
-	if got.RuntimeConfig == "" {
-		return fmt.Errorf("recovery: storage tree records no runtimeConfig, so an earlier build created it: "+resyncRemedy, l.Root)
-	}
-	if got.RuntimeConfig != want.RuntimeConfig {
-		return fmt.Errorf("recovery: storage tree belongs to runtimeConfig %q, the domain's runtimeConfig is %q: the executor does not serve a domain across a runtimeConfig change", got.RuntimeConfig, want.RuntimeConfig)
 	}
 	return nil
 }
@@ -161,8 +169,12 @@ type Position struct {
 // A zero post-state root is a valid value (an empty domain state hashes to the zero root), so a
 // zero value cannot mark a torn file. Commit always writes the postStateRoot field, so a cursor
 // file without it, or with it null, is rejected.
+//
+// The cursor is read through ReadRegularFile with maxRootFileSize: a
+// cursor that is not a regular file, or is above that size, is an
+// error.
 func ReadCursor(l Layout) (Position, bool, error) {
-	data, err := os.ReadFile(l.Cursor)
+	data, err := ReadRegularFile(l.Cursor, maxRootFileSize)
 	if errors.Is(err, os.ErrNotExist) {
 		return Position{}, false, nil
 	}
@@ -216,6 +228,16 @@ type BatchRecord struct {
 	// Commitment is codec.BatchCommitment.Encode() of the batch. It is omitted when empty, so
 	// adding it needs no format version or migration.
 	Commitment []byte `json:"commitment,omitempty"`
+	// InputFees lists the fee of each input of the batch whose fee is
+	// not zero, ascending by InputSeq. It is omitted when every fee is
+	// zero.
+	InputFees []InputFee `json:"inputFees,omitempty"`
+}
+
+// InputFee is the fee one input of a batch paid on L1.
+type InputFee struct {
+	InputSeq uint64   `json:"inputSeq"`
+	Fee      *big.Int `json:"fee"`
 }
 
 func batchPath(l Layout, id uint64) string {
@@ -238,10 +260,10 @@ func parseBatchFile(name string) (uint64, bool) {
 
 // ReadBatchRecord returns the batch record for id. ok is false when no
 // record file exists for id, and when the file's batchId differs from
-// id, which ListBatchRecords skips the same way.
+// id, which boot's pass over batches/ skips the same way.
 func ReadBatchRecord(l Layout, id uint64) (BatchRecord, bool, error) {
 	var rec BatchRecord
-	found, err := readRecordJSON(batchPath(l, id), &rec)
+	found, err := readJSON(batchPath(l, id), MaxBatchRecordSize, &rec)
 	if err != nil {
 		return BatchRecord{}, false, fmt.Errorf("recovery: read batch record %d: %w", id, err)
 	}
@@ -249,45 +271,6 @@ func ReadBatchRecord(l Layout, id uint64) (BatchRecord, bool, error) {
 		return BatchRecord{}, false, nil
 	}
 	return rec, true, nil
-}
-
-// ListBatchRecords returns every committed batch record, ascending by batchId. A file whose
-// name does not parse as a zero-padded batch id is skipped: a crash between the atomic-write
-// helper's create and its rename leaves a temporary in the same directory. A file whose decoded
-// BatchID does not match the id its name encodes is also skipped, so a partial overwrite or a
-// file dropped into the directory cannot shadow the record its name promises.
-func ListBatchRecords(l Layout) ([]BatchRecord, error) {
-	entries, err := os.ReadDir(l.Batches)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("recovery: list batch records: %w", err)
-	}
-	type named struct {
-		id   uint64
-		file string
-	}
-	var files []named
-	for _, e := range entries {
-		if id, ok := parseBatchFile(e.Name()); ok && !e.IsDir() {
-			files = append(files, named{id, e.Name()})
-		}
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].id < files[j].id })
-
-	out := make([]BatchRecord, 0, len(files))
-	for _, f := range files {
-		var rec BatchRecord
-		if _, err := readJSON(filepath.Join(l.Batches, f.file), &rec); err != nil {
-			return nil, fmt.Errorf("recovery: read batch record %s: %w", f.file, err)
-		}
-		if rec.BatchID != f.id {
-			continue
-		}
-		out = append(out, rec)
-	}
-	return out, nil
 }
 
 // MomentumRef is one height-to-hash entry of the reorg-detection window. It is the JSON shape of
@@ -303,7 +286,7 @@ type MomentumRef struct {
 // cursor, which ForkParent does.
 func ReadMomentumWindow(l Layout) ([]MomentumRef, error) {
 	var w []MomentumRef
-	if _, err := readJSON(l.Momenta, &w); err != nil {
+	if _, err := readJSON(l.Momenta, maxRootFileSize, &w); err != nil {
 		return nil, fmt.Errorf("recovery: read momentum window: %w", err)
 	}
 	if err := checkContiguous(w); err != nil {
@@ -331,28 +314,43 @@ func checkContiguous(w []MomentumRef) error {
 	return nil
 }
 
-// PruneAbove deletes every batch record, snapshot and window entry above pos — the artifacts a
-// crash before a cursor write, or a rollback off a retracted branch, leaves behind. A snapshot
-// is above pos when its embedded Position has a higher MomentumHeight or a higher LastInputSeq.
-// A committed snapshot above pos exceeds it on both fields: every commit records at least one
-// batch and a batch never has zero inputs, so LastInputSeq strictly increases across commits
-// exactly as MomentumHeight does. Both comparisons are kept so the rule is total over whatever
-// is on disk, since ListSnapshots returns files rather than a commit history, and a file that
-// exceeds pos on one field only is not a valid rollback target under any reading. A fresh
-// (zero) position deletes everything, with no special case: momentum heights are 1-based, so
-// every window entry and every snapshot is above height 0, and every BatchID is at or above 0.
-// Boot and Rollback both call it before the store is opened and before any snapshot is
-// selected, so nothing above the position can be loaded or chosen later.
-func PruneAbove(l Layout, pos Position) error {
-	entries, err := os.ReadDir(l.Batches)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+// PruneAbove deletes every batch record, snapshot and window entry
+// above pos: the artifacts a crash before a cursor write, or a
+// rollback off a retracted branch, leaves behind. A snapshot is above
+// pos when its embedded Position has a higher MomentumHeight or a
+// higher LastInputSeq. A committed snapshot above pos exceeds it on
+// both fields: every commit records at least one batch and a batch
+// never has zero inputs, so LastInputSeq strictly increases across
+// commits exactly as MomentumHeight does. Both comparisons are kept so
+// the rule is total over whatever is on disk, since ListSnapshots
+// returns files rather than a commit history, and a file that exceeds
+// pos on one field only is not a valid rollback target under any
+// reading. A fresh (zero) position deletes everything, with no special
+// case: momentum heights are 1-based, so every window entry and every
+// snapshot is above height 0, and every BatchID is at or above 0. Boot
+// calls it before the store is opened and before any snapshot is
+// selected, so nothing above the position can be loaded or chosen
+// later. Rollback calls it after its cursor write, having selected
+// only a snapshot at or below the fork parent. It lists batches/
+// listStep entries at a time, calling progress, when non-nil, after
+// each read, and removes the records it found above pos once the
+// listing ends, calling progress after every listStep removals.
+func PruneAbove(l Layout, pos Position, progress func()) error {
+	var above []uint64
+	err := walkDir(l.Batches, progress, func(e os.DirEntry) {
+		if id, ok := parseBatchFile(e.Name()); ok && id >= pos.NextBatchID {
+			above = append(above, id)
+		}
+	})
+	if err != nil {
 		return fmt.Errorf("recovery: prune batch records: %w", err)
 	}
-	for _, e := range entries {
-		if id, ok := parseBatchFile(e.Name()); ok && id >= pos.NextBatchID {
-			if err := os.Remove(filepath.Join(l.Batches, e.Name())); err != nil {
-				return fmt.Errorf("recovery: prune batch record %s: %w", e.Name(), err)
-			}
+	for i, id := range above {
+		if err := os.Remove(batchPath(l, id)); err != nil {
+			return fmt.Errorf("recovery: prune batch record %s: %w", filepath.Base(batchPath(l, id)), err)
+		}
+		if progress != nil && (i+1)%listStep == 0 {
+			progress()
 		}
 	}
 
@@ -380,6 +378,185 @@ func PruneAbove(l Layout, pos Position) error {
 	}
 	if len(kept) != len(window) {
 		return writeMomentumWindow(l, kept)
+	}
+	return nil
+}
+
+// pruneStep is how many directory entries scanBatches lists and reads,
+// how many records checkBundles checks, or how many files prune
+// removes, between two progress calls. It is a variable so this
+// package's tests can lower it.
+var pruneStep = 4096
+
+// listStep is how many directory entries walkDir reads between two
+// progress calls. It is a variable so this package's tests can lower
+// it.
+var listStep = 4096
+
+// walkDir calls fn with each entry of dir, reading listStep entries at
+// a time, and calls progress, when non-nil, after each read that
+// returns an entry. It holds one read's entries at a time. A missing
+// dir has no entries.
+func walkDir(dir string, progress func(), fn func(os.DirEntry)) error {
+	f, err := os.Open(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for {
+		entries, err := f.ReadDir(listStep)
+		for _, e := range entries {
+			fn(e)
+		}
+		if len(entries) > 0 && progress != nil {
+			progress()
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// batchScan is boot's one pass over batches/ against the finalized
+// anchor.
+type batchScan struct {
+	// holder is the record whose range holds the anchor's input, or nil.
+	holder *BatchRecord
+	// below lists the ids of the records whose LastInputSeq is below the
+	// anchor's input, when the pass was asked to collect them.
+	below []uint64
+	// above holds the records whose id is below the pass's next and
+	// whose LastInputSeq is above the anchor's input, or every such
+	// record when there is no anchor, ascending by BatchID.
+	above []BatchRecord
+	// firstRecord is the lowest id among the records whose id is below
+	// the pass's next and that the pass does not list in below, valid
+	// when haveRecords is set.
+	firstRecord uint64
+	haveRecords bool
+}
+
+// scanBatches reads every record file in batches/ once, pruneStep
+// entries at a time, calling progress, when non-nil, after each step.
+// It deletes nothing. It collects below only when prunable is true. A
+// file whose name is not a batch id, a directory, and a record whose
+// content names another batch id are left out. It reads each record
+// through readJSON with MaxBatchRecordSize, so a record above
+// MaxBatchRecordSize, a symlink or any other non-regular file fails
+// the pass. A record whose id is at or above next is never
+// in above. It also reports the lowest id below next among the records
+// it keeps, which are those it does not list in below.
+func scanBatches(l Layout, anchor Anchor, haveAnchor, prunable bool, next uint64, progress func()) (batchScan, error) {
+	var scan batchScan
+	f, err := os.Open(l.Batches)
+	if errors.Is(err, os.ErrNotExist) {
+		return scan, nil
+	}
+	if err != nil {
+		return scan, fmt.Errorf("recovery: list batch records: %w", err)
+	}
+	defer f.Close()
+	for {
+		entries, err := f.ReadDir(pruneStep)
+		for _, e := range entries {
+			id, ok := parseBatchFile(e.Name())
+			if !ok || e.IsDir() {
+				continue
+			}
+			var rec BatchRecord
+			found, rerr := readJSON(filepath.Join(l.Batches, e.Name()), MaxBatchRecordSize, &rec)
+			if rerr != nil {
+				return batchScan{}, fmt.Errorf("recovery: read batch record %s: %w", e.Name(), rerr)
+			}
+			if !found || rec.BatchID != id {
+				continue
+			}
+			if id < next && (!haveAnchor || rec.LastInputSeq > anchor.LastInputSeq) {
+				scan.above = append(scan.above, rec)
+			}
+			pruned := haveAnchor && prunable && rec.LastInputSeq < anchor.LastInputSeq
+			if id < next && !pruned && (!scan.haveRecords || id < scan.firstRecord) {
+				scan.firstRecord, scan.haveRecords = id, true
+			}
+			if !haveAnchor {
+				continue
+			}
+			if rec.LastInputSeq < anchor.LastInputSeq {
+				if prunable {
+					scan.below = append(scan.below, id)
+				}
+			} else if rec.FirstInputSeq <= anchor.LastInputSeq && (scan.holder == nil || scan.holder.BatchID > rec.BatchID) {
+				scan.holder = &rec
+			}
+		}
+		if len(entries) > 0 && progress != nil {
+			progress()
+		}
+		if errors.Is(err, io.EOF) {
+			sort.Slice(scan.above, func(i, j int) bool { return scan.above[i].BatchID < scan.above[j].BatchID })
+			return scan, nil
+		}
+		if err != nil {
+			return batchScan{}, fmt.Errorf("recovery: list batch records: %w", err)
+		}
+	}
+}
+
+// pruneMark is pruned.json. BelowInputSeq is the highest finalized
+// anchor input a prune has deleted records under. That prune ran under
+// an anchor Reconcile verified, and it deleted, or was about to delete,
+// every batch record that then ended below BelowInputSeq.
+// A boot that resumes below BelowInputSeq lowers it to just above its
+// position, and a boot from genesis removes the file.
+type pruneMark struct {
+	BelowInputSeq uint64 `json:"belowInputSeq"`
+}
+
+// readPruneMark returns pruned.json's BelowInputSeq. ok is false when
+// the file does not exist.
+func readPruneMark(l Layout) (below uint64, ok bool, err error) {
+	var m pruneMark
+	ok, err = readJSON(l.Pruned, maxRootFileSize, &m)
+	if err != nil {
+		return 0, false, fmt.Errorf("recovery: read prune mark: %w", err)
+	}
+	return m.BelowInputSeq, ok, nil
+}
+
+// prune deletes the batch records ids names, each of which ends below
+// anchor.LastInputSeq, calling progress, when non-nil, after each
+// pruneStep removals. Before it deletes any, it raises pruned.json to
+// anchor.LastInputSeq; it never lowers it. A failure to write
+// pruned.json is logged and prune deletes nothing. A file it fails to
+// remove is logged and left. Removals are not synced: one a power loss
+// undoes is repeated at the next boot.
+func prune(l Layout, anchor Anchor, ids []uint64, progress func()) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	below, ok, err := readPruneMark(l)
+	if err != nil {
+		return err
+	}
+	if !ok || below < anchor.LastInputSeq {
+		if err := writeJSON(l.Pruned, pruneMark{BelowInputSeq: anchor.LastInputSeq}, privateFileMode); err != nil {
+			log.Printf("recovery: write prune mark %s: %v; no batch record deleted", filepath.Base(l.Pruned), err)
+			return nil
+		}
+	}
+	for i, id := range ids {
+		if err := os.Remove(batchPath(l, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("recovery: prune finalized batch record %s: %v", filepath.Base(batchPath(l, id)), err)
+		}
+		if progress != nil && (i+1)%pruneStep == 0 {
+			progress()
+		}
 	}
 	return nil
 }
@@ -435,7 +612,8 @@ func removeSnapshot(l Layout, name string) error {
 // satisfies batch.BundleStore. Bundles are never deleted: they are the
 // only durable copy of a superseded CodeHash and of an un-finalized
 // batch's own DA payload, and a bundle orphaned by a discarded batch is
-// retained by the same rule.
+// retained by the same rule. A gateway also reads and serves the bundle
+// of every batch it indexes, finalized ones included.
 type BundleStore struct {
 	dir string
 }
@@ -475,16 +653,26 @@ func (b *BundleStore) Put(daHash types.Hash, bundle []byte) error {
 	return nil
 }
 
-// Get returns the stored bundle, verifying that its bytes still hash to daHash. A missing
-// bundle is ErrBundleMissing, which the AWAIT_DA path classifies; corrupted bytes are a plain
-// error, which halts.
+// Get returns the stored bundle, verifying that its bytes still hash
+// to daHash. A missing bundle is ErrBundleMissing, which the AWAIT_DA
+// path classifies, and a read failure wraps ErrBundleRead. Corrupted
+// bytes are a plain error. The caller decides whether each halts.
+//
+// The bundle is read through ReadRegularFile with maxBundleSize: a
+// symlink, a FIFO, any other file that is not regular, or a file above
+// that size wraps ErrBundleRead.
 func (b *BundleStore) Get(daHash types.Hash) ([]byte, error) {
-	data, err := os.ReadFile(b.path(daHash))
+	return b.get(daHash, maxBundleSize)
+}
+
+// get is Get with the size ceiling as a parameter.
+func (b *BundleStore) get(daHash types.Hash, ceiling int64) ([]byte, error) {
+	data, err := ReadRegularFile(b.path(daHash), ceiling)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: %s", ErrBundleMissing, daHash)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("recovery: read bundle %s: %w", daHash, err)
+		return nil, fmt.Errorf("%w: read %s: %w", ErrBundleRead, daHash, err)
 	}
 	if !bytes.Equal(crypto.Hash(data), daHash[:]) {
 		return nil, fmt.Errorf("recovery: bundle %s: stored bytes do not hash to the file name", daHash)
@@ -492,8 +680,10 @@ func (b *BundleStore) Get(daHash types.Hash) ([]byte, error) {
 	return data, nil
 }
 
-// Has reports whether a bundle is stored for daHash, without reading it. Boot checks presence
-// over every un-finalized batch, so it must not re-hash the whole history.
+// Has reports whether a bundle is stored for daHash, without reading
+// it. Boot checks presence over every un-finalized batch, so it must
+// not re-hash the whole history. A stat failure other than a missing
+// file wraps ErrBundleRead.
 func (b *BundleStore) Has(daHash types.Hash) (bool, error) {
 	_, err := os.Stat(b.path(daHash))
 	if err == nil {
@@ -502,12 +692,13 @@ func (b *BundleStore) Has(daHash types.Hash) (bool, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	return false, fmt.Errorf("recovery: stat bundle %s: %w", daHash, err)
+	return false, fmt.Errorf("%w: stat %s: %w", ErrBundleRead, daHash, err)
 }
 
 // ReceiptStore persists receipt sidecars by DAHash, one file each, and
 // satisfies batch.ReceiptStore. Sidecars are retained forever, as
-// bundles are.
+// bundles are: a gateway reads and serves the sidecar of every batch it
+// indexes, finalized ones included.
 type ReceiptStore struct {
 	dir string
 }
@@ -552,12 +743,34 @@ func (s *ReceiptStore) Put(daHash, receiptRoot types.Hash, sidecar []byte) error
 	return nil
 }
 
-// Commit durably records pos: it snapshots store — tagged with pos.LastInputSeq, the configured
-// stfSpecHash, and pos itself as the header's Meta, which is what lets a rollback rebuild the
-// cursor and its window from a snapshot alone — writes a record for every batch built since the
-// previous commit, reconciles window into the recorded momentum window, and renames the new
-// cursor over the old, the single step that makes everything before it durable. It then prunes
-// snapshots to the retention ladder.
+// maxSidecarSize is the receipt sidecar of the most records a batch
+// holds: a 4-byte count and, per receipt, a 4-byte length and the
+// 263-byte receipt.
+const maxSidecarSize = 4 + codec.MaxBatchInputs*(4+263)
+
+// Get returns the stored sidecar for daHash. A missing file wraps
+// ErrBundleMissing and any other read failure wraps ErrBundleRead. It
+// does not check the sidecar against a receiptRoot: the caller does.
+func (s *ReceiptStore) Get(daHash types.Hash) ([]byte, error) {
+	data, err := ReadRegularFile(s.path(daHash), maxSidecarSize)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: receipts %s", ErrBundleMissing, daHash)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: read receipts %s: %w", ErrBundleRead, daHash, err)
+	}
+	return data, nil
+}
+
+// Commit durably records pos: it snapshots store (tagged with
+// pos.LastInputSeq, the configured stfSpecHash, and pos itself as the
+// header's Meta, which is what lets a rollback rebuild the cursor and
+// its window from a snapshot alone), writes a record for every batch
+// built since the previous commit, reconciles window into the recorded
+// momentum window, and renames the new cursor over the old, the single
+// step that makes everything before it durable. It then prunes
+// snapshots to the retention ladder. It reports progress through
+// cfg.OnProgress while it writes the snapshot.
 //
 // A non-empty window argument must end at the position being committed: its last entry's Height
 // must equal pos.MomentumHeight and its Hash must equal pos.MomentumHash. That is what keeps the
@@ -594,6 +807,14 @@ func (s *ReceiptStore) Put(daHash, receiptRoot types.Hash, sidecar []byte) error
 // taken. A one-entry recorded window left by a rollback is merged when the fresh ring has not yet
 // been trimmed and replaced otherwise; neither shortens it.
 //
+// A commit whose first record's id is below the committed cursor's
+// NextBatchID replaces records. It writes recut.json after the snapshot
+// and before any record, removes the records at or above
+// pos.NextBatchID and the snapshots dropRenumbered names after the
+// cursor, and leaves recut.json for the caller to remove with
+// ClearRecut once it has reported the commit. A boot that finds the
+// file finishes the commit from it.
+//
 // A window argument that is not itself ascending and contiguous, or a non-empty one that does not
 // end at pos, is an error, returned before anything at all is written. An empty window argument
 // is a path only this package's tests take, since the runtime always commits the follower's own
@@ -617,28 +838,49 @@ func Commit(cfg Config, store *state.Store, pos Position, records []BatchRecord,
 	if err != nil {
 		return err
 	}
+	prev, havePrev, err := ReadCursor(cfg.Layout)
+	if err != nil {
+		return err
+	}
+	replace := havePrev && len(records) > 0 && records[0].BatchID < prev.NextBatchID
 
 	meta, err := json.Marshal(pos)
 	if err != nil {
 		return fmt.Errorf("recovery: encode position: %w", err)
 	}
-	snapName, err := store.SaveSnapshot(cfg.Layout.Snapshots, state.SnapshotHeader{
+	snapName, err := store.SaveSnapshotWithProgress(cfg.Layout.Snapshots, state.SnapshotHeader{
 		InputSeq:    pos.LastInputSeq,
 		STFSpecHash: cfg.STFSpecHash,
 		Meta:        meta,
-	})
+	}, cfg.progress(pos.LastInputSeq))
 	if err != nil {
 		return fmt.Errorf("recovery: %w", err)
+	}
+
+	var merged []MomentumRef
+	if len(window) > 0 {
+		merged = mergeWindow(recorded, window, cfg.ConfirmationDepth)
+	}
+	if replace {
+		j := recutJournal{From: records[0].BatchID, Prev: prev, Position: pos, Window: merged, Records: records}
+		if err := writeJSON(cfg.Layout.Recut, j, privateFileMode); err != nil {
+			return fmt.Errorf("recovery: write %s: %w", filepath.Base(cfg.Layout.Recut), err)
+		}
 	}
 
 	for _, rec := range records {
 		if err := writeJSON(batchPath(cfg.Layout, rec.BatchID), rec, readFileMode); err != nil {
 			return fmt.Errorf("recovery: write batch record %d: %w", rec.BatchID, err)
 		}
+		if replace {
+			if err := afterReplacedRecord(rec.BatchID); err != nil {
+				return err
+			}
+		}
 	}
 
 	if len(window) > 0 {
-		if err := writeMomentumWindow(cfg.Layout, mergeWindow(recorded, window, cfg.ConfirmationDepth)); err != nil {
+		if err := writeMomentumWindow(cfg.Layout, merged); err != nil {
 			return err
 		}
 	}
@@ -647,10 +889,76 @@ func Commit(cfg Config, store *state.Store, pos Position, records []BatchRecord,
 		return fmt.Errorf("recovery: write cursor: %w", err)
 	}
 
+	if replace {
+		if err := PruneAbove(cfg.Layout, pos, cfg.progress(pos.LastInputSeq)); err != nil {
+			return err
+		}
+		if err := dropRenumbered(cfg.Layout, records[0].BatchID, pos); err != nil {
+			return err
+		}
+	}
+
 	if err := retainSnapshots(cfg, pos, snapName); err != nil {
 		return err
 	}
 	return nil
+}
+
+// recutJournal is the commit recut.json describes: a commit that
+// replaces batch records. Prev is the cursor it replaces, Position the
+// cursor it writes, and Window the momentum window it writes (nil when
+// it writes none).
+type recutJournal struct {
+	From     uint64        `json:"from"`
+	Prev     Position      `json:"prev"`
+	Position Position      `json:"position"`
+	Window   []MomentumRef `json:"window,omitempty"`
+	Records  []BatchRecord `json:"records"`
+}
+
+// maxRecutSize bounds recut.json: a ceiling far above the records one
+// commit writes.
+const maxRecutSize = 1024 * MaxBatchRecordSize
+
+// afterReplacedRecord runs in Commit after each batch record a
+// replacing commit writes. Tests set it to fail the commit part way
+// through.
+var afterReplacedRecord = func(uint64) error { return nil }
+
+// dropRenumbered removes every snapshot whose position's NextBatchID is
+// above from and whose position is not keep. Such a snapshot numbers
+// the batches above from the way the replaced records did, so a
+// rollback to it would resume under the wrong ids. It syncs snapshots/
+// after the removals, so a power loss cannot bring one back.
+func dropRenumbered(l Layout, from uint64, keep Position) error {
+	snaps, err := listPositioned(l)
+	if err != nil {
+		return err
+	}
+	removed := false
+	for _, s := range snaps {
+		if s.pos.NextBatchID > from && s.pos != keep {
+			if err := removeSnapshot(l, s.info.Name); err != nil {
+				return err
+			}
+			removed = true
+		}
+	}
+	if !removed {
+		return nil
+	}
+	return syncDir(l.Snapshots)
+}
+
+// ClearRecut removes recut.json, which a missing file leaves as it is,
+// and then syncs the domain directory, so a power loss cannot bring
+// back a journal a later commit has passed. A caller that gets an error
+// must not commit again in that run.
+func ClearRecut(l Layout) error {
+	if err := os.Remove(l.Recut); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("recovery: remove %s: %w", filepath.Base(l.Recut), err)
+	}
+	return syncDir(l.Root)
 }
 
 // mergeWindow applies Commit's reconciliation rule to a non-empty window argument.
@@ -719,8 +1027,22 @@ func retainSnapshots(cfg Config, committed Position, cursorName string) error {
 	return nil
 }
 
-func readJSON(path string, v any) (bool, error) {
-	data, err := os.ReadFile(path)
+// maxRootFileSize bounds the cursor, meta.json, pruned.json and
+// momentum_hashes/window.json. The largest is the window: at most
+// MaxConfirmationDepth + 1 entries of about 125 bytes of indented
+// JSON, under 130 KB. 1 MiB is far above every one.
+const maxRootFileSize = 1 << 20
+
+// maxBundleSize is a memory ceiling on one stored bundle read, not a
+// protocol limit: the gateway reads bundles under the same ceiling.
+const maxBundleSize = 1 << 30
+
+// readJSON decodes the JSON file at path into v. It reads through
+// ReadRegularFile with maxSize, so a symlink, a FIFO, any other file
+// that is not regular, or a file above maxSize is an error. It
+// returns false and no error when the file does not exist.
+func readJSON(path string, maxSize int64, v any) (bool, error) {
+	data, err := ReadRegularFile(path, maxSize)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -734,25 +1056,11 @@ func readJSON(path string, v any) (bool, error) {
 }
 
 // MaxBatchRecordSize bounds a batch record file read through
-// ReadBatchRecord. A record is indented JSON of a few hundred bytes
-// plus the hex of its commitment; 64 KiB is far above that.
+// ReadBatchRecord or by boot's pass over batches/. A record is indented
+// JSON under 10 KiB: its fields, three hex hashes, the base64 of a
+// commitment of at most about 1.8 KB and at most 64 input fees. 64 KiB
+// is far above that.
 const MaxBatchRecordSize = 64 << 10
-
-// readRecordJSON is readJSON for one batch record: the read is
-// ReadRegularFile with MaxBatchRecordSize.
-func readRecordJSON(path string, v any) (bool, error) {
-	data, err := ReadRegularFile(path, MaxBatchRecordSize)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if err := json.Unmarshal(data, v); err != nil {
-		return false, fmt.Errorf("decode %s: %w", filepath.Base(path), err)
-	}
-	return true, nil
-}
 
 // ErrTooLarge is wrapped by ReadRegularFile's errors for a file above
 // its size limit.
@@ -783,13 +1091,22 @@ func ReadRegularFile(path string, maxSize int64) ([]byte, error) {
 	if info.Size() > maxSize {
 		return nil, fmt.Errorf("%s is %w: %d bytes, above the %d byte limit", filepath.Base(path), ErrTooLarge, info.Size(), maxSize)
 	}
-	r := io.LimitReader(f, maxSize+1)
+	return readAtMost(f, filepath.Base(path), info.Size(), maxSize)
+}
+
+// readAtMost reads r to its end. size is the length Stat reported for
+// the file name, at most maxSize, and sizes the first buffer. It reads
+// at most maxSize+1 bytes from r, so a file that grew after Stat costs
+// one byte past the limit and a buffer of about twice maxSize at most;
+// that file's error satisfies errors.Is(err, ErrTooLarge).
+func readAtMost(r io.Reader, name string, size, maxSize int64) ([]byte, error) {
+	lr := io.LimitReader(r, maxSize+1)
 	// One spare byte lets the read at end of file return without
 	// growing the buffer; it grows only for a file that grew after
 	// Stat, up to the limit.
-	data := make([]byte, 0, info.Size()+1)
+	data := make([]byte, 0, size+1)
 	for {
-		n, err := r.Read(data[len(data):cap(data)])
+		n, err := lr.Read(data[len(data):cap(data)])
 		data = data[:len(data)+n]
 		if errors.Is(err, io.EOF) {
 			break
@@ -805,7 +1122,7 @@ func ReadRegularFile(path string, maxSize int64) ([]byte, error) {
 		}
 	}
 	if int64(len(data)) > maxSize {
-		return nil, fmt.Errorf("%s is %w: it grew past the %d byte limit", filepath.Base(path), ErrTooLarge, maxSize)
+		return nil, fmt.Errorf("%s is %w: it grew past the %d byte limit", name, ErrTooLarge, maxSize)
 	}
 	return data, nil
 }
@@ -856,8 +1173,10 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return syncDir(dir)
 }
 
-// syncDir fsyncs dir itself, which is what makes a rename inside it durable.
-func syncDir(dir string) error {
+// syncDir fsyncs dir itself, which is what makes a rename or a removal
+// inside it durable. It is a variable so this package's tests can
+// observe when each directory is synced.
+var syncDir = func(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

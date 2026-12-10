@@ -1,13 +1,17 @@
 package settlement
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/znnd"
@@ -283,6 +287,13 @@ type chunkedAttempt struct {
 	chunkHashes    []types.Hash // one per chunk_index; its length is chunk_count
 }
 
+// maxChunkCount is the most chunks one chunked input can have: the
+// Core ceiling on max_chunked_payload split into MaxChunkData pieces,
+// rounded up. It is derived from Settlement's constants. A larger
+// count cannot have been admitted, so attemptAt refuses it before it
+// sizes an allocation.
+var maxChunkCount = (constants.MaxRuntimeValueCeiling + constants.MaxChunkData - 1) / constants.MaxChunkData
+
 // attemptAt returns the attempt the finalize f consumed at the momentum
 // at height. inC is inCSends' result. prevRecord reads the record for
 // f's key at height-1, and prevChunk reads one stored ChunkHash there.
@@ -325,6 +336,9 @@ func attemptAt(height uint64, f *nom.AccountBlock, domainID uint32, payloadHash 
 				return a, halted(height, "domain %d finalize %s: Settlement accepted chunk %d of %d", domainID, f.Hash, i, count)
 			}
 		}
+	}
+	if count > maxChunkCount {
+		return a, halted(height, "domain %d finalize %s: chunk count %d exceeds Settlement's maximum %d", domainID, f.Hash, count, maxChunkCount)
 	}
 	a.chunkHashes = make([]types.Hash, count)
 	for i := uint32(0); i < count; i++ {
@@ -451,6 +465,163 @@ func (d chunkedDeps) chainOf(addr types.Address) map[uint64]walkBlock {
 	return c
 }
 
+// attemptOf returns attemptAt's attempt for f's key, reading the
+// record and its chunk hashes at height-1 through d.
+func attemptOf(height uint64, f *nom.AccountBlock, domainID uint32, payloadHash types.Hash, inC []walkBlock, d chunkedDeps) (chunkedAttempt, error) {
+	key := definition.ChunkedInputRecordKey{DomainId: domainID, Caller: f.Address, PayloadHash: payloadHash}
+	return attemptAt(height, f, domainID, payloadHash, inC,
+		func() (*definition.ChunkedInputRecord, bool, error) {
+			return d.prevRecord(domainID, f.Address, payloadHash)
+		},
+		func(startHeight uint64, index uint32) (types.Hash, bool, error) {
+			return d.prevChunk(definition.ChunkedInputChunkKey{ChunkedInputRecordKey: key, StartHeight: startHeight, ChunkIndex: index})
+		})
+}
+
+// inCRun returns the sends of f's sender that Settlement received
+// successfully before f in one momentum, in receive order, from the
+// newest successful Start for the key (domainID, payloadHash) on.
+// before holds the momentum's hash-checked Settlement receive blocks
+// that precede f's receive, in ascending Height. send returns the
+// hash-checked block of a send hash; only successful receives are
+// fetched. Settlement receives each sender's sends in chain order, so
+// this is inCSends' run, read without the sender's chain.
+func inCRun(f *nom.AccountBlock, domainID uint32, payloadHash types.Hash, before []*nom.AccountBlock, send func(types.Hash) (*nom.AccountBlock, error)) ([]walkBlock, error) {
+	var run []walkBlock
+	for _, rb := range before {
+		if !bytes.Equal(rb.Data, receiveSuccess) {
+			continue
+		}
+		b, err := send(rb.FromBlockHash)
+		if err != nil {
+			return nil, err
+		}
+		if b.Address != f.Address {
+			continue
+		}
+		wb := slimBlock(b, 0)
+		// A successful Start for the key supersedes every send before it.
+		if _, isStart := startFor(wb, domainID, payloadHash); isStart {
+			run = run[:0]
+		}
+		run = append(run, wb)
+	}
+	return run, nil
+}
+
+// finalizeArgsOf returns the kind-8 arguments of the finalize f that
+// the momentum at height received. receives are that momentum's
+// hash-checked Settlement receive blocks in ascending Height, and
+// send returns the hash-checked block of a send hash. admitted is
+// false, with no read made, when the momentum's receive of f failed.
+// f not calling ChunkedInputFinalize for domainID, or the momentum
+// not receiving f, is a plain error.
+func finalizeArgsOf(ctx context.Context, height uint64, f *nom.AccountBlock, domainID uint32, receives []*nom.AccountBlock, send func(types.Hash) (*nom.AccountBlock, error), d chunkedDeps) (args codec.ChunkedInputFinalizeArgs, admitted bool, err error) {
+	payloadHash, ok := chunkedFinalize(f, domainID)
+	if !ok {
+		return args, false, fmt.Errorf("settlement: send %s does not call ChunkedInputFinalize for domain %d", f.Hash, domainID)
+	}
+	i := -1
+	for j, rb := range receives {
+		if rb.FromBlockHash == f.Hash {
+			i = j
+			break
+		}
+	}
+	if i < 0 {
+		return args, false, fmt.Errorf("settlement: momentum at height %d holds no Settlement receive of send %s", height, f.Hash)
+	}
+	if !bytes.Equal(receives[i].Data, receiveSuccess) {
+		return codec.ChunkedInputFinalizeArgs{}, false, nil
+	}
+	// Each node read first checks ctx, so an abandoned bind stops within
+	// one read of ctx ending.
+	rawSend, rawRecord, rawChunk := send, d.prevRecord, d.prevChunk
+	send = func(h types.Hash) (*nom.AccountBlock, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return rawSend(h)
+	}
+	d.prevRecord = func(domainID uint32, caller types.Address, payloadHash types.Hash) (*definition.ChunkedInputRecord, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		return rawRecord(domainID, caller, payloadHash)
+	}
+	d.prevChunk = func(key definition.ChunkedInputChunkKey) (types.Hash, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return types.Hash{}, false, err
+		}
+		return rawChunk(key)
+	}
+	inC, err := inCRun(f, domainID, payloadHash, receives[:i], send)
+	if err != nil {
+		return args, false, err
+	}
+	a, err := attemptOf(height, f, domainID, payloadHash, inC, d)
+	if err != nil {
+		return args, false, err
+	}
+	var hashes []byte
+	for _, h := range a.chunkHashes {
+		hashes = append(hashes, h[:]...)
+	}
+	return codec.ChunkedInputFinalizeArgs{
+		TargetContract: a.targetContract,
+		PlasmaLimit:    a.plasmaLimit,
+		PayloadHash:    payloadHash,
+		TotalSize:      a.totalSize,
+		ChunksHash:     types.NewHash(hashes),
+	}, true, nil
+}
+
+// FinalizeArgs returns the kind-8 arguments Settlement folded into
+// domainID's input chain when the momentum at height received the
+// ChunkedInputFinalize send f: the consumed attempt's
+// target_contract, plasma_limit and total_size, f's payload_hash, and
+// the SHA3-256 of the attempt's chunk hashes in chunk_index order. f
+// must be hash-checked. It reads the momentum at height, the send of
+// each successful Settlement receive before f's in it and, when those
+// hold no Start for f's key, the record and chunk hashes proven at
+// height-1. It reads no account chain. admitted is false when that
+// momentum's receive of f failed. A momentum that holds no receive of
+// f, a failed node read and a momentum that changes during the reads
+// are plain errors; a proof that does not verify, or Settlement state
+// that contradicts the receives, wraps recovery.ErrHalted. It checks
+// ctx before each node read, and ctx ending is a plain error.
+func (r *Reader) FinalizeArgs(ctx context.Context, domainID uint32, f *nom.AccountBlock, height uint64) (args codec.ChunkedInputFinalizeArgs, admitted bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return codec.ChunkedInputFinalizeArgs{}, false, err
+	}
+	ms, err := r.c.DetailedMomentumsByHeight(height, 1)
+	if err != nil {
+		return codec.ChunkedInputFinalizeArgs{}, false, err
+	}
+	m, err := checkedMomentum(ms, height)
+	if err != nil {
+		return codec.ChunkedInputFinalizeArgs{}, false, err
+	}
+	_, _, _, receives, err := settlementReceives(ms, height, m.Hash)
+	if err != nil {
+		return codec.ChunkedInputFinalizeArgs{}, false, err
+	}
+	// The attempt reads no momentum by height, so the lookup is nil.
+	args, admitted, err = finalizeArgsOf(ctx, height, f, domainID, receives, func(h types.Hash) (*nom.AccountBlock, error) {
+		return r.receivedSend(h, height)
+	}, r.chunkedDeps(m, nil))
+	if err != nil {
+		return codec.ChunkedInputFinalizeArgs{}, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return codec.ChunkedInputFinalizeArgs{}, false, err
+	}
+	if err := r.unchanged(height, m.Hash); err != nil {
+		return codec.ChunkedInputFinalizeArgs{}, false, err
+	}
+	return args, admitted, nil
+}
+
 // chunkedSources names the sources of the finalize f, admitted at the
 // momentum at height, for its domainID and payloadHash: the walk, the
 // in-C run, the attempt, the search and the listing check, in that
@@ -463,14 +634,7 @@ func chunkedSources(height uint64, f *nom.AccountBlock, domainID uint32, payload
 	if err != nil {
 		return nil, err
 	}
-	key := definition.ChunkedInputRecordKey{DomainId: domainID, Caller: f.Address, PayloadHash: payloadHash}
-	a, err := attemptAt(height, f, domainID, payloadHash, inC,
-		func() (*definition.ChunkedInputRecord, bool, error) {
-			return d.prevRecord(domainID, f.Address, payloadHash)
-		},
-		func(startHeight uint64, index uint32) (types.Hash, bool, error) {
-			return d.prevChunk(definition.ChunkedInputChunkKey{ChunkedInputRecordKey: key, StartHeight: startHeight, ChunkIndex: index})
-		})
+	a, err := attemptOf(height, f, domainID, payloadHash, inC, d)
 	if err != nil {
 		return nil, err
 	}

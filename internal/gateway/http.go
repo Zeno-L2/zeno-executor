@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"golang.org/x/crypto/sha3"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
@@ -43,7 +45,9 @@ func parseFileHash(path, prefix string) (types.Hash, bool) {
 
 // serveFile serves GET and HEAD for /bundles/<daHash> and
 // /receipts/<daHash>, the files of the batches zeno_getBundle and
-// zeno_getReceiptSidecar serve, with byte ranges.
+// zeno_getReceiptSidecar serve, with byte ranges. A bundle is served
+// only when the opened file hashes to daHash, so every request reads
+// the whole file once before it sends a byte.
 func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 	prefix, route := bundlesPrefix, "GET /bundles"
 	bundle := true
@@ -110,6 +114,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	stop := s.startTransfer(w)
 	if bundle {
 		f, size, err := openRegular(c.cfg.Source.bundlePath(h), maxBundleBytes)
 		if err != nil {
@@ -117,7 +122,21 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer f.Close()
-		s.sendFile(w, r, h, io.NewSectionReader(f, 0, size))
+		// A range need not cover the whole file, so the file is hashed
+		// before any byte is sent rather than while it streams.
+		sum, err := hashBundle(r.Context(), io.NewSectionReader(f, 0, size))
+		switch {
+		case err != nil && r.Context().Err() != nil:
+			http.Error(w, "the request ended before the bundle was checked", http.StatusServiceUnavailable)
+			return
+		case err != nil:
+			s.fileFailure(w, route, fmt.Errorf("read bundle %s: %w", h, err))
+			return
+		case !bytes.Equal(sum, h[:]):
+			s.fileFailure(w, route, fmt.Errorf("bundle %s no longer hashes to its daHash", h))
+			return
+		}
+		s.sendFile(w, r, h, io.NewSectionReader(f, 0, size), stop)
 		return
 	}
 	data, err := c.cfg.Source.Receipts(h)
@@ -130,7 +149,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 		s.fileFailure(w, route, fmt.Errorf("receipt sidecar %s no longer matches receiptRoot %s", h, bv.ReceiptRoot))
 		return
 	}
-	s.sendFile(w, r, h, bytes.NewReader(data))
+	s.sendFile(w, r, h, bytes.NewReader(data), stop)
 }
 
 // fileReadFailure answers a failed file read: 404 for a missing file,
@@ -149,20 +168,51 @@ func (s *Server) fileFailure(w http.ResponseWriter, route string, err error) {
 	http.Error(w, "internal error", http.StatusInternalServerError)
 }
 
-// sendFile writes content as the response to r, with ranges, HEAD and
-// the conditional headers served against daHash's ETag. Each write
-// extends the connection's write deadline, up to fileTransferMax from
-// the start.
-func (s *Server) sendFile(w http.ResponseWriter, r *http.Request, daHash types.Hash, content io.ReadSeeker) {
-	// The errors are ignored: a recorder does not support deadlines,
-	// and on a real connection any fault shows in the writes. The read
-	// deadline moves to the end of the transfer so net/http's
-	// background read, which the server's ReadTimeout would expire
-	// mid-transfer, does not cancel the request's context, and no read
-	// outlives the transfer cap.
+// startTransfer moves the connection's read and write deadlines to the
+// end of a file transfer, fileTransferMax from now, and returns that
+// end. The read deadline keeps net/http's background read, which the
+// server's ReadTimeout would expire mid-transfer, from cancelling the
+// request's context, and no read outlives the transfer cap. The write
+// deadline lets the response follow a bundle hash that outlasts the
+// server's WriteTimeout. The errors are ignored: a recorder does not
+// support deadlines, and on a real connection any fault shows in the
+// writes.
+func (s *Server) startTransfer(w http.ResponseWriter) time.Time {
 	stop := time.Now().Add(s.fileTransferMax)
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(stop)
+	_ = rc.SetWriteDeadline(stop)
+	return stop
+}
+
+// hashBundle returns the SHA3-256 of everything r holds. Before each
+// read it checks ctx, and it stops with ctx's error once ctx ends.
+func hashBundle(ctx context.Context, r io.Reader) ([]byte, error) {
+	sum := sha3.New256()
+	if _, err := io.Copy(sum, ctxReader{ctx: ctx, r: r}); err != nil {
+		return nil, err
+	}
+	return sum.Sum(nil), nil
+}
+
+// ctxReader reads from r until ctx ends, then returns ctx's error.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// sendFile writes content as the response to r, with ranges, HEAD and
+// the conditional headers served against daHash's ETag. Each write
+// extends the connection's write deadline, up to stop.
+func (s *Server) sendFile(w http.ResponseWriter, r *http.Request, daHash types.Hash, content io.ReadSeeker, stop time.Time) {
+	rc := http.NewResponseController(w)
 	hd := w.Header()
 	hd.Set("Content-Type", "application/octet-stream")
 	hd.Set("X-Content-Type-Options", "nosniff")

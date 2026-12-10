@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -157,6 +158,38 @@ func TestHandOffVerifiesAboveTheMark(t *testing.T) {
 	h.finish()
 }
 
+func TestHandOffCarriesBurns(t *testing.T) {
+	msgs := []codec.OutboxMessage{
+		l1msg(1, 0, assetN(1), 5, testSource),
+		burnmsg(1, 1, assetN(1), 4, testSource),
+		kind0msg(2, 0),
+		burnmsg(2, 1, assetN(2), 3, testSource),
+	}
+
+	t.Run("verified", func(t *testing.T) {
+		h := newCursorHarness(t)
+		c, ws := h.batch(1, 2, msgs)
+		if len(ws) != 3 || len(c.AssetFlowSummary) != 2 ||
+			c.AssetFlowSummary[0].WithdrawalDebit != u256Of(9) || c.AssetFlowSummary[1].WithdrawalDebit != u256Of(3) {
+			t.Fatalf("fixture: %d withdrawals, summary %v", len(ws), c.AssetFlowSummary)
+		}
+		h.handOff(ipc.Committed{Commitment: c}, ws...)
+		h.sync()
+		wantStoredEqual(t, h.wantStored(1, true), ws)
+		h.finish()
+	})
+
+	t.Run("a summary that leaves the burns out faults", func(t *testing.T) {
+		captureLog(t)
+		h := newCursorHarness(t)
+		c, ws := h.batch(1, 2, msgs)
+		c.AssetFlowSummary = codec.AssetFlowSummary{{Asset: assetN(1), WithdrawalDebit: u256Of(5)}}
+		h.handOff(ipc.Committed{Commitment: c}, ws...)
+		h.wantFault("a summary without the burns")
+		h.wantNoFile(1)
+	})
+}
+
 func TestHandOffFaultsAboveTheMark(t *testing.T) {
 	other := func(h *cursorHarness) []ipc.Withdrawal {
 		_, ws := h.batch(9, 3, []codec.OutboxMessage{l1msg(1, 0, assetN(1), 1, types.Hash{0x07}), l1msg(2, 0, assetN(1), 2, types.Hash{0x07})})
@@ -236,9 +269,9 @@ func TestHandOffMalformed(t *testing.T) {
 		h := newCursorHarness(t)
 		msgs := make([]codec.OutboxMessage, ipc.MaxHandOffWithdrawals+1)
 		for i := range msgs {
-			msgs[i] = l1msg(uint64(1+i/33), uint32(i%33), assetN(1), 1, testSource)
+			msgs[i] = l1msg(uint64(1+i/256), uint32(i%256), assetN(1), 1, testSource)
 		}
-		c, ws := h.batch(1, 1+uint64(len(msgs))/33, msgs)
+		c, ws := h.batch(1, 1+uint64(len(msgs))/256, msgs)
 		if err := ipc.WriteMessage(h.wEnd, ipc.Committed{Commitment: c}); err != nil {
 			t.Fatal(err)
 		}
@@ -252,6 +285,26 @@ func TestHandOffMalformed(t *testing.T) {
 			t.Fatalf("serve = %v, want ErrMalformed naming the limit", err)
 		}
 		h.wantNoFile(1)
+		h.st.mu.Lock()
+		defer h.st.mu.Unlock()
+		if h.st.fault != "" {
+			t.Fatalf("fault = %q, want none", h.st.fault)
+		}
+	})
+
+	t.Run("a hand-off at the bound is stored", func(t *testing.T) {
+		h := newCursorHarness(t)
+		msgs := make([]codec.OutboxMessage, ipc.MaxHandOffWithdrawals)
+		for i := range msgs {
+			msgs[i] = l1msg(uint64(1+i/256), uint32(i%256), assetN(1), 1, testSource)
+		}
+		c, ws := h.batch(1, uint64(len(msgs))/256, msgs)
+		h.handOff(ipc.Committed{Commitment: c}, ws...)
+		h.sync()
+		b := h.wantStored(1, true)
+		if len(b.Withdrawals) != ipc.MaxHandOffWithdrawals {
+			t.Fatalf("stored %d withdrawals, want %d", len(b.Withdrawals), ipc.MaxHandOffWithdrawals)
+		}
 		h.st.mu.Lock()
 		defer h.st.mu.Unlock()
 		if h.st.fault != "" {
@@ -446,13 +499,234 @@ func TestHandOffStoresUnverifiedDuringAnOutage(t *testing.T) {
 	h.wantReads(reads)
 	h.wantNoProgress()
 
-	// A changed proof is a fault.
+	// A changed proof during the outage replaces the file, still
+	// unverified.
 	changed := append([]ipc.Withdrawal{}, ws...)
 	changed[0].Proof = append([]byte{}, ws[0].Proof...)
 	changed[0].Proof[len(changed[0].Proof)-1] ^= 1
 	h.send(ipc.Retract{FromBatchID: 4})
 	h.handOff(ipc.Recovered{Commitment: c}, changed...)
-	h.wantFault("changed proof against an unverified file")
+	h.sync()
+	wantStoredEqual(t, h.wantStored(1, false), changed)
+	warn := "batch 1 withdrawals differ from the stored unverified ones and Settlement cannot be read"
+	if n := countOf(logs, warn); n != 1 {
+		t.Fatalf("log has the outage warning %d times, want once:\n%s", n, logs.String())
+	}
+
+	// Once Settlement answers, the retry checks the changed proof
+	// against this pillar's entry.
+	h.chain.set(func(ch *chainFake) { ch.entryErr = nil })
+	holdRetries(h.st, false)
+	h.send(ipc.FrontierRequest{})
+	h.wantFault("changed proof against this pillar's entry")
+}
+
+// followedBatches returns this executor's batch 1 and the followed
+// batch 1 of another outbox root, with their withdrawals.
+func followedBatches(h *cursorHarness) (c codec.BatchCommitment, cws []ipc.Withdrawal, f codec.BatchCommitment, fws []ipc.Withdrawal) {
+	h.t.Helper()
+	c, cws = h.batch(1, 3, threeMessages(0))
+	f, fws = h.batch(1, 3, twoMessages(0))
+	if c.OutboxRoot == f.OutboxRoot {
+		h.t.Fatal("the two batches share an outbox root")
+	}
+	return c, cws, f, fws
+}
+
+func TestHandOffBelowTheMarkUnderAnotherPillar(t *testing.T) {
+	// verifiedFile stores c verified at mark 0, then the mark rises to
+	// 4 over another pillar's followed batch 1.
+	verifiedFile := func(t *testing.T) (*cursorHarness, codec.BatchCommitment, []ipc.Withdrawal, codec.BatchCommitment, []ipc.Withdrawal) {
+		captureLog(t)
+		h := newCursorHarness(t)
+		c, cws, f, fws := followedBatches(h)
+		h.handOff(ipc.Committed{Commitment: c}, cws...)
+		h.sync()
+		h.wantStored(1, true)
+		h.chain.set(func(ch *chainFake) { ch.next = 4; ch.entries[1] = otherEntry(t, f) })
+		h.cursor()
+		return h, c, cws, f, fws
+	}
+
+	t.Run("a stale report with no file is dropped", func(t *testing.T) {
+		captureLog(t)
+		h := newCursorHarness(t)
+		c, cws, f, _ := followedBatches(h)
+		h.chain.set(func(ch *chainFake) { ch.next = 4; ch.entries[1] = otherEntry(t, f) })
+		h.cursor()
+		h.handOff(ipc.Recovered{Commitment: c}, cws...)
+		h.sync()
+		h.wantNoFile(1)
+		if held := h.held(); len(held) != 0 {
+			t.Fatalf("held = %v, want none", held)
+		}
+		h.wantNoProgress()
+		h.wantReads(1)
+		h.finish()
+	})
+
+	t.Run("a followed report replaces a stale verified file", func(t *testing.T) {
+		h, _, _, f, fws := verifiedFile(t)
+		h.send(ipc.Retract{FromBatchID: 1})
+		h.handOff(ipc.Committed{Commitment: f}, fws...)
+		h.sync()
+		b := h.wantStored(1, true)
+		if b.OutboxRoot != f.OutboxRoot {
+			t.Fatalf("stored root = %v, want %v", b.OutboxRoot, f.OutboxRoot)
+		}
+		wantStoredEqual(t, b, fws)
+		h.finish()
+	})
+
+	t.Run("a stale report over its own verified file compares without a read", func(t *testing.T) {
+		h, c, cws, _, _ := verifiedFile(t)
+		h.send(ipc.Retract{FromBatchID: 4})
+		h.handOff(ipc.Recovered{Commitment: c}, cws...)
+		h.sync()
+		h.wantReads(0)
+		wantStoredEqual(t, h.wantStored(1, true), cws)
+		h.finish()
+	})
+
+	t.Run("a read failure leaves a verified file of another root", func(t *testing.T) {
+		h, c, cws, f, fws := verifiedFile(t)
+		h.chain.set(func(ch *chainFake) { ch.entryErr = errors.New("node down") })
+		h.send(ipc.Retract{FromBatchID: 1})
+		h.handOff(ipc.Committed{Commitment: f}, fws...)
+		h.sync()
+		b := h.wantStored(1, true)
+		if b.OutboxRoot != c.OutboxRoot {
+			t.Fatalf("stored root = %v, want the file's %v", b.OutboxRoot, c.OutboxRoot)
+		}
+		wantStoredEqual(t, b, cws)
+		h.st.mu.Lock()
+		owed := h.st.owed
+		h.st.mu.Unlock()
+		if owed == nil || !reflect.DeepEqual(*owed, f) {
+			t.Fatalf("owed = %v, want the followed report", owed)
+		}
+		h.finish()
+	})
+
+	// unverifiedFile stores first, in an outage, as an unverified file.
+	unverifiedFile := func(t *testing.T, first func(c, f codec.BatchCommitment, cws, fws []ipc.Withdrawal) (codec.BatchCommitment, []ipc.Withdrawal)) (*cursorHarness, codec.BatchCommitment, []ipc.Withdrawal, codec.BatchCommitment, []ipc.Withdrawal) {
+		captureLog(t)
+		h := newCursorHarness(t)
+		holdRetries(h.st, true)
+		c, cws, f, fws := followedBatches(h)
+		h.chain.set(func(ch *chainFake) {
+			ch.next = 4
+			ch.entryErr = errors.New("node down")
+			ch.entries[1] = otherEntry(t, f)
+		})
+		h.cursor()
+		sc, sws := first(c, f, cws, fws)
+		h.handOff(ipc.Recovered{Commitment: sc}, sws...)
+		h.sync()
+		h.wantStored(1, false)
+		h.chain.set(func(ch *chainFake) { ch.entryErr = nil })
+		return h, c, cws, f, fws
+	}
+
+	t.Run("a stale unverified file is replaced by the followed report", func(t *testing.T) {
+		h, _, _, f, fws := unverifiedFile(t, func(c, f codec.BatchCommitment, cws, fws []ipc.Withdrawal) (codec.BatchCommitment, []ipc.Withdrawal) {
+			return c, cws
+		})
+		h.send(ipc.Retract{FromBatchID: 4})
+		h.handOff(ipc.Recovered{Commitment: f}, fws...)
+		h.sync()
+		b := h.wantStored(1, true)
+		if b.OutboxRoot != f.OutboxRoot {
+			t.Fatalf("stored root = %v, want %v", b.OutboxRoot, f.OutboxRoot)
+		}
+		wantStoredEqual(t, b, fws)
+		h.finish()
+	})
+
+	t.Run("a stale report against an unverified followed file is dropped", func(t *testing.T) {
+		h, c, cws, _, fws := unverifiedFile(t, func(c, f codec.BatchCommitment, cws, fws []ipc.Withdrawal) (codec.BatchCommitment, []ipc.Withdrawal) {
+			return f, fws
+		})
+		h.send(ipc.Retract{FromBatchID: 4})
+		h.handOff(ipc.Recovered{Commitment: c}, cws...)
+		h.sync()
+		wantStoredEqual(t, h.wantStored(1, false), fws)
+		h.finish()
+	})
+
+	t.Run("a report that differs from this pillar's entry over an unverified file faults", func(t *testing.T) {
+		h, _, _, _, fws := unverifiedFile(t, func(c, f codec.BatchCommitment, cws, fws []ipc.Withdrawal) (codec.BatchCommitment, []ipc.Withdrawal) {
+			return c, cws
+		})
+		g, _ := h.batch(1, 3, twoMessages(9))
+		h.chain.set(func(ch *chainFake) { ch.entries[1] = entryFor(t, g) })
+		h.send(ipc.Retract{FromBatchID: 4})
+		f, _ := h.batch(1, 3, twoMessages(0))
+		h.handOff(ipc.Recovered{Commitment: f}, fws...)
+		h.wantFault("this pillar's entry")
+	})
+}
+
+func TestHandOffOutageWhileFollowing(t *testing.T) {
+	logs := captureLog(t)
+	h := newCursorHarness(t)
+	holdRetries(h.st, true)
+	c, cws, f, fws := followedBatches(h)
+	h.chain.set(func(ch *chainFake) {
+		ch.next = 4
+		ch.entryErr = errors.New("node down")
+		ch.entries[1] = otherEntry(t, f)
+	})
+	h.cursor()
+	h.handOff(ipc.Recovered{Commitment: c}, cws...)
+	h.sync()
+	h.wantStored(1, false)
+
+	h.send(ipc.Retract{FromBatchID: 4})
+	h.handOff(ipc.Recovered{Commitment: f}, fws...)
+	h.sync()
+	wantStoredEqual(t, h.wantStored(1, false), fws)
+	if n := countOf(logs, "checked once Settlement answers"); n != 1 {
+		t.Fatalf("log has the outage warning %d times, want once:\n%s", n, logs.String())
+	}
+
+	h.chain.set(func(ch *chainFake) { ch.entryErr = nil })
+	holdRetries(h.st, false)
+	h.sync()
+	if b := h.wantStored(1, true); b.OutboxRoot != f.OutboxRoot {
+		t.Fatalf("verified root = %v, want %v", b.OutboxRoot, f.OutboxRoot)
+	}
+	h.finish()
+}
+
+func TestRetryRemovesAStaleUnverifiedFile(t *testing.T) {
+	cases := []struct {
+		name string
+		edit func(t *testing.T, ch *chainFake, c codec.BatchCommitment)
+	}{
+		{"another pillar's entry", func(t *testing.T, ch *chainFake, c codec.BatchCommitment) {
+			c.OutboxRoot = types.Hash{0x77}
+			ch.entries[1] = otherEntry(t, c)
+		}},
+		{"this pillar's entry with another member's batch below", func(t *testing.T, ch *chainFake, c codec.BatchCommitment) {
+			ch.entries[0] = otherEntry(t, c)
+			c.OutboxRoot = types.Hash{0x77}
+			ch.entries[1] = entryFor(t, c)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, c, _, logs := unverifiedHarness(t)
+			holdRetries(h.st, false)
+			h.chain.set(func(ch *chainFake) { ch.entryErr = nil; tc.edit(t, ch, c) })
+			h.sync()
+			h.wantNoFile(1)
+			if !strings.Contains(logs.String(), "the file is removed") {
+				t.Fatalf("log = %q, want the removal line", logs.String())
+			}
+			h.finish()
+		})
+	}
 }
 
 func TestRetryVerifiesAnUnverifiedFile(t *testing.T) {
@@ -499,6 +773,22 @@ func TestRetryFindsAMismatch(t *testing.T) {
 			h.wantStored(1, false)
 		})
 	}
+}
+
+func TestRetryFaultsOnAHaltedWindowRead(t *testing.T) {
+	h, _, _, _ := unverifiedHarness(t)
+	holdRetries(h.st, false)
+	// The entry names this pillar and differs from the file, and the
+	// window below batch 1 holds no entry for batch 0.
+	h.chain.set(func(ch *chainFake) { ch.entryErr = nil; ch.entries[1].OutboxRoot = types.Hash{0x77} })
+	h.send(ipc.FrontierRequest{})
+	h.wantFault("halted window read")
+	h.st.mu.Lock()
+	defer h.st.mu.Unlock()
+	if !strings.Contains(h.st.fault, "accepted batches below it") {
+		t.Fatalf("fault = %q, want the window read named", h.st.fault)
+	}
+	h.wantStored(1, false)
 }
 
 // retryHarness stores unverified batches 1 and 2 directly, with both
@@ -621,6 +911,7 @@ func TestStaleMarkCannotVerifyOrDelete(t *testing.T) {
 		h, c, ws := setup(t)
 		ws[0].Proof = append([]byte{}, ws[0].Proof...)
 		ws[0].Proof[len(ws[0].Proof)-1] ^= 1
+		h.chain.set(func(ch *chainFake) { ch.next = 3; ch.entries[2] = entryFor(t, c) })
 		h.send(ipc.Retract{FromBatchID: 3})
 		h.handOff(ipc.Recovered{Commitment: c}, ws...)
 		h.wantFault("changed proof")

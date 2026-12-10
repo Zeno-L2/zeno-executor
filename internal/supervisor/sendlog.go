@@ -10,13 +10,22 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
+
+	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 )
 
 // maxSendLogBytes is the size at which the submission log is rotated before its next send.
 const maxSendLogBytes = 16 << 20
+
+// maxSendLogFileSize bounds a submission log file read at start-up.
+// A log is rotated at the first send after it reaches
+// maxSendLogBytes, and until then gains only the outcome lines of
+// sends in flight, so twice maxSendLogBytes is far above any log.
+const maxSendLogFileSize = 2 * maxSendLogBytes
 
 // sendLogVersion is the log-format version this build writes; it reads
 // versions 1 and 2 in full.
@@ -38,7 +47,7 @@ type logLine struct {
 type fileLog struct {
 	mem        memLog            // the latest send and its outcome, as replayed and written so far
 	accepted   map[uint32]uint64 // each domain's batchId in its latest replayed readable "accepted" line; filled by openSendLog only
-	unreadable error             // why this build cannot read Last()'s record, when it has no outcome; nil otherwise; set by openSendLog only
+	unreadable error             // why this build cannot read laneBatch's latest record, when it has no outcome; nil otherwise; set by openSendLog only
 	path       string
 	f          *os.File // opened O_RDWR|O_APPEND
 	size       int64    // bytes in the current file
@@ -46,8 +55,11 @@ type fileLog struct {
 	err        error    // the first write, sync or rotation error; nil until one
 }
 
-// openSendLog replays path+".1", when present, then path, which it opens, creating it with mode
-// 0600. It truncates a torn last line of path and fsyncs the file and its directory.
+// openSendLog replays path+".1", when present, then path, which it
+// opens, creating it with mode 0600. It truncates a torn last line of
+// path and fsyncs the file and its directory. Both files are read as
+// regular files of at most maxSendLogFileSize, never through a symlink
+// and never blocking on a FIFO; anything else is an error.
 func openSendLog(path string) (*fileLog, error) {
 	l := &fileLog{accepted: make(map[uint32]uint64), path: path, limit: maxSendLogBytes}
 	fail := func(err error) (*fileLog, error) {
@@ -57,7 +69,7 @@ func openSendLog(path string) (*fileLog, error) {
 		return nil, fmt.Errorf("submission log %s: %w", path, err)
 	}
 
-	old, err := os.ReadFile(path + ".1")
+	old, err := recovery.ReadRegularFile(path+".1", maxSendLogFileSize)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
@@ -69,13 +81,26 @@ func openSendLog(path string) (*fileLog, error) {
 		}
 	}
 
-	l.f, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
+	l.f, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return fail(err)
 	}
-	data, err := io.ReadAll(l.f)
+	info, err := l.f.Stat()
 	if err != nil {
 		return fail(err)
+	}
+	if !info.Mode().IsRegular() {
+		return fail(fmt.Errorf("%s is not a regular file", filepath.Base(path)))
+	}
+	if info.Size() > maxSendLogFileSize {
+		return fail(fmt.Errorf("%s is %w: %d bytes, above the %d byte limit", filepath.Base(path), recovery.ErrTooLarge, info.Size(), maxSendLogFileSize))
+	}
+	data, err := io.ReadAll(io.LimitReader(l.f, maxSendLogFileSize+1))
+	if err != nil {
+		return fail(err)
+	}
+	if int64(len(data)) > maxSendLogFileSize {
+		return fail(fmt.Errorf("%s is %w: it grew past the %d byte limit", filepath.Base(path), recovery.ErrTooLarge, maxSendLogFileSize))
 	}
 
 	// Bytes after the last newline belong to a write that never returned. A last complete line
@@ -126,15 +151,19 @@ func (l *fileLog) replay(name string, data []byte) error {
 		}
 		if r.Outcome == "" {
 			l.mem.Sent(r)
-			l.unreadable = nil
-			if why != nil {
-				l.unreadable = fmt.Errorf("submission log %s line %d: %w", name, i+1, why)
+			if lane(r) == laneBatch {
+				l.unreadable = nil
+				if why != nil {
+					l.unreadable = fmt.Errorf("submission log %s line %d: %w", name, i+1, why)
+				}
 			}
 			continue
 		}
 		l.mem.Resolved(r)
-		if last, _ := l.mem.Last(); last == r {
-			l.unreadable = nil
+		if latest, _ := l.mem.laneRecord(lane(r)); latest == r {
+			if lane(r) == laneBatch {
+				l.unreadable = nil
+			}
 			if why == nil && r.Outcome == OutcomeAccepted && r.Method == definition.SettlementSubmitBatchMethodName {
 				l.accepted[r.DomainID] = r.BatchID
 			}
@@ -222,7 +251,9 @@ func (l *fileLog) append(r SendRecord) error {
 	return nil
 }
 
-// rotate renames the current file to path+".1", replacing any older one, and starts a new file.
+// rotate renames the current file to path+".1", replacing any older
+// one, starts a new file, and copies each lane's unresolved record into
+// it, so a rotation never forgets one.
 func (l *fileLog) rotate() error {
 	var nf *os.File
 	err := os.Rename(l.path, l.path+".1")
@@ -241,6 +272,11 @@ func (l *fileLog) rotate() error {
 	}
 	l.f.Close()
 	l.f, l.size = nf, 0
+	for _, r := range l.mem.Unresolved() {
+		if err := l.append(r); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -270,5 +306,7 @@ func (l *fileLog) Resolved(r SendRecord) error {
 }
 
 func (l *fileLog) Last() (SendRecord, bool) { return l.mem.Last() }
+
+func (l *fileLog) Unresolved() []SendRecord { return l.mem.Unresolved() }
 
 func (l *fileLog) Close() error { return l.f.Close() }

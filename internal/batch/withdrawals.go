@@ -8,8 +8,8 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 )
 
-// Withdrawal is one kind 1 outbox message of a batch with its inclusion
-// proof.
+// Withdrawal is one kind 1 or kind 2 outbox message of a batch with its
+// inclusion proof.
 type Withdrawal struct {
 	// Message is the canonical OutboxMessage encoding: the outbox leaf.
 	Message []byte
@@ -20,11 +20,13 @@ type Withdrawal struct {
 // Withdrawals rebuilds a batch's full outbox leaf list from its stored
 // bundle, checks that the leaves are strictly ascending by (InputIndex,
 // OutboxIndex) and that their Merkle root equals outboxRoot, and
-// returns every kind 1 leaf with its proof, in leaf order. Kind 0
-// leaves sit in the tree but are never returned. A batch with no kind 1
-// leaf returns nil. cfg is the runtimeConfig the bundle was built
-// under.
-func Withdrawals(bundle []byte, outboxRoot types.Hash, cfg codec.RuntimeConfig) ([]Withdrawal, error) {
+// returns every kind 1 and kind 2 leaf with its proof, in leaf order.
+// Kind 0 leaves sit in the tree but are never returned. A batch with
+// neither returns nil. It decodes the bundle under
+// codec.WidestRuntimeConfig, since its records may sit under different
+// configs.
+func Withdrawals(bundle []byte, outboxRoot types.Hash) ([]Withdrawal, error) {
+	cfg := codec.WidestRuntimeConfig()
 	records, err := codec.DecodeBundle(bundle, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("batch: withdrawals: %w", err)
@@ -53,7 +55,7 @@ func Withdrawals(bundle []byte, outboxRoot types.Hash, cfg codec.RuntimeConfig) 
 			if err != nil {
 				return nil, fmt.Errorf("batch: withdrawals: encode outbox message (%d, %d): %w", m.InputIndex, m.OutboxIndex, err)
 			}
-			if m.Target.Kind() == codec.KindL1Withdrawal {
+			if k := m.Target.Kind(); k == codec.KindL1Withdrawal || k == codec.KindL1Burn {
 				withdrawals = append(withdrawals, len(leaves))
 			}
 			leaves = append(leaves, enc)

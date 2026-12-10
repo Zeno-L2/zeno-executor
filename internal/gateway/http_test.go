@@ -3,6 +3,8 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +24,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 )
 
 // getFile sends method to path on s, with the header pairs.
@@ -211,10 +215,10 @@ func timeoutRig(t *testing.T, tweak func(*Server)) (string, *atomic.Int32) {
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Some net/http versions leave the server's ReadTimeout set
 		// on a GET's connection; setting it here makes every version
-		// expire the background read 200 ms in unless sendFile clears
-		// the deadline.
+		// expire the background read 200 ms in unless startTransfer
+		// moves the deadline.
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		srv.sendFile(w, r, types.Hash{1}, io.NewSectionReader(genReaderAt{}, 0, genSize))
+		srv.sendFile(w, r, types.Hash{1}, io.NewSectionReader(genReaderAt{}, 0, genSize), srv.startTransfer(w))
 		if r.Context().Err() == nil {
 			ctxOK.Store(1)
 		} else {
@@ -499,23 +503,35 @@ func TestFileSymlinkAndDirectoryBundlesAre500(t *testing.T) {
 	}
 }
 
+// aliasBundle writes data to the bundles directory under its own
+// hash and points that hash at batch id in r's index, so the file
+// route serves data as that batch's bundle.
+func aliasBundle(t *testing.T, dir string, r *rig, id uint64, data []byte) types.Hash {
+	t.Helper()
+	h := types.NewHash(data)
+	if err := os.WriteFile(recovery.BundlePath(layoutOf(dir).Bundles, h), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.idx.db.Put(ikey(pfxDAHash, h[:]), be64(id), nil); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
 func TestFileSlotReleasedOnClientAbort(t *testing.T) {
 	dir, cs, s, r, _, _ := readRig(t)
 	srv, _, _ := newTestServer(t, nil, r.c)
 	s.accept(cs[0], 20)
 	doPoll(t, r)
-	// A sparse file larger than the socket buffers, so the server's
-	// write blocks until the client goes away.
-	p := bundlePathOf(dir, cs[0])
-	if err := os.Truncate(p, 64<<20); err != nil {
-		t.Fatal(err)
-	}
+	// A bundle larger than the socket buffers, so the server's write
+	// blocks until the client goes away.
+	h := aliasBundle(t, dir, r, 0, make([]byte, 64<<20))
 	_, addr := serveHTTP(t, srv, nil)
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprintf(conn, "GET /bundles/%s HTTP/1.1\r\nHost: x\r\n\r\n", cs[0].DAHash)
+	fmt.Fprintf(conn, "GET /bundles/%s HTTP/1.1\r\nHost: x\r\n\r\n", h)
 	buf := make([]byte, 1024)
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		t.Fatal(err)
@@ -590,7 +606,7 @@ func TestFileReadDeadlineBoundedByTransferMax(t *testing.T) {
 	done := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(done)
-		srv.sendFile(w, r, types.Hash{1}, bytes.NewReader(make([]byte, 1<<20)))
+		srv.sendFile(w, r, types.Hash{1}, bytes.NewReader(make([]byte, 1<<20)), srv.startTransfer(w))
 	}))
 	t.Cleanup(ts.Close)
 	conn, err := net.Dial("tcp", ts.Listener.Addr().String())
@@ -683,6 +699,220 @@ func TestFileBodyRequestsDoNotHoldSlots(t *testing.T) {
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("%s with Content-Length 0: status %d, want 200", method, resp.StatusCode)
 			}
+		}
+	})
+}
+
+func TestFileBundleServedOnlyWhenItHashesToDAHash(t *testing.T) {
+	dir, cs, s, r, _, _ := readRig(t)
+	srv, sink, _ := newTestServer(t, nil, r.c)
+	s.accept(cs[0], 20)
+	s.accept(cs[1], 21)
+	doPoll(t, r)
+	p := bundlePathOf(dir, cs[1])
+	orig, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := append([]byte(nil), orig...)
+	changed[len(changed)-1] ^= 0x01
+	if err := os.WriteFile(p, changed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := "/bundles/" + cs[1].DAHash.String()
+	etag := `"` + hex.EncodeToString(cs[1].DAHash[:]) + `"`
+	for name, req := range map[string][]string{
+		"GET":      {"GET"},
+		"HEAD":     {"HEAD"},
+		"range":    {"GET", "Range", "bytes=0-0"},
+		"if-match": {"GET", "If-None-Match", etag},
+	} {
+		rec := getFile(t, srv, req[0], path, req[1:]...)
+		requireStatus(t, rec, http.StatusInternalServerError)
+		if body := rec.Body.String(); body != "" && body != "internal error\n" {
+			t.Fatalf("%s: body = %q, want no file bytes", name, body)
+		}
+	}
+	if sink.count("JSON-RPC GET /bundles: internal error", "no longer hashes to its daHash") != 1 || sink.count("internal error") != 1 {
+		t.Fatalf("log lines:\n%s", sink.dump())
+	}
+	if err := os.WriteFile(p, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec := getFile(t, srv, "GET", path)
+	requireStatus(t, rec, http.StatusOK)
+	if !bytes.Equal(rec.Body.Bytes(), orig) {
+		t.Fatal("the restored bundle was not served as written")
+	}
+	if len(srv.fileSem) != 0 {
+		t.Fatalf("slots held = %d", len(srv.fileSem))
+	}
+}
+
+// hookReader counts its reads and runs hook before each.
+type hookReader struct {
+	r     io.Reader
+	reads int
+	hook  func()
+}
+
+func (h *hookReader) Read(p []byte) (int, error) {
+	h.reads++
+	if h.hook != nil {
+		h.hook()
+	}
+	return h.r.Read(p)
+}
+
+func TestFileBundleHashStopsWithRequest(t *testing.T) {
+	data := make([]byte, 1<<20)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	path := filepath.Join(t.TempDir(), "bundle")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	open := func(t *testing.T) *os.File {
+		t.Helper()
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+
+	t.Run("cancelled before", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		hr := &hookReader{r: open(t)}
+		if _, err := hashBundle(ctx, hr); !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+		if hr.reads != 0 {
+			t.Fatalf("reads = %d, want 0", hr.reads)
+		}
+	})
+
+	t.Run("cancelled while hashing", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hr := &hookReader{r: open(t), hook: cancel}
+		if _, err := hashBundle(ctx, hr); !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+		if hr.reads != 1 {
+			t.Fatalf("reads = %d, want 1", hr.reads)
+		}
+	})
+
+	t.Run("live", func(t *testing.T) {
+		sum, err := hashBundle(context.Background(), open(t))
+		if err != nil || !bytes.Equal(sum, types.NewHash(data).Bytes()) {
+			t.Fatalf("hash = %x, %v, want %x", sum, err, types.NewHash(data).Bytes())
+		}
+	})
+
+	t.Run("request", func(t *testing.T) {
+		_, cs, s, r, _, _ := readRig(t)
+		srv, sink, _ := newTestServer(t, nil, r.c)
+		s.accept(cs[0], 20)
+		doPoll(t, r)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest("GET", "/bundles/"+cs[0].DAHash.String(), nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		requireStatus(t, rec, http.StatusServiceUnavailable)
+		if sink.count("internal error") != 0 {
+			t.Fatalf("log lines:\n%s", sink.dump())
+		}
+		if len(srv.fileSem) != 0 {
+			t.Fatalf("slots held = %d", len(srv.fileSem))
+		}
+	})
+}
+
+func TestFileBundleHashOutlivesServerTimeouts(t *testing.T) {
+	dir, cs, s, r, _, _ := readRig(t)
+	srv, _, _ := newTestServer(t, nil, r.c)
+	s.accept(cs[0], 20)
+	doPoll(t, r)
+	const size = 256 << 20
+	h := aliasBundle(t, dir, r, 0, make([]byte, size))
+	p := recovery.BundlePath(layoutOf(dir).Bundles, h)
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = hashBundle(context.Background(), f)
+	took := time.Since(start)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The server timeouts are a quarter of the measured hash time, so
+	// the hash outlives them on any host. The cap keeps them short on
+	// a slow host.
+	timeout := min(took/4, 100*time.Millisecond)
+	if timeout < time.Millisecond {
+		t.Fatalf("the hash took %v, too short to time", took)
+	}
+	_, addr := serveHTTP(t, srv, func(hs *http.Server) {
+		hs.ReadTimeout = timeout
+		hs.WriteTimeout = timeout
+	})
+
+	t.Run("served", func(t *testing.T) {
+		resp, err := http.Get("http://" + addr + "/bundles/" + h.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status %d, want 200", resp.StatusCode)
+		}
+		buf := make([]byte, 1<<20)
+		var n int64
+		for {
+			m, err := resp.Body.Read(buf)
+			for _, b := range buf[:m] {
+				if b != 0 {
+					t.Fatal("the body holds a non-zero byte")
+				}
+			}
+			n += int64(m)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("body read after %d bytes: %v", n, err)
+			}
+		}
+		if n != size {
+			t.Fatalf("body = %d bytes, want %d", n, size)
+		}
+	})
+
+	t.Run("mismatch", func(t *testing.T) {
+		f, err := os.OpenFile(p, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt([]byte{1}, size-1); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		resp, err := http.Get("http://" + addr + "/bundles/" + h.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("status %d, want 500", resp.StatusCode)
 		}
 	})
 }

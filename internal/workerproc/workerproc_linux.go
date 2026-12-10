@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -17,8 +18,10 @@ import (
 
 const fdDir = "/proc/self/fd"
 
-// NewHost probes this machine's ability to separate worker uids and enforce cgroup v2
-// limits. It never fails; whatever it cannot enforce is recorded in Enforcement's reason.
+// NewHost probes this machine's ability to separate worker uids, start
+// workers in a new network namespace and enforce cgroup v2 limits. It
+// never fails; whatever it cannot enforce is recorded in Enforcement's
+// reason.
 func NewHost() *Host {
 	h := &Host{}
 
@@ -28,26 +31,48 @@ func NewHost() *Host {
 	}
 	h.uids = true
 
+	var reasons []string
+	if err := probeNetns(); err != nil {
+		reasons = append(reasons, "network namespace: "+err.Error())
+	} else {
+		h.netns = true
+	}
+
 	root, err := delegateCgroup()
 	if err != nil {
 		if errors.Is(err, syscall.EROFS) {
-			h.reason = "cgroup filesystem is read-only (container not privileged)"
+			reasons = append(reasons, "cgroup filesystem is read-only (container not privileged)")
 		} else {
-			h.reason = err.Error()
+			reasons = append(reasons, err.Error())
 		}
-		return h
+	} else {
+		h.limits = true
+		h.cgroup = root
 	}
 
-	h.limits = true
-	h.cgroup = root
+	h.reason = strings.Join(reasons, "; ")
 	return h
 }
 
-// delegateCgroup finds this process's own cgroup v2 leaf, verifies it delegates the memory
-// and cpu controllers to a set of pids that are all this process or its ancestors, moves
-// them into a "supervisor" child leaf, and enables the controllers for that leaf's
-// children. It returns the absolute path of the delegated root, whose children become
-// worker leaves.
+// probeNetns reports whether this process can create a network
+// namespace. It unshares one on an OS thread that it locks and never
+// unlocks, so the runtime ends that thread, and the namespace with
+// it, when the goroutine returns.
+func probeNetns() error {
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		done <- syscall.Unshare(syscall.CLONE_NEWNET)
+	}()
+	return <-done
+}
+
+// delegateCgroup finds this process's own cgroup v2 leaf, verifies it
+// delegates the memory, cpu and pids controllers to a set of pids that
+// are all this process or its ancestors, moves them into a "supervisor"
+// child leaf, and enables the controllers for that leaf's children. It
+// returns the absolute path of the delegated root, whose children
+// become worker leaves.
 func delegateCgroup() (string, error) {
 	data, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
@@ -69,8 +94,8 @@ func delegateCgroup() (string, error) {
 		return "", fmt.Errorf("cgroup cgroup.controllers: %w", err)
 	}
 	fields := strings.Fields(string(controllers))
-	if !hasField(fields, "memory") || !hasField(fields, "cpu") {
-		return "", fmt.Errorf("cgroup cgroup.controllers: memory and cpu controllers not both delegated")
+	if !hasField(fields, "memory") || !hasField(fields, "cpu") || !hasField(fields, "pids") {
+		return "", fmt.Errorf("cgroup cgroup.controllers: memory, cpu and pids controllers not all delegated")
 	}
 
 	ancestors, err := ancestorPids()
@@ -105,7 +130,7 @@ func delegateCgroup() (string, error) {
 		}
 	}
 
-	if err := writeCgroupFile(filepath.Join(root, "cgroup.subtree_control"), "+memory +cpu"); err != nil {
+	if err := writeCgroupFile(filepath.Join(root, "cgroup.subtree_control"), "+memory +cpu +pids"); err != nil {
 		return "", fmt.Errorf("cgroup subtree_control: %w", err)
 	}
 
@@ -273,8 +298,9 @@ func SetNonDumpable() error {
 	return nil
 }
 
-// configure applies h's enforcement to cmd and p before it starts: the worker's uid, and,
-// when limits are on, its cgroup v2 leaf and its memory and CPU caps.
+// configure applies h's enforcement to cmd and p before it starts: the
+// worker's uid, its network namespace, and, when limits are on, its
+// cgroup v2 leaf and its memory, CPU and pids caps.
 func (h *Host) configure(cmd *exec.Cmd, s Spec, p *Process) (release func(), err error) {
 	release = func() {}
 
@@ -283,6 +309,10 @@ func (h *Host) configure(cmd *exec.Cmd, s Spec, p *Process) (release func(), err
 			return release, fmt.Errorf("workerproc: configure: UID must be positive when uids are separated, got %d", s.UID)
 		}
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.UID), Groups: []uint32{}}
+	}
+
+	if h.netns {
+		cmd.SysProcAttr.Cloneflags |= syscall.CLONE_NEWNET
 	}
 
 	if !h.limits {
@@ -336,6 +366,10 @@ func (h *Host) configure(cmd *exec.Cmd, s Spec, p *Process) (release func(), err
 	quota := int64(math.Round(s.Limits.CPUs * 100000))
 	if err := writeCgroupFile(filepath.Join(leaf, "cpu.max"), fmt.Sprintf("%d 100000", quota)); err != nil {
 		return release, fmt.Errorf("workerproc: configure: cpu.max: %w", err)
+	}
+
+	if err := writeCgroupFile(filepath.Join(leaf, "pids.max"), strconv.Itoa(pidsMax)); err != nil {
+		return release, fmt.Errorf("workerproc: configure: pids.max: %w", err)
 	}
 
 	oomBase, err := readOOMKill(leaf)

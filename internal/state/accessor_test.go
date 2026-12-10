@@ -240,3 +240,55 @@ func TestAccessorConcurrentReadDuringApply(t *testing.T) {
 	close(done)
 	wg.Wait()
 }
+
+func TestAccessorWitnessRead(t *testing.T) {
+	p, e, a := snapPath(1), snapPath(2), snapPath(3)
+	s := newSnapStore(t,
+		domain.StateDiffEntry{Path: p, Value: []byte("abc")},
+		domain.StateDiffEntry{Path: e, Value: []byte{}})
+
+	type call struct {
+		read bool
+		path domain.Path
+	}
+	rows := []struct {
+		name    string
+		calls   []call
+		path    domain.Path
+		present bool
+		read    bool
+	}{
+		{"Read(p)", []call{{true, p}}, p, true, true},
+		{"Len(p)", []call{{false, p}}, p, true, false},
+		{"Len(p), Read(p)", []call{{false, p}, {true, p}}, p, true, true},
+		{"Read(p), Len(p)", []call{{true, p}, {false, p}}, p, true, true},
+		{"Len(e)", []call{{false, e}}, e, true, false},
+		{"Read(e)", []call{{true, e}}, e, true, true},
+		{"Len(a)", []call{{false, a}}, a, false, false},
+		{"Len(a), Read(a)", []call{{false, a}, {true, a}}, a, false, true},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			acc := s.Accessor()
+			defer acc.Release()
+			for _, c := range row.calls {
+				var err error
+				if c.read {
+					_, _, err = acc.Read(c.path)
+				} else {
+					_, _, err = acc.Len(c.path)
+				}
+				if err != nil {
+					t.Fatalf("observe: %v", err)
+				}
+			}
+			ws := acc.Witnesses()
+			if len(ws) != 1 || ws[0].Path != row.path {
+				t.Fatalf("Witnesses() = %+v, want one for %x", ws, row.path)
+			}
+			if ws[0].Present != row.present || ws[0].Read != row.read {
+				t.Fatalf("Present %v Read %v, want %v %v", ws[0].Present, ws[0].Read, row.present, row.read)
+			}
+		})
+	}
+}

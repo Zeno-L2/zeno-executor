@@ -22,11 +22,14 @@ type AnchorSource struct {
 	r      *Reader
 	depth  uint64
 	prefix *finalizedPrefix // shared by copies of the source
+	// members holds the members its Gates reads proved present since
+	// the executor started; shared by copies of the source.
+	members *knownMembers
 }
 
 // NewAnchorSource returns an anchor source over r.
 func NewAnchorSource(r *Reader, confirmationDepth uint64) AnchorSource {
-	return AnchorSource{r: r, depth: confirmationDepth, prefix: &finalizedPrefix{known: map[uint32]prefixMark{}}}
+	return AnchorSource{r: r, depth: confirmationDepth, prefix: &finalizedPrefix{known: map[uint32]prefixMark{}}, members: &knownMembers{names: map[string]bool{}}}
 }
 
 // finalizedPrefix remembers, per domain, how many leading batches a
@@ -61,6 +64,32 @@ func (p *finalizedPrefix) record(domainID uint32, height, count uint64) {
 		return
 	}
 	p.known[domainID] = prefixMark{height: height, count: count}
+}
+
+// knownMembers holds the pillar name of every executor-set member a
+// Gates read proved present since the executor started. Copies of an
+// AnchorSource share it.
+type knownMembers struct {
+	mu    sync.Mutex
+	names map[string]bool
+}
+
+// add records name.
+func (k *knownMembers) add(name string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.names[name] = true
+}
+
+// list returns every recorded name, in no set order.
+func (k *knownMembers) list() []string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	out := make([]string, 0, len(k.names))
+	for name := range k.names {
+		out = append(out, name)
+	}
+	return out
 }
 
 // Settled is a domain's recovery anchor and Settlement's batch cursor, read in one view.
@@ -197,18 +226,21 @@ func (a AnchorSource) Tip(domainID uint32) (Tip, error) {
 // view at the confirmed height.
 type Gates struct {
 	Height        uint64                        // the confirmed height read
-	GlobalPause   bool                          // the global PauseState's SubmitPaused
-	DomainPause   bool                          // the domain's PauseState's SubmitPaused
+	GlobalPause   bool                          // PAUSE_SUBMIT is in force at Height in the global PauseState
+	DomainPause   bool                          // PAUSE_SUBMIT is in force at Height in the domain's PauseState
 	Member        *definition.ExecutorSetMember // pillarName's executor-set member; nil when it has none
 	PillarActive  bool                          // pillarName is registered and not revoked
-	Holder        string                        // pillar of the listed member, of any status, whose executor address is the executor's; "" when none
-	Primary       string                        // pillar of primary(domainID, Height / FeeEpochMomentums); "" when no listed member is ACTIVE
+	Holder        string                        // pillar of the listed or known member, of any status, whose executor address is the executor's; "" when none
+	Primary       string                        // pillar of primary(domainID, Height / FeeEpochMomentums); "" when no listed or known member is ACTIVE
 	FallbackDelay uint64                        // the Periphery record's FallbackDelay; 0 when none is stored
-	FallbackOpen  bool                          // any ACTIVE member may submit at Height; always false when Primary is pillarName
+	FallbackOpen  bool                          // Height is at least FallbackDelay past definition.BacklogSince; always false when Primary is pillarName
 }
 
-// Gates reads the submit pauses, pillarName's standing, the holder of executor's address and the
-// domain's proposer turn, at the confirmed height.
+// Gates reads the submit pauses, pillarName's standing, the holder of
+// executor's address and the domain's proposer turn, at the confirmed
+// height. The member list is the node's frontier list plus every
+// member a read of this source proved present since the executor
+// started.
 func (a AnchorSource) Gates(domainID uint32, pillarName string, executor types.Address) (Gates, error) {
 	h, err := a.r.ConfirmedHeight(a.depth)
 	if err != nil {
@@ -222,7 +254,30 @@ func (a AnchorSource) Gates(domainID uint32, pillarName string, executor types.A
 	if err != nil {
 		return Gates{}, err
 	}
-	return gates(v, h, domainID, pillarName, executor, names)
+	return a.gatesAt(v, h, domainID, pillarName, executor, names)
+}
+
+// memberRecorder is a gateReader whose ExecutorSetMember records each
+// pillar name it proves present.
+type memberRecorder struct {
+	gateReader
+	known *knownMembers
+}
+
+func (m memberRecorder) ExecutorSetMember(pillarName string) (*definition.ExecutorSetMember, bool, error) {
+	member, ok, err := m.gateReader.ExecutorSetMember(pillarName)
+	if err == nil && ok {
+		m.known.add(pillarName)
+	}
+	return member, ok, err
+}
+
+// gatesAt runs gates over v with the node's listed names and every
+// name an earlier read proved present, and records each name this
+// read proves present. Each name is proved at height, so a known name
+// adds only a member Settlement holds there.
+func (a AnchorSource) gatesAt(v gateReader, height uint64, domainID uint32, pillarName string, executor types.Address, listed []string) (Gates, error) {
+	return gates(memberRecorder{v, a.members}, height, domainID, pillarName, executor, append(append([]string{}, listed...), a.members.list()...))
 }
 
 // gateReader is the part of a View gates reads.
@@ -249,7 +304,11 @@ func gates(v gateReader, height uint64, domainID uint32, pillarName string, exec
 	if err != nil {
 		return Gates{}, err
 	}
-	g := Gates{Height: height, GlobalPause: global.SubmitPaused, DomainPause: domain.SubmitPaused}
+	g := Gates{
+		Height:      height,
+		GlobalPause: global.InForce(definition.PauseScopeSubmit, height),
+		DomainPause: domain.InForce(definition.PauseScopeSubmit, height),
+	}
 	m, ok, err := v.ExecutorSetMember(pillarName)
 	if err != nil {
 		return Gates{}, err
@@ -325,7 +384,8 @@ func gates(v gateReader, height uint64, domainID uint32, pillarName string, exec
 	if !ok {
 		return g, nil
 	}
-	g.FallbackOpen = rec.BacklogSinceHeight != 0 && height >= rec.BacklogSinceHeight && height-rec.BacklogSinceHeight >= cfg.FallbackDelay
+	since := definition.BacklogSince(rec, &global, &domain, height)
+	g.FallbackOpen = since != 0 && height >= since && height-since >= cfg.FallbackDelay
 	return g, nil
 }
 
@@ -381,7 +441,8 @@ type RelayQuery struct {
 // one view at the confirmed height.
 type RelayState struct {
 	Height    uint64                 // the confirmed height read
-	Paused    bool                   // RelayPaused is set in the global or the domain's PauseState
+	Paused    bool                   // PAUSE_RELAY is in force at Height in the global or the domain's PauseState
+	PauseEnd  uint64                 // the later EndHeight(PauseScopeRelay) of the global and the domain's PauseState
 	QueueLen  uint64                 // withdrawals waiting in the domain's release queue (Tail - Head)
 	Entry     *definition.BatchEntry // the queried batch's entry; nil when the query is nil or its batch is not below nextBatchId
 	Processed int                    // how many of the queried IDs, from the first, are processed, whatever Entry is; 0 when the query is nil
@@ -435,7 +496,8 @@ func relay(v relayReader, height uint64, domainID uint32, q *RelayQuery) (RelayS
 	}
 	rs := RelayState{
 		Height:   height,
-		Paused:   global.RelayPaused || domain.RelayPaused,
+		Paused:   global.InForce(definition.PauseScopeRelay, height) || domain.InForce(definition.PauseScopeRelay, height),
+		PauseEnd: max(global.EndHeight(definition.PauseScopeRelay), domain.EndHeight(definition.PauseScopeRelay)),
 		QueueLen: meta.Tail - meta.Head,
 	}
 	if q == nil {

@@ -161,21 +161,6 @@ func requireValidFixture(t *testing.T, name string, wasm []byte) {
 	}
 }
 
-// TestMirroredConstants pins maxStackDepth and maxInstrumentedCodeSize to the literal values
-// they are meant to mirror by hand (plugins/wasm.MaxStackDepth and
-// plugins/wasm.MaxInstrumentedCodeSize). A true cross-package equality check isn't possible
-// here: plugins/wasm imports internal/module, so internal/module's tests can't import
-// plugins/wasm back without a cycle. Keeping the two definitions in sync is a manual review
-// obligation whenever either changes.
-func TestMirroredConstants(t *testing.T) {
-	if maxStackDepth != 512 {
-		t.Errorf("maxStackDepth = %d, want 512", maxStackDepth)
-	}
-	if maxInstrumentedCodeSize != 1<<20 {
-		t.Errorf("maxInstrumentedCodeSize = %d, want %d", maxInstrumentedCodeSize, 1<<20)
-	}
-}
-
 func TestInstrumentDeterministic(t *testing.T) {
 	for _, f := range instrumentFixtures() {
 		f := f

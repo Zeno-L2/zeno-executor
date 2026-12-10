@@ -111,6 +111,10 @@ func TestSubscribeParams(t *testing.T) {
 		t.Fatal(`the tag "pending" did not subscribe to pending`)
 	}
 
+	// The topics bound is the widest any runtimeConfig allows, not the
+	// current one's.
+	c.subscribeOK(`["events",{"domainId":1,"topics":[null,null,null,null,null]}]`)
+
 	// unsubscribe
 	id := c.subscribeOK(`["heads",1]`)
 	if r := c.call("zeno_unsubscribe", fmt.Sprintf("[%q]", id)); string(r.Result) != "true" {
@@ -148,17 +152,18 @@ func TestSubscribeParams(t *testing.T) {
 	}
 	c2.subscribeOK(`["heads",1]`)
 
-	// A subscribe whose response the cap replaces leaves no
-	// subscription.
+	// A subscribe whose response the cap leaves no room for leaves no
+	// subscription, and the batch answers nothing after the first
+	// response.
 	c3 := newWSClient(t, addr)
 	before := subCount(s)
 	c3.send(`[{"jsonrpc":"2.0","method":"test_leave2","params":[],"id":1},{"jsonrpc":"2.0","method":"zeno_subscribe","params":["heads",1],"id":2}]`)
 	var resps []rpcResp
-	if err := json.Unmarshal(c3.next(), &resps); err != nil || len(resps) != 2 {
+	if err := json.Unmarshal(c3.next(), &resps); err != nil || len(resps) != 1 {
 		t.Fatalf("batch response: %v (%d items)", err, len(resps))
 	}
-	if e := resps[1].Error; resps[0].Error != nil || e == nil || e.Code != -32600 || e.Message != "batch response exceeds 16 MiB; send this request alone" {
-		t.Fatalf("batch = %+v / %+v, want the overflow error for the subscribe", resps[0].Error, resps[1].Error)
+	if resps[0].Error != nil {
+		t.Fatalf("batch = %+v, want only the first response", resps[0].Error)
 	}
 	if n := subCount(s); n != before {
 		t.Fatalf("%d subscriptions, want %d: the overflowed subscribe stayed", n, before)

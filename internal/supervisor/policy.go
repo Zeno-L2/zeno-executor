@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"math"
 	"time"
 
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
@@ -13,13 +14,51 @@ type Policy struct {
 	BackoffMin     time.Duration // default 1s
 	BackoffMax     time.Duration // default 60s
 	CrashLoopLimit int           // default 5
-	StableAfter    time.Duration // default 10m
+	StableAfter    time.Duration // default 20m
 	Liveness       time.Duration // default 10m; read by the supervision loop, not by Next
 	StopGrace      time.Duration // default 30s; read by the supervision loop, not by Next
+	// MaxInputGas is the domain's max_input_gas. WithDefaults raises
+	// Liveness to cover one input at it; 0 raises nothing.
+	MaxInputGas uint64
+	// CPULimit is the worker's cpuLimit, in CPUs. A value below 1
+	// raises the MaxInputGas floor in proportion; 0, or 1 and above,
+	// leaves it.
+	CPULimit float64
+}
+
+// livenessNsPerGas is the wall-clock time, in nanoseconds, that
+// Liveness allows per unit of max_input_gas on a full CPU: about seven
+// times what one input's execution and witness proofs take per unit on
+// the reference executor hardware, for a slower host.
+const livenessNsPerGas = 100
+
+// maxLiveness caps Liveness so that twice it is still a Duration.
+const maxLiveness = time.Duration(math.MaxInt64 / 2)
+
+// minLiveness returns the shortest Liveness that covers one input at
+// maxInputGas on a worker held to cpuLimit CPUs: maxInputGas x
+// livenessNsPerGas, divided by cpuLimit when cpuLimit is in (0, 1),
+// capped at maxLiveness.
+func minLiveness(maxInputGas uint64, cpuLimit float64) time.Duration {
+	base := maxLiveness
+	if maxInputGas <= uint64(maxLiveness)/livenessNsPerGas {
+		base = time.Duration(maxInputGas) * livenessNsPerGas
+	}
+	if cpuLimit > 0 && cpuLimit < 1 {
+		f := math.Round(float64(base) / cpuLimit)
+		if f >= float64(maxLiveness) {
+			return maxLiveness
+		}
+		return time.Duration(f)
+	}
+	return base
 }
 
 // WithDefaults returns p with every field <= 0 replaced by its default, following
 // recovery.RetryPolicy.WithDefaults (internal/recovery/boot.go:78-93).
+// Liveness is then at least minLiveness(MaxInputGas, CPULimit) and at
+// most maxLiveness, and StableAfter is above Liveness: one that does
+// not exceed Liveness becomes twice Liveness.
 func (p Policy) WithDefaults() Policy {
 	if p.BackoffMin <= 0 {
 		p.BackoffMin = time.Second
@@ -31,13 +70,17 @@ func (p Policy) WithDefaults() Policy {
 		p.CrashLoopLimit = 5
 	}
 	if p.StableAfter <= 0 {
-		p.StableAfter = 10 * time.Minute
+		p.StableAfter = 20 * time.Minute
 	}
 	if p.Liveness <= 0 {
 		p.Liveness = 10 * time.Minute
 	}
 	if p.StopGrace <= 0 {
 		p.StopGrace = 30 * time.Second
+	}
+	p.Liveness = min(max(p.Liveness, minLiveness(p.MaxInputGas, p.CPULimit)), maxLiveness)
+	if p.StableAfter <= p.Liveness {
+		p.StableAfter = 2 * p.Liveness
 	}
 	return p
 }
@@ -71,6 +114,9 @@ type RunEnd struct {
 	// confirmed height. Restarted like exit 75. Exit, Ran and
 	// Progressed are ignored.
 	Unavailable bool
+	// LivenessKilled: the supervisor's liveness kill ended the run. Such
+	// a run never resets the failure count by its running time.
+	LivenessKilled bool
 }
 
 // Backoff is the restart state carried from one run to the next. The zero value is a fresh
@@ -99,9 +145,11 @@ func (p Policy) Next(b Backoff, end RunEnd) (action Action, wait time.Duration, 
 		return ActionRestart, d, Backoff{Failures: b.Failures, Delay: double(d, p)}
 	}
 
-	// Progress resets the failure count and the delay: a run that committed past its high-water
-	// mark, or simply stayed up long enough, earns the worker a fresh backoff schedule.
-	if !end.StartFailed && (end.Progressed || end.Ran >= p.StableAfter) {
+	// Progress resets the failure count and the delay: a run that
+	// committed past its high-water mark, or one that stayed up for
+	// StableAfter and was not ended by a liveness kill, earns the worker
+	// a fresh backoff schedule.
+	if !end.StartFailed && (end.Progressed || (end.Ran >= p.StableAfter && !end.LivenessKilled)) {
 		b.Failures = 0
 		d = min(p.BackoffMin, p.BackoffMax)
 	}

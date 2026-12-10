@@ -16,7 +16,9 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/batch"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
+	"github.com/Zeno-L2/zeno-executor/internal/ledger/ledgertest"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery/recoverytest"
 )
 
 // entryOf is the accepted entry that equals c on every field the worker compares.
@@ -271,7 +273,7 @@ func TestAlignedBatchMismatchHalts(t *testing.T) {
 			t.Fatalf("Run = %v, want it to name %q", err, want)
 		}
 	}
-	records, lerr := recovery.ListBatchRecords(layoutOf(t, cfg))
+	records, lerr := recoverytest.BatchRecords(layoutOf(t, cfg))
 	if lerr != nil {
 		t.Fatal(lerr)
 	}
@@ -382,8 +384,8 @@ func TestCommitBoundaryAlignSuppressesFires(t *testing.T) {
 
 	next := func(align bool) string {
 		f, err := ledger.New(ledger.Config{
-			RuntimeConfig: codec.Phase1RuntimeConfig,
-			DomainID:      1, ConfirmationDepth: 2, StartHeight: 1,
+			Configs:  ledgertest.Configs{New: codec.Phase1RuntimeConfig()},
+			DomainID: 1, ConfirmationDepth: 2, StartHeight: 1,
 			Source: streamSource{perRead: 1}, Assignments: streamSource{perRead: 1},
 		})
 		if err != nil {
@@ -616,7 +618,7 @@ func TestAlignedResyncCommitsBatchesEndingInsideMomenta(t *testing.T) {
 	}
 }
 
-func TestAlignedReorgRefetches(t *testing.T) {
+func TestAlignedReorgHaltsAndARestartRebuilds(t *testing.T) {
 	lowerCommitInterval(t, 200)
 	nat := naturalHundred(t)
 
@@ -630,13 +632,16 @@ func TestAlignedReorgRefetches(t *testing.T) {
 	}
 
 	src.set(buildShape(1, 6, saltFrom(1, 1), func(uint64) int { return 100 }), 8)
+	haltNames(t, l.exit(), "deeper than confirmationDepth")
+	if _, ok := cursorAt(t, cfg); ok {
+		t.Fatalf("a cursor exists after the halt")
+	}
+
+	l = startRun(t, cfg, src, scriptDomain{})
 	waitNextBatchID(t, cfg, uint64(len(nat)))
 	log.waitCalls(t, 3)
 	if err := l.stop(); err != nil {
 		t.Fatalf("Run: %v", err)
-	}
-	if !src.requestedFrom(1) {
-		t.Fatalf("no read from height 1 after the fork, want a rollback to genesis")
 	}
 	got := log.flat()
 	if len(got) != len(nat) {
@@ -663,8 +668,8 @@ func TestFreshDomainFetchesAcceptedEntriesOncePerBoot(t *testing.T) {
 	if cur.acceptedCalls != 1 {
 		t.Fatalf("AcceptedEntries called %d times over four batches above an empty chain, want 1", cur.acceptedCalls)
 	}
-	if cur.calls != 0 {
-		t.Fatalf("NextBatchID called %d times, want 0", cur.calls)
+	if cur.calls > 4 {
+		t.Fatalf("NextBatchID called %d times over four consumed momenta, want at most one per momentum", cur.calls)
 	}
 }
 

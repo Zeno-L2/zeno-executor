@@ -809,7 +809,7 @@ func TestListResponseBudget(t *testing.T) {
 	}
 
 	srv.methods["test_leave"] = func(_ *Server, _ []json.RawMessage, b *budget) (any, error) {
-		return stringOf(b.left - 100), nil
+		return stringOf(b.left - 400), nil
 	}
 	body := `[{"jsonrpc":"2.0","method":"test_leave","params":[],"id":1},{"jsonrpc":"2.0","method":"zeno_getEvents","params":[{"domainId":1}],"id":2}]`
 	var rs []rpcResp
@@ -904,11 +904,11 @@ func TestListParams(t *testing.T) {
 	}
 	check("zeno_getInputs", `[{"domainId":1,"topics":[]}]`, -32602, filterMsg+inputsMembers)
 
-	const topicsMsg = "invalid params: topics must be an array of at most 4 entries, each 64 hex characters or null"
-	for _, p := range []string{`5`, `{}`, `["00"]`, `[null,null,null,null,null]`} {
+	const topicsMsg = "invalid params: topics must be an array of at most 255 entries, each 64 hex characters or null"
+	for _, p := range []string{`5`, `{}`, `["00"]`, "[" + strings.Repeat("null,", 255) + "null]"} {
 		check("zeno_getEvents", `[{"domainId":1,"topics":`+p+`}]`, -32602, topicsMsg)
 	}
-	for _, p := range []string{`[]`, `[null,null,null,null]`, `null`} {
+	for _, p := range []string{`[]`, `[null,null,null,null]`, `[null,null,null,null,null]`, `null`} {
 		check("zeno_getEvents", `[{"domainId":1,"topics":`+p+`}]`, 0, "")
 	}
 	check("zeno_getEvents", `[{"domainId":1,"sender":"x"}]`, -32602, filterMsg+eventsMembers)
@@ -931,4 +931,49 @@ func TestTopicsParamBound(t *testing.T) {
 	if _, err := topicsParam(five, 4); err == nil || !strings.Contains(err.Error(), "at most 4 entries") {
 		t.Fatalf("topicsParam(five, 4) = %v, want at most 4 entries", err)
 	}
+}
+
+func TestIndexedRecordsDecodeUnderTheWidestConfig(t *testing.T) {
+	_, cs, s, r, srv, _ := readRig(t)
+	s.accept(cs[0], 100)
+	doPoll(t, r)
+	batch0 := expect{batchID: 0, firstInputSeq: 1, lastInputSeq: 2}
+
+	t.Run("an event wider than the current config", func(t *testing.T) {
+		cfg := codec.Phase1RuntimeConfig()
+		cfg.MaxEventDataSize = 2
+		setCurrent(r.c, cfg)
+		l := list(t, srv, "zeno_getEvents", `{"domainId":1,"toBatch":"pending"}`)
+		if len(l.Items) != 1 {
+			t.Fatalf("zeno_getEvents returned %d items, want 1", len(l.Items))
+		}
+		rc := getReceipt(t, srv, hashOfIndex(1).String())
+		if len(rc.Events) != 1 {
+			t.Fatalf("the receipt of input 1 has %d events, want 1", len(rc.Events))
+		}
+		v, err := r.c.indexView()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Release()
+		evs, err := batchEvents(v, batch0)
+		if err != nil || len(evs) != 1 {
+			t.Fatalf("batchEvents = %d events, %v; want 1", len(evs), err)
+		}
+	})
+
+	t.Run("the batch event cap", func(t *testing.T) {
+		cfg := codec.Phase1RuntimeConfig()
+		cfg.MaxEventsPerExecution = 0
+		setCurrent(r.c, cfg)
+		v, err := r.c.indexView()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Release()
+		evs, err := batchEvents(v, batch0)
+		if err != nil || len(evs) != 1 {
+			t.Fatalf("batchEvents = %d events, %v; want 1", len(evs), err)
+		}
+	})
 }

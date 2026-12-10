@@ -1,14 +1,20 @@
-// Package workerproc starts and supervises one isolated worker process. It gives each
-// worker an explicit environment, descriptors 0 to 3 only, its own session, and, where the
-// host allows it, a dedicated uid and cgroup v2 memory and CPU limits.
+// Package workerproc starts and supervises one isolated worker process.
+// It gives each worker an explicit environment, descriptors 0 to 3
+// only, its own session, and, where the host allows it, a dedicated
+// uid, cgroup v2 memory, CPU and pids limits, and a network namespace
+// of its own with no interface but a loopback that is down.
 package workerproc
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -45,14 +51,60 @@ type Exit struct {
 
 // Host records what this machine lets workerproc enforce. The zero Host enforces nothing.
 type Host struct {
-	limits, uids bool
-	reason       string // "" when both are on; otherwise why the first one is off
-	cgroup       string // absolute delegated cgroup dir whose children are worker leaves; "" unless limits
+	limits, uids, netns bool
+	// reason is "" when all three are on; otherwise why each one that
+	// is off is off, joined by "; ".
+	reason string
+	cgroup string // absolute delegated cgroup dir whose children are worker leaves; "" unless limits
 }
 
-// Enforcement reports what h enforces and, when something is off, why.
-func (h *Host) Enforcement() (limits, uids bool, reason string) {
-	return h.limits, h.uids, h.reason
+// Enforcement reports what h enforces: cgroup v2 memory, CPU and
+// pids limits, a uid of its own for each worker, and a new network
+// namespace for each worker. reason says why any of them is off.
+func (h *Host) Enforcement() (limits, uids, netns bool, reason string) {
+	return h.limits, h.uids, h.netns, h.reason
+}
+
+// pidsMax is every worker leaf's pids.max. It counts threads too: a
+// Go worker runs one thread per P, GOMAXPROCS is the host's CPU
+// count, and system calls hold more, so the bound leaves room on a
+// large host while capping a worker's whole subtree.
+const pidsMax = 1024
+
+// supervisorPids is the room the supervisor's own threads and
+// processes need beside its workers' leaves under the delegated
+// cgroup root.
+const supervisorPids = 256
+
+// CheckPids reports an error when h enforces limits and the
+// delegated cgroup root's pids.max is below what workers leaves at
+// pidsMax each and the supervisor need. A pids.max of "max", or none
+// at all, is no limit. It reads nothing when limits are off.
+func (h *Host) CheckPids(workers int) error {
+	if !h.limits {
+		return nil
+	}
+	file := filepath.Join(h.cgroup, "pids.max")
+	data, err := os.ReadFile(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("workerproc: pids: read %s: %w", file, err)
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "max" {
+		return nil
+	}
+	limit, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return fmt.Errorf("workerproc: pids: %s holds %q, not an integer or \"max\"", file, text)
+	}
+	need := int64(workers)*pidsMax + supervisorPids
+	if limit < need {
+		return fmt.Errorf("workerproc: pids: %s is %d, below the %d needed: %d per worker for %d workers, plus %d for the supervisor", file, limit, need, pidsMax, workers, supervisorPids)
+	}
+	return nil
 }
 
 // Process is a started worker process.

@@ -2,6 +2,7 @@ package settlement
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -96,9 +97,12 @@ func TestAssignmentNoSettlementBlock(t *testing.T) {
 
 func TestAssignmentPreStateRootSettlement(t *testing.T) {
 	fx := znndtest.Load(t)
-	_, r := newAssignmentReader(t, fx)
-	h := fx.Assignment.PreStateRootSettlementHeight
-	_, err := r.Assignment(fx.DomainID, h, hashOf(t, fx, h), 0)
+	srv, r := newAssignmentReader(t, fx)
+	dm := fx.DetailedMomentum(t, fx.Assignment.PreStateRootEmptyHeight)
+	dm.Momentum.Content = append(dm.Momentum.Content, &types.AccountHeader{Address: types.SettlementContract, HashHeight: types.HashHeight{Hash: types.Hash{0x5e}, Height: 1}})
+	dm.Momentum.Hash = dm.Momentum.ComputeHash()
+	srv.SetMomentum(dm)
+	_, err := r.Assignment(fx.DomainID, dm.Momentum.Height, dm.Momentum.Hash, 0)
 	mustHaltWith(t, "pre-state-root Settlement momentum", err, "StateRootSpork must be active before OffchainExecutionSpork")
 }
 
@@ -133,6 +137,64 @@ func TestAssignmentCursor(t *testing.T) {
 	got, err := r.Assignment(fx.EmptyDomainID, rh, hash, 0)
 	if err != nil || got != nil {
 		t.Fatalf("Assignment(empty domain) = %v, %v; want nil, nil", got, err)
+	}
+}
+
+// A worker whose next ordinal is far behind Settlement halts before
+// any ordinal is read: one request costs one proof read, the
+// received-input counter.
+func TestAssignmentBoundsTheReadsOfABehindWorker(t *testing.T) {
+	fx := znndtest.Load(t)
+	srv, r := newAssignmentReader(t, fx)
+	rh := fx.Assignment.ReceiveHeight
+	count := fx.Expected.DomainInputCounter + uint64(len(fx.Assignment.Entries))
+
+	succ := uint64(0)
+	for _, b := range fx.DetailedMomentum(t, rh).AccountBlocks {
+		if b.Address == types.SettlementContract && b.BlockType == nom.BlockTypeContractReceive && bytes.Equal(b.Data, receiveSuccess) {
+			succ++
+		}
+	}
+	if count <= succ {
+		t.Fatalf("fixture: count %d does not exceed the %d successful receives", count, succ)
+	}
+
+	var proofs atomic.Int32
+	srv.TamperProof(func(*znndtest.Proof) { proofs.Add(1) })
+	_, err := r.Assignment(fx.DomainID, rh, hashOf(t, fx, rh), 0)
+	mustHaltWith(t, "behind", err, "is behind Settlement")
+	if n := proofs.Load(); n != 1 {
+		t.Fatalf("proof reads = %d, want 1", n)
+	}
+}
+
+func TestAssignmentBoundIsExactAtTheLimit(t *testing.T) {
+	fx := znndtest.Load(t)
+	rh := fx.Assignment.ReceiveHeight
+	count := fx.Expected.DomainInputCounter + uint64(len(fx.Assignment.Entries))
+	succ := uint64(0)
+	for _, b := range fx.DetailedMomentum(t, rh).AccountBlocks {
+		if b.Address == types.SettlementContract && b.BlockType == nom.BlockTypeContractReceive && bytes.Equal(b.Data, receiveSuccess) {
+			succ++
+		}
+	}
+	if count <= succ {
+		t.Fatalf("fixture: count %d does not exceed the %d successful receives", count, succ)
+	}
+
+	run := func(next uint64) (int32, error) {
+		srv, r := newAssignmentReader(t, fx)
+		var proofs atomic.Int32
+		srv.TamperProof(func(*znndtest.Proof) { proofs.Add(1) })
+		_, err := r.Assignment(fx.DomainID, rh, hashOf(t, fx, rh), next)
+		return proofs.Load(), err
+	}
+
+	if n, err := run(count - succ - 1); n != 1 || err == nil || !strings.Contains(err.Error(), "is behind Settlement") {
+		t.Fatalf("one over the limit: proof reads = %d, err = %v; want 1 read and the behind halt", n, err)
+	}
+	if n, _ := run(count - succ); n < 2 {
+		t.Fatalf("at the limit: proof reads = %d, want the ordinal loop to run (at least 2)", n)
 	}
 }
 
@@ -507,7 +569,7 @@ func TestAdmittedPositions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("admittedPositions: %v", err)
 	}
-	want := []admitted{{send: h(6), global: 7}, {send: h(10), global: 9}}
+	want := []admitted{{send: h(6), global: 7, at: 5}, {send: h(10), global: 9, at: 9}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("admittedPositions = %+v, want %+v", got, want)
 	}
@@ -522,6 +584,159 @@ func TestAdmittedPositions(t *testing.T) {
 	got, err = admittedPositions(50, 1, none, 0, 0)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("no admitting receipts: %+v, %v; want an empty list", got, err)
+	}
+}
+
+func TestAdmittedBefore(t *testing.T) {
+	pack := func(name string, args ...any) []byte {
+		return definition.ABISettlement.PackMethodPanic(name, args...)
+	}
+	h := func(b byte) types.Hash { return types.Hash{b} }
+	ok := []byte{0, 0, 0, 0, 0, 0, 0, 1}
+	fail := []byte{0, 0, 0, 0, 0, 0, 0, 2}
+	deposit := func(d uint32) []byte {
+		return pack(definition.SettlementDepositMethodName, d, h(0xaa), uint64(1))
+	}
+	callL2 := func(d uint32) []byte {
+		return pack(definition.SettlementCallL2MethodName, d, h(0xaa), uint64(1), []byte{1})
+	}
+	submit := func(d uint32, b uint64) []byte {
+		c := make([]byte, 18)
+		binary.BigEndian.PutUint32(c[6:10], d)
+		binary.BigEndian.PutUint64(c[10:18], b)
+		return pack(definition.SettlementSubmitBatchMethodName, c)
+	}
+	base := func() []settlementReceipt {
+		return []settlementReceipt{
+			{status: ok, send: h(1), sendData: deposit(1)},
+			{status: ok, send: h(2), sendData: callL2(2)},
+			{status: fail, send: h(3)},
+			{status: ok, send: h(4), sendData: submit(1, 4)},
+			{status: ok, send: h(5), sendData: submit(1, 5)},
+			{status: ok, send: h(6), sendData: callL2(1)},
+		}
+	}
+	const noAccept = "holds no successful Settlement receive accepting domain 1 batch 5"
+
+	t.Run("inputs before the accepting receive", func(t *testing.T) {
+		got, err := admittedBefore(50, 1, 5, base(), 13, 10)
+		want := []AdmittedInput{{h(1), 10}}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("admittedBefore = %+v, %v; want %+v", got, err, want)
+		}
+	})
+
+	t.Run("an input between two acceptances", func(t *testing.T) {
+		receipts := []settlementReceipt{
+			{status: ok, send: h(1), sendData: deposit(1)},
+			{status: ok, send: h(4), sendData: submit(1, 4)},
+			{status: ok, send: h(7), sendData: callL2(1)},
+			{status: ok, send: h(5), sendData: submit(1, 5)},
+		}
+		got, err := admittedBefore(50, 1, 4, receipts, 12, 10)
+		want := []AdmittedInput{{h(1), 10}}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("batch 4 = %+v, %v; want %+v", got, err, want)
+		}
+		got, err = admittedBefore(50, 1, 5, receipts, 12, 10)
+		want = []AdmittedInput{{h(1), 10}, {h(7), 11}}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("batch 5 = %+v, %v; want %+v", got, err, want)
+		}
+	})
+
+	t.Run("several acceptances with other domains' inputs and a failed receive between", func(t *testing.T) {
+		receipts := []settlementReceipt{
+			{status: ok, send: h(1), sendData: deposit(1)},
+			{status: ok, send: h(2), sendData: callL2(2)},
+			{status: ok, send: h(4), sendData: submit(1, 4)},
+			{status: fail, send: h(3), sendData: deposit(1)},
+			{status: ok, send: h(7), sendData: callL2(1)},
+			{status: ok, send: h(8), sendData: deposit(2)},
+			{status: ok, send: h(5), sendData: submit(1, 5)},
+			{status: ok, send: h(9), sendData: callL2(1)},
+			{status: ok, send: h(6), sendData: submit(1, 6)},
+		}
+		for _, tc := range []struct {
+			batch uint64
+			want  []AdmittedInput
+		}{
+			{4, []AdmittedInput{{h(1), 10}}},
+			{5, []AdmittedInput{{h(1), 10}, {h(7), 12}}},
+			{6, []AdmittedInput{{h(1), 10}, {h(7), 12}, {h(9), 14}}},
+		} {
+			got, err := admittedBefore(50, 1, tc.batch, receipts, 15, 10)
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("batch %d = %+v, %v; want %+v", tc.batch, got, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("nothing before the acceptance", func(t *testing.T) {
+		got, err := admittedBefore(50, 1, 5, base()[4:], 11, 10)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("admittedBefore = %+v, %v; want an empty list", got, err)
+		}
+	})
+
+	t.Run("a failed accepting receive is not the acceptance", func(t *testing.T) {
+		receipts := base()
+		receipts[4].status = fail
+		_, err := admittedBefore(50, 1, 5, receipts, 13, 10)
+		mustPlain(t, "failed receive", err)
+		if !strings.Contains(err.Error(), noAccept) {
+			t.Fatalf("error %q lacks %q", err, noAccept)
+		}
+	})
+
+	t.Run("another domain's batch", func(t *testing.T) {
+		receipts := base()
+		receipts[4].sendData = submit(2, 5)
+		_, err := admittedBefore(50, 1, 5, receipts, 13, 10)
+		mustPlain(t, "another domain", err)
+		if !strings.Contains(err.Error(), noAccept) {
+			t.Fatalf("error %q lacks %q", err, noAccept)
+		}
+	})
+
+	t.Run("a short commitment", func(t *testing.T) {
+		receipts := base()
+		receipts[4].sendData = pack(definition.SettlementSubmitBatchMethodName, make([]byte, 17))
+		_, err := admittedBefore(50, 1, 5, receipts, 13, 10)
+		mustPlain(t, "short commitment", err)
+		if !strings.Contains(err.Error(), noAccept) {
+			t.Fatalf("error %q lacks %q", err, noAccept)
+		}
+	})
+
+	t.Run("counters that disagree with the receives", func(t *testing.T) {
+		_, err := admittedBefore(50, 1, 5, base(), 12, 10)
+		mustHaltWith(t, "counters", err, "moved from 10 to 12 across this momentum")
+	})
+}
+
+func TestAdmittedBeforeReadsTheMomentum(t *testing.T) {
+	fx := znndtest.Load(t)
+	_, r := newAssignmentReader(t, fx)
+	rh := fx.Assignment.ReceiveHeight
+	m := fx.DetailedMomentum(t, rh).Momentum
+
+	_, err := r.AdmittedBefore(fx.DomainID, rh, types.Hash{1}, m.PreviousHash, 0)
+	mustPlain(t, "wrong momentum hash", err)
+	if !strings.Contains(err.Error(), ", not ") {
+		t.Fatalf("wrong momentum hash: error %q lacks \", not \"", err)
+	}
+
+	_, err = r.AdmittedBefore(fx.DomainID, rh, m.Hash, types.Hash{1}, 0)
+	mustPlain(t, "wrong parent hash", err)
+	if !strings.Contains(err.Error(), "is not the parent") {
+		t.Fatalf("wrong parent hash: error %q lacks \"is not the parent\"", err)
+	}
+
+	_, err = r.AdmittedBefore(fx.DomainID, rh, m.Hash, m.PreviousHash, 1<<40)
+	mustPlain(t, "no accepting receive", err)
+	if !strings.Contains(err.Error(), "holds no successful Settlement receive accepting") {
+		t.Fatalf("no accepting receive: error %q lacks the accepting receive text", err)
 	}
 }
 
@@ -554,21 +769,20 @@ func TestAdmittedPositionsUndecodableArguments(t *testing.T) {
 
 func TestAdmittingMethodsMatchSettlement(t *testing.T) {
 	nonAdmitting := map[string]bool{
-		definition.SettlementUpdateMethodName:              true,
-		definition.SettlementReleaseWithdrawalsMethodName:  true,
-		definition.SettlementCollectRewardMethodName:       true,
-		definition.SettlementRegisterExecutorMethodName:    true,
-		definition.SettlementSetPeripheryConfigMethodName:  true,
-		definition.SettlementInitiateEscapeHatchMethodName: true,
-		definition.SettlementRegisterDomainMethodName:      true,
-		definition.SettlementSetDomainConfigMethodName:     true,
-		definition.SettlementSetAssetConfigMethodName:      true,
-		definition.SettlementSetApprovedDAModesMethodName:  true,
-		definition.SettlementSubmitBatchMethodName:         true,
-		definition.SettlementRelayMessageMethodName:        true,
-		definition.SettlementPauseMethodName:               true,
-		definition.SettlementChunkedInputStartMethodName:   true,
-		definition.SettlementChunkedInputChunkMethodName:   true,
+		definition.SettlementUpdateMethodName:             true,
+		definition.SettlementReleaseWithdrawalsMethodName: true,
+		definition.SettlementCollectRewardMethodName:      true,
+		definition.SettlementRegisterExecutorMethodName:   true,
+		definition.SettlementSetPeripheryConfigMethodName: true,
+		definition.SettlementRegisterDomainMethodName:     true,
+		definition.SettlementSetDomainConfigMethodName:    true,
+		definition.SettlementSetAssetConfigMethodName:     true,
+		definition.SettlementSetApprovedDAModesMethodName: true,
+		definition.SettlementSubmitBatchMethodName:        true,
+		definition.SettlementRelayMessageMethodName:       true,
+		definition.SettlementPauseMethodName:              true,
+		definition.SettlementChunkedInputStartMethodName:  true,
+		definition.SettlementChunkedInputChunkMethodName:  true,
 	}
 	for name := range definition.ABISettlement.Methods {
 		if !admittingMethods[name] && !nonAdmitting[name] {
@@ -773,13 +987,13 @@ func TestAssignmentConsumedInMomentum(t *testing.T) {
 		_, err := run(t, c0+1, 1, 1, nil, nil, nil)
 		mustHaltWith(t, "counter", err, "but Settlement's receives at this momentum give")
 	})
-	t.Run("received-input count above the inputs admitted at the momentum", func(t *testing.T) {
-		counter := definition.ABISettlement.PackVariablePanic(definition.DomainInputCounterVariableName, c0+3)
-		_, err := run(t, c0+3, 0, 0, nil, func(all []znndtest.FixtureProof) []znndtest.FixtureProof {
+	t.Run("received-input count below the inputs admitted at the momentum", func(t *testing.T) {
+		counter := definition.ABISettlement.PackVariablePanic(definition.DomainInputCounterVariableName, c0+1)
+		_, err := run(t, c0+1, 0, 0, nil, func(all []znndtest.FixtureProof) []znndtest.FixtureProof {
 			all[0].Result.Value = counter
-			return append(all, znndtest.FixtureProof{Height: rh, Key: raw(definition.DomainInputOrdinalKey(fx.DomainID, c0+2))})
+			return all
 		}, nil)
-		mustHaltWith(t, "count", err, "inputs admitted at this momentum, not the 3")
+		mustHaltWith(t, "count", err, "inputs admitted at this momentum, not the 1")
 	})
 	t.Run("surviving record names another receive's send at the right global index", func(t *testing.T) {
 		record := definition.ABISettlement.PackVariablePanic(definition.DomainInputOrdinalVariableName,
@@ -819,8 +1033,8 @@ func TestAssignmentConsumedInMomentum(t *testing.T) {
 			m["data"] = "AAAA"
 		}))
 		mustPlain(t, "altered send", err)
-		if !strings.Contains(err.Error(), "does not hash to it") {
-			t.Fatalf("err = %v, want it to say the block does not hash to it", err)
+		if !strings.Contains(err.Error(), "content hashes to") {
+			t.Fatalf("err = %v, want it to say the block's content hashes to another hash", err)
 		}
 	})
 	t.Run("counter before the momentum disagrees", func(t *testing.T) {

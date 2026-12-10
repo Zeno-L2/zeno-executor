@@ -63,6 +63,12 @@ type Config struct {
 	StartOrdinal uint64
 	// StartTrail is the trail of the inputs before StartOrdinal; zero for a fresh stream.
 	StartTrail InputTrail
+	// StartHash is the hash of the momentum at StartHeight-1, the
+	// resume point. When it is set, the first momentum read must link
+	// to it, or Next returns a *ReorgError at StartHeight. The zero
+	// hash leaves the first momentum unlinked, as a fresh stream from
+	// height 1 needs.
+	StartHash types.Hash
 	// MaxBufferedInputs bounds how many inputs one refill buffers. Once the buffer holds at
 	// least this many, refill stops processing the current ranged read at that momentum
 	// boundary and discards the rest of the read; the next refill reads those momenta again.
@@ -78,9 +84,10 @@ type Config struct {
 	// lookup bound to DomainID and the momentum whose assignment emitted it, shared and memoised
 	// across that momentum's inputs. Nil leaves Ctx.Caps nil.
 	Caps CapSource
-	// RuntimeConfig is the domain's runtimeConfig, under which every
-	// input's canonical encoding is built.
-	RuntimeConfig codec.RuntimeConfig
+	// Configs answers the domain's runtimeConfigs for every momentum
+	// whose assignment has entries. Each input runs under, and its
+	// record hashes, the config its place in that momentum gives it.
+	Configs ConfigSource
 }
 
 // Input is one canonical input for the configured domain: the opaque payload plus the L1
@@ -168,8 +175,8 @@ func New(cfg Config) (*Follower, error) {
 		return nil, errors.New("ledger: Config.StartHeight must be at least 1")
 	}
 
-	if cfg.RuntimeConfig == (codec.RuntimeConfig{}) {
-		return nil, errors.New("ledger: Config.RuntimeConfig is zero")
+	if cfg.Configs == nil {
+		return nil, errors.New("ledger: Config.Configs is nil")
 	}
 
 	return &Follower{
@@ -177,6 +184,7 @@ func New(cfg Config) (*Follower, error) {
 		nextHeight:  cfg.StartHeight,
 		nextOrdinal: cfg.StartOrdinal,
 		trail:       cfg.StartTrail,
+		lastHash:    cfg.StartHash,
 	}, nil
 }
 
@@ -195,11 +203,13 @@ func New(cfg Config) (*Follower, error) {
 // and nothing is advanced, so the caller may retry by calling Next again. A read failure is
 // returned only with nothing buffered.
 //
-// An AssignmentSource error is a read failure that keeps its cause wrapped, so a cause wrapping
-// recovery.ErrHalted is a fault the caller halts on. A send below the RecentMomenta window is
-// reached through a hash-linked walk up to the oldest momentum this Follower holds, and one walk
-// serves every send of the same ranged read: a walk that does not link is a read failure, and a
-// send missing from the momentum its entry names is a fault.
+// An AssignmentSource or ConfigSource error is a read failure that
+// keeps its cause wrapped, so a cause wrapping recovery.ErrHalted is a
+// fault the caller halts on. A send below the RecentMomenta window is
+// reached through a hash-linked walk up to the oldest momentum this
+// Follower holds, and one walk serves every send of the same ranged
+// read: a walk that does not link is a read failure, and a send missing
+// from the momentum its entry names is a fault.
 func (f *Follower) Next() (Input, bool, error) {
 	if in, ok := f.pop(); ok {
 		return in, true, nil
@@ -268,8 +278,8 @@ type ConsumedMomentum struct {
 // every confirmed momentum in order, including one holding nothing for
 // its domain), at most ConfirmationDepth+1 entries. The caller persists
 // it: a Follower's link check lives in memory and cannot see a reorg
-// that landed while the process was down, and a window this long is
-// exactly the depth within which a rollback is permitted.
+// that landed while the process was down, and the operator's rollback
+// searches this window for the fork parent.
 func (f *Follower) RecentMomenta() []ConsumedMomentum {
 	return append([]ConsumedMomentum(nil), f.recent...)
 }
@@ -310,19 +320,18 @@ func (f *Follower) Checkpoint() (Checkpoint, bool) {
 	return Checkpoint{Height: f.lastHeight, Hash: f.lastHash, NextOrdinal: f.nextOrdinal, Trail: f.trail}, true
 }
 
-// ErrSourceRead reports that a MomentumSource or AssignmentSource read
-// failed, or that the source could not back an entry's send momentum.
-// It is the machine-readable form of the unlatched error class Next
-// documents: nothing advanced and nothing latched, so the caller may
-// retry, as an unavailable znnd calls for.
+// ErrSourceRead reports that a MomentumSource, AssignmentSource or
+// ConfigSource read failed, or that the source could not back an
+// entry's send momentum. It is the machine-readable form of the
+// unlatched error class Next documents: nothing advanced and nothing
+// latched, so the caller may retry, as an unavailable znnd calls for.
 var ErrSourceRead = errors.New("ledger: momentum source read")
 
-// ReorgError reports that the ledger no longer extends the last momentum this follower
-// consumed: the momentum now at Height links back to Got where the follower consumed Want.
-// Got is the zero Hash when the node no longer has any momentum at Height at all. It is a
-// liveness signal that the source stopped extending the consumed chain, not an integrity
-// check: Want and Got are both source-supplied hashes and are only as trustworthy as the
-// source (see the MomentumSource doc comment).
+// ReorgError reports that the ledger no longer extends the last
+// momentum this follower consumed: the momentum now at Height links
+// back to Got where the follower consumed Want. It is not an integrity
+// check: Want and Got are both source-supplied hashes and are only as
+// trustworthy as the source (see the MomentumSource doc comment).
 type ReorgError struct {
 	Height uint64
 	Want   types.Hash
@@ -350,10 +359,6 @@ func (f *Follower) refill() error {
 		return fmt.Errorf("%w: read frontier height: %w", ErrSourceRead, err)
 	}
 
-	if f.haveLast && frontier < f.lastHeight {
-		f.pendingReorg = &ReorgError{Height: f.lastHeight, Want: f.lastHash, Got: types.Hash{}}
-		return nil
-	}
 	if frontier < f.cfg.ConfirmationDepth {
 		return nil
 	}
@@ -458,7 +463,7 @@ func (f *Follower) processMomentum(dm *nom.DetailedMomentum, ceiling uint64, rea
 	if m.Height > ceiling {
 		return true, true, nil
 	}
-	if f.haveLast && m.PreviousHash != f.lastHash {
+	if (f.haveLast || f.cfg.StartHash != (types.Hash{})) && m.PreviousHash != f.lastHash {
 		f.pendingReorg = &ReorgError{Height: m.Height, Want: f.lastHash, Got: m.PreviousHash}
 		return true, false, nil
 	}
@@ -560,7 +565,10 @@ func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMoment
 	if err != nil {
 		return nil, f.trail, fmt.Errorf("%w: assignment at height %d: %w", ErrSourceRead, m.Height, err)
 	}
-	if len(entries) > 0 && entries[0].Ordinal != f.nextOrdinal {
+	if len(entries) == 0 {
+		return nil, f.trail, nil
+	}
+	if entries[0].Ordinal != f.nextOrdinal {
 		return nil, f.trail, fmt.Errorf("%w: assignment at height %d starts at ordinal %d, want %d", ErrAssignmentFault, m.Height, entries[0].Ordinal, f.nextOrdinal)
 	}
 
@@ -609,8 +617,33 @@ func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMoment
 		lk.low = lowest
 	}
 
+	cs, err := f.cfg.Configs.RuntimeConfigs(f.cfg.DomainID, m.Height, m.Hash, m.PreviousHash)
+	if err != nil {
+		return nil, f.trail, fmt.Errorf("%w: runtimeConfigs at height %d: %w", ErrSourceRead, m.Height, err)
+	}
+	if cs.After == (codec.RuntimeConfig{}) {
+		return nil, f.trail, fmt.Errorf("%w: domain %d at height %d: the config source served no runtimeConfig", ErrAssignmentFault, f.cfg.DomainID, m.Height)
+	}
+	two := cs.Before != (codec.RuntimeConfig{}) && cs.Before != cs.After
+	hashAfter := types.NewHash(cs.After.Encode())
+	var hashBefore types.Hash
+	if two {
+		hashBefore = types.NewHash(cs.Before.Encode())
+	}
+
+	// decoded holds each entry's decode under After and, when two,
+	// under Before. The two agree on every field but
+	// Ctx.RuntimeConfig.
+	type decoded struct {
+		after, before Input
+		errA, errB    error
+	}
+	decs := make([]decoded, len(entries))
+	recs := make([]codec.InputRecord, len(entries))
+	okA := make([]bool, len(entries))
+	okB := make([]bool, len(entries))
+	values := make([]types.Hash, len(entries))
 	trail := f.trail
-	inputs := make([]Input, 0, len(entries))
 	for i, e := range entries {
 		sdm, err := f.sendMomentum(e.SendMomentumHeight, dm, read, lk, fetched)
 		if err != nil {
@@ -628,23 +661,62 @@ func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMoment
 			}
 			chunked = append(chunked, b)
 		}
-		in, err := DecodeAssignedInput(f.cfg.DomainID, sdm, e.GlobalInputIndex, e.SourceAccountBlockHash, f.cfg.RuntimeConfig, chunked)
-		if err != nil {
-			return nil, f.trail, err
+		d := &decs[i]
+		d.after, d.errA = DecodeAssignedInput(f.cfg.DomainID, sdm, e.GlobalInputIndex, e.SourceAccountBlockHash, cs.After, chunked)
+		if two {
+			d.before, d.errB = DecodeAssignedInput(f.cfg.DomainID, sdm, e.GlobalInputIndex, e.SourceAccountBlockHash, cs.Before, chunked)
+		}
+		if d.errA != nil && (!two || d.errB != nil) {
+			return nil, f.trail, d.errA
+		}
+		okA[i], okB[i] = d.errA == nil, two && d.errB == nil
+		in := d.after
+		if d.errA != nil {
+			in = d.before
 		}
 		if in.Ctx.MomentumHeight == trail.MomentumHeight {
 			in.Ctx.MomentumInputOrdinal = trail.MomentumOrdinal + 1
 		}
+		d.after.Ctx.MomentumInputOrdinal = in.Ctx.MomentumInputOrdinal
+		d.before.Ctx.MomentumInputOrdinal = in.Ctx.MomentumInputOrdinal
+		recs[i] = codec.InputRecord{
+			InputEncoding:        in.Payload,
+			GlobalInputIndex:     in.Ctx.GlobalInputIndex,
+			MomentumInputOrdinal: in.Ctx.MomentumInputOrdinal,
+			MomentumHeight:       in.Ctx.MomentumHeight,
+			MomentumTime:         in.Ctx.MomentumTime,
+			MomentumHash:         in.Ctx.MomentumHash,
+			L1Sender:             in.Ctx.L1Sender,
+			UsedPlasma:           in.Ctx.UsedPlasma,
+			Fee:                  in.Fee,
+		}
+		values[i] = e.InputChainValueAfter
+		trail.MomentumHeight, trail.MomentumOrdinal = in.Ctx.MomentumHeight, in.Ctx.MomentumInputOrdinal
+	}
+
+	k := 0
+	if two && values[len(values)-1] != (types.Hash{}) {
+		var ok bool
+		k, ok = splitPoint(f.trail.ChainValue, recs, values, okB, okA, hashBefore, hashAfter)
+		if !ok {
+			return nil, f.trail, fmt.Errorf("%w: domain %d at height %d: no split of its %d inputs between runtimeConfig %x and %x gives Settlement's input chain values", ErrAssignmentFault, f.cfg.DomainID, m.Height, len(entries), cs.Before.Encode(), cs.After.Encode())
+		}
+	}
+
+	trail = f.trail
+	inputs := make([]Input, 0, len(entries))
+	for i, e := range entries {
+		in, err, h := decs[i].after, decs[i].errA, hashAfter
+		if i < k {
+			in, err, h = decs[i].before, decs[i].errB, hashBefore
+		}
+		if err != nil {
+			return nil, f.trail, err
+		}
+		rec := recs[i]
+		rec.RuntimeConfigHash = h
 		trail = InputTrail{
-			ChainValue: codec.NextInputChainValue(trail.ChainValue, codec.InputRecord{
-				InputEncoding:  in.Payload,
-				MomentumHeight: in.Ctx.MomentumHeight,
-				MomentumTime:   in.Ctx.MomentumTime,
-				MomentumHash:   in.Ctx.MomentumHash,
-				L1Sender:       in.Ctx.L1Sender,
-				UsedPlasma:     in.Ctx.UsedPlasma,
-				Fee:            in.Fee,
-			}),
+			ChainValue:      codec.NextInputChainValue(trail.ChainValue, rec),
 			MomentumHeight:  in.Ctx.MomentumHeight,
 			MomentumOrdinal: in.Ctx.MomentumInputOrdinal,
 		}
@@ -661,6 +733,74 @@ func (f *Follower) assigned(dm *nom.DetailedMomentum, read []*nom.DetailedMoment
 		}
 	}
 	return inputs, trail, nil
+}
+
+// splitPoint returns the k in [0, len(recs)] at which a momentum's
+// inputs change runtimeConfig: folded from prev, records below k
+// under the hash before and the rest under the hash after give
+// values[i] at every i whose value is not the zero hash. okB[i] and
+// okA[i] report whether entry i decodes under each config. recs carry
+// every field but RuntimeConfigHash, and the last value is not the
+// zero hash. ok is false when no k gives every value.
+func splitPoint(prev types.Hash, recs []codec.InputRecord, values []types.Hash, okB, okA []bool, before, after types.Hash) (k int, ok bool) {
+	n := len(recs)
+	fold := func(v types.Hash, i int, h types.Hash) types.Hash {
+		r := recs[i]
+		r.RuntimeConfigHash = h
+		return codec.NextInputChainValue(v, r)
+	}
+
+	lo := 0
+	for i := n - 1; i >= 0; i-- {
+		if !okA[i] {
+			lo = i + 1
+			break
+		}
+	}
+
+	pre := make([]types.Hash, n)
+	hi := n
+	v := prev
+	for i := 0; i < n; i++ {
+		if !okB[i] {
+			hi = i
+			break
+		}
+		v = fold(v, i, before)
+		pre[i] = v
+		if values[i] == (types.Hash{}) {
+			continue
+		}
+		if values[i] != v {
+			hi = i
+			break
+		}
+		lo = max(lo, i+1)
+	}
+	if hi == n {
+		return n, true
+	}
+	if lo > hi {
+		return 0, false
+	}
+
+	c := hi
+	for values[c] == (types.Hash{}) {
+		c++
+	}
+	for k := lo; k <= hi; k++ {
+		v := prev
+		if k > 0 {
+			v = pre[k-1]
+		}
+		for i := k; i <= c; i++ {
+			v = fold(v, i, after)
+		}
+		if v == values[c] {
+			return k, true
+		}
+	}
+	return 0, false
 }
 
 // linked holds the hashes of the momenta just below one ranged read that this Follower has

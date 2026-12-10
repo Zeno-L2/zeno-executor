@@ -54,6 +54,9 @@ var (
 	// RuntimeConfig's MaxStateValueSize and below 0xFFFFFFFF, which is
 	// neither a valid length nor the deletion sentinel.
 	ErrReservedLength = errors.New("codec: reserved length")
+	// ErrInvalidWitnessForm is returned for a witness entry form byte
+	// other than 0, 1 or 2.
+	ErrInvalidWitnessForm = errors.New("codec: invalid witness form")
 	// ErrRuntimeConfigOutOfBounds is returned when a decoded
 	// RuntimeConfig fails a bound Settlement applies at RegisterDomain.
 	ErrRuntimeConfigOutOfBounds = errors.New("codec: runtime config out of bounds")

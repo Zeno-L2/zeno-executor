@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"errors"
 	"os"
 	"testing"
 
@@ -58,5 +59,32 @@ func TestReceiptStorePutRejections(t *testing.T) {
 	got, _ = os.ReadFile(s.path(daHash))
 	if string(got) != string(other) {
 		t.Fatalf("Put did not replace the stored sidecar")
+	}
+}
+
+func TestReceiptStoreGet(t *testing.T) {
+	s, err := NewReceiptStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewReceiptStore: %v", err)
+	}
+	daHash := types.Hash{1}
+	good, root := sidecarFor(t, 1)
+	if err := s.Put(daHash, root, good); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if got, err := s.Get(daHash); err != nil || string(got) != string(good) {
+		t.Fatalf("Get = %x, %v, want the stored sidecar", got, err)
+	}
+
+	if _, err := s.Get(types.Hash{2}); !errors.Is(err, ErrBundleMissing) {
+		t.Fatalf("Get of a missing sidecar = %v, want ErrBundleMissing", err)
+	}
+
+	blocked := types.Hash{3}
+	if err := os.Mkdir(s.path(blocked), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := s.Get(blocked); !errors.Is(err, ErrBundleRead) {
+		t.Fatalf("Get over a directory = %v, want ErrBundleRead", err)
 	}
 }

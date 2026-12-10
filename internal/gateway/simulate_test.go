@@ -187,6 +187,7 @@ func startSimsWith(t *testing.T, srv *Server, bin string, cfg SimulationConfig, 
 	t.Helper()
 	on := true
 	cfg.Enabled = &on
+	cfg.AllowUnisolated = true
 	srv.sim = cfg.withDefaults()
 	if srv.readers == nil {
 		srv.readers = map[uint8]domain.Reader{definition.RuntimeKindWASM: noReader{}}
@@ -219,16 +220,27 @@ func pipeSim(t *testing.T) (*simulator, net.Conn) {
 	t.Cleanup(func() { gw.Close(); sim.Close() })
 	exited := make(chan struct{})
 	close(exited)
-	return &simulator{conn: gw, exited: exited, cfg: codec.Phase1RuntimeConfig}, sim
+	return &simulator{conn: gw, exited: exited, cfg: codec.Phase1RuntimeConfig()}, sim
 }
 
 // fakeEnforcer stands in for a host; it touches no cgroup.
 type fakeEnforcer struct {
-	limits, uids bool
-	reason       string
+	limits, uids, netns bool
+	reason              string
+	pids                error // CheckPids's result
+	workers             *int  // when set, receives CheckPids's argument
 }
 
-func (f fakeEnforcer) Enforcement() (bool, bool, string) { return f.limits, f.uids, f.reason }
+func (f fakeEnforcer) Enforcement() (bool, bool, bool, string) {
+	return f.limits, f.uids, f.netns, f.reason
+}
+
+func (f fakeEnforcer) CheckPids(workers int) error {
+	if f.workers != nil {
+		*f.workers = workers
+	}
+	return f.pids
+}
 
 // fdCount returns the number of open descriptors of the test process.
 func fdCount(t *testing.T) int {
@@ -518,8 +530,8 @@ func TestSimulateCgroupRefusal(t *testing.T) {
 	t.Run("limits off as root", func(t *testing.T) {
 		r, rec := newRig(t, &seven, 1)
 		err := startAs(0, r.srv, fakeEnforcer{uids: true, reason: reason}, rec.start)
-		want := "simulation needs cgroup v2 memory and cpu limits when the gateway runs as root, but they are off: " + reason +
-			"; delegate both controllers to the gateway's cgroup or set simulation.enabled to false"
+		want := "simulation needs cgroup v2 memory, cpu and pids limits when the gateway runs as root, but they are off: " + reason +
+			"; delegate those controllers to the gateway's cgroup or set simulation.enabled to false"
 		if err == nil || err.Error() != want || errors.Is(err, ErrConfig) {
 			t.Fatalf("err = %v, want %q not wrapping ErrConfig", err, want)
 		}
@@ -534,7 +546,7 @@ func TestSimulateCgroupRefusal(t *testing.T) {
 		rec.fail = false
 		bin := simBinaries(t)
 		r.srv.simBinary[1] = bin
-		if err := startAs(0, r.srv, fakeEnforcer{limits: true, uids: true}, rec.start); err != nil {
+		if err := startAs(0, r.srv, fakeEnforcer{limits: true, uids: true, netns: true}, rec.start); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(r.srv.stopSimulation)
@@ -561,6 +573,7 @@ func TestSimulateCgroupRefusal(t *testing.T) {
 		r, rec := newRig(t, nil, 1)
 		rec.fail = false
 		r.srv.simBinary[1] = simBinaries(t)
+		r.srv.sim.AllowUnisolated = true
 		if err := startAs(1000, r.srv, fakeEnforcer{limits: true}, rec.start); err != nil {
 			t.Fatal(err)
 		}
@@ -570,10 +583,24 @@ func TestSimulateCgroupRefusal(t *testing.T) {
 			t.Fatalf("spec = %+v, want uid 0", sp)
 		}
 	})
-	t.Run("non-root without uid separation or limits", func(t *testing.T) {
+	t.Run("non-root without limits is refused", func(t *testing.T) {
+		r, rec := newRig(t, nil, 1)
+		err := startAs(501, r.srv, fakeEnforcer{reason: "platform has no per-process limits"}, rec.start)
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "limits off") ||
+			!strings.Contains(err.Error(), "simulation.allowUnisolated") || !strings.Contains(err.Error(), "platform has no per-process limits") {
+			t.Fatalf("err = %v, want ErrConfig naming limits off, simulation.allowUnisolated and the reason", err)
+		}
+		if len(rec.recorded()) != 0 || r.srv.sims != nil || r.srv.simCancel != nil {
+			t.Fatalf("a pool exists after the refusal")
+		}
+		r.srv.stopSimulation()
+		requireRPCErr(t, r.srv, "zeno_simulate", simParams(`{}`, ""), -32006, "simulation is disabled")
+	})
+	t.Run("non-root without limits, allowed", func(t *testing.T) {
 		r, rec := newRig(t, nil, 1)
 		rec.fail = false
 		r.srv.simBinary[1] = simBinaries(t)
+		r.srv.sim.AllowUnisolated = true
 		if err := startAs(501, r.srv, fakeEnforcer{}, rec.start); err != nil {
 			t.Fatal(err)
 		}
@@ -582,6 +609,93 @@ func TestSimulateCgroupRefusal(t *testing.T) {
 		if sp := rec.recorded()[0]; sp.UID != 0 {
 			t.Fatalf("spec = %+v, want uid 0", sp)
 		}
+	})
+	t.Run("limits off as root ignores allowUnisolated", func(t *testing.T) {
+		r, rec := newRig(t, &seven, 1)
+		r.srv.sim.AllowUnisolated = true
+		err := startAs(0, r.srv, fakeEnforcer{uids: true, reason: reason}, rec.start)
+		want := "simulation needs cgroup v2 memory, cpu and pids limits when the gateway runs as root, but they are off: " + reason +
+			"; delegate those controllers to the gateway's cgroup or set simulation.enabled to false"
+		if err == nil || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+	})
+	t.Run("root without uid separation ignores allowUnisolated", func(t *testing.T) {
+		r, rec := newRig(t, nil, 1)
+		r.srv.sim.AllowUnisolated = true
+		err := startAs(0, r.srv, fakeEnforcer{limits: true, netns: true, reason: "uids are not separated on this host"}, rec.start)
+		want := "simulation needs a host that separates uids when the gateway runs as root, and this host does not; run the gateway as an unprivileged user or set simulation.enabled to false"
+		if err == nil || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+	})
+	t.Run("non-root with only limits off is refused", func(t *testing.T) {
+		r, rec := newRig(t, nil, 1)
+		err := startAs(501, r.srv, fakeEnforcer{netns: true, reason: "no cgroup"}, rec.start)
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "limits off") || !strings.Contains(err.Error(), "netns on") {
+			t.Fatalf("err = %v, want ErrConfig naming limits off and netns on", err)
+		}
+		if len(rec.recorded()) != 0 || r.srv.sims != nil {
+			t.Fatalf("a pool exists after the refusal")
+		}
+	})
+	t.Run("netns off as root", func(t *testing.T) {
+		r, rec := newRig(t, &seven, 1)
+		nsReason := "network namespace: operation not permitted"
+		err := startAs(0, r.srv, fakeEnforcer{limits: true, uids: true, reason: nsReason}, rec.start)
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "netns off") ||
+			!strings.Contains(err.Error(), "simulation.allowUnisolated") || !strings.Contains(err.Error(), nsReason) {
+			t.Fatalf("err = %v, want ErrConfig naming netns off, simulation.allowUnisolated and the reason", err)
+		}
+		if len(rec.recorded()) != 0 || r.srv.sims != nil || r.srv.simCancel != nil {
+			t.Fatalf("a pool exists after the refusal")
+		}
+		r.srv.stopSimulation()
+		requireRPCErr(t, r.srv, "zeno_simulate", simParams(`{}`, ""), -32006, "simulation is disabled")
+	})
+	t.Run("netns off as root, allowed", func(t *testing.T) {
+		r, rec := newRig(t, &seven, 1)
+		rec.fail = false
+		r.srv.simBinary[1] = simBinaries(t)
+		r.srv.sim.AllowUnisolated = true
+		if err := startAs(0, r.srv, fakeEnforcer{limits: true, uids: true}, rec.start); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(r.srv.stopSimulation)
+		eventually(t, 5*time.Second, "one simulator start", func() bool { return len(rec.recorded()) >= 1 })
+		sp := rec.recorded()[0]
+		if sp.UID != 7 || sp.Limits != (workerproc.Limits{MemoryBytes: 2 << 30, CPUs: 1}) {
+			t.Fatalf("spec = %+v", sp)
+		}
+	})
+	t.Run("pids limit too low as root", func(t *testing.T) {
+		r, rec := newRig(t, &seven, 3)
+		pidsErr := errors.New("pids.max is 256, below the 3328 needed")
+		var workers int
+		err := startAs(0, r.srv, fakeEnforcer{limits: true, uids: true, netns: true, pids: pidsErr, workers: &workers}, rec.start)
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), pidsErr.Error()) ||
+			!strings.Contains(err.Error(), "simulation.allowUnisolated") {
+			t.Fatalf("err = %v, want ErrConfig naming the pids error and simulation.allowUnisolated", err)
+		}
+		if workers != 3 {
+			t.Fatalf("CheckPids workers = %d, want 3 (one domain, three concurrent simulators)", workers)
+		}
+		if len(rec.recorded()) != 0 || r.srv.sims != nil || r.srv.simCancel != nil {
+			t.Fatalf("a pool exists after the refusal")
+		}
+		r.srv.stopSimulation()
+		requireRPCErr(t, r.srv, "zeno_simulate", simParams(`{}`, ""), -32006, "simulation is disabled")
+	})
+	t.Run("pids limit too low as root, allowed", func(t *testing.T) {
+		r, rec := newRig(t, &seven, 1)
+		rec.fail = false
+		r.srv.simBinary[1] = simBinaries(t)
+		r.srv.sim.AllowUnisolated = true
+		enf := fakeEnforcer{limits: true, uids: true, netns: true, pids: errors.New("pids.max is 256, below the 1280 needed")}
+		if err := startAs(0, r.srv, enf, rec.start); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(r.srv.stopSimulation)
 	})
 	t.Run("uid first", func(t *testing.T) {
 		r, rec := newRig(t, nil, 1)
@@ -599,7 +713,7 @@ func TestSimulateCgroupRefusal(t *testing.T) {
 		srv.sim = SimulationConfig{Enabled: &on, MaxConcurrent: 1}.withDefaults()
 		srv.simBinary[1] = "/bin/echo"
 		rec := &simRecorder{}
-		err := startAs(1000, srv, fakeEnforcer{limits: true}, rec.start)
+		err := startAs(1000, srv, fakeEnforcer{limits: true, netns: true}, rec.start)
 		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "workerBinary") || len(rec.recorded()) != 0 || srv.sims != nil {
 			t.Fatalf("err = %v, specs %d", err, len(rec.recorded()))
 		}
@@ -619,7 +733,7 @@ func TestSimulateInputs(t *testing.T) {
 	startSims(t, r.srv, bin, SimulationConfig{MaxConcurrent: 1}, nil)
 	pathArg := func(p trie.Path) string { return "read:" + pathHex(p) }
 
-	echoWant, err := codec.Input{Args: codec.CallL2Args{TargetContract: simTarget, PlasmaLimit: 1000, Payload: []byte{}}}.Encode(codec.Phase1RuntimeConfig)
+	echoWant, err := codec.Input{Args: codec.CallL2Args{TargetContract: simTarget, PlasmaLimit: 1000, Payload: []byte{}}}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +765,7 @@ func TestSimulateInputs(t *testing.T) {
 	}
 
 	dep := fmt.Sprintf(`{"kind":"Deposit","sender":"%s","targetContract":"%s","deposit":{"asset":"%s","amount":"5"},"plasmaLimit":77}`, simSender, simTarget, types.Hash(fixtureAsset))
-	depWant, err := codec.Input{Args: codec.DepositArgs{TargetContract: simTarget, PlasmaLimit: 77, DepositAsset: fixtureAsset, DepositAmount: codec.U256{31: 5}}}.Encode(codec.Phase1RuntimeConfig)
+	depWant, err := codec.Input{Args: codec.DepositArgs{TargetContract: simTarget, PlasmaLimit: 77, DepositAsset: fixtureAsset, DepositAmount: codec.U256{31: 5}}}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -980,7 +1094,7 @@ func TestSimulateCaps(t *testing.T) {
 // simRequest is a Simulate whose input is an echo.
 func simRequest(t *testing.T) simipc.Simulate {
 	t.Helper()
-	data, err := codec.Input{Args: codec.CallL2Args{TargetContract: simTarget, PlasmaLimit: 1, Payload: []byte{}}}.Encode(codec.Phase1RuntimeConfig)
+	data, err := codec.Input{Args: codec.CallL2Args{TargetContract: simTarget, PlasmaLimit: 1, Payload: []byte{}}}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1060,7 +1174,7 @@ func TestSimulateCapsDeadline(t *testing.T) {
 		set.capsHang = make(chan struct{})
 		t.Cleanup(func() { close(set.capsHang) })
 		m, end := pipeSim(t)
-		j := &simJob{req: simRequest(t), view: fakeView{set}, done: make(chan simOutcome, 1)}
+		j := &simJob{req: simRequest(t), view: fakeView{f: set}, done: make(chan simOutcome, 1)}
 		res := serveAsync(p, m, j)
 		if _, err := simipc.ReadFromGateway(end); err != nil {
 			t.Fatal(err)
@@ -1110,7 +1224,7 @@ func TestSimulateCapsOrder(t *testing.T) {
 	a, b, none := types.Hash{0xA1}, types.Hash{0xA2}, types.Hash{0xA3}
 	set.caps = map[types.Hash]*big.Int{a: big.NewInt(5), b: big.NewInt(7)}
 	m, end := pipeSim(t)
-	j := &simJob{req: simRequest(t), view: fakeView{set}, done: make(chan simOutcome, 1)}
+	j := &simJob{req: simRequest(t), view: fakeView{f: set}, done: make(chan simOutcome, 1)}
 	res := serveAsync(p, m, j)
 	if _, err := simipc.ReadFromGateway(end); err != nil {
 		t.Fatal(err)
@@ -1509,7 +1623,7 @@ func TestSimulateHostileReads(t *testing.T) {
 	}
 	answered := func(i int) bool { return i <= simipc.MaxStateReads }
 	resultAt := func(t *testing.T, index uint64) simipc.Message {
-		data, err := codec.ExecutionResult{Version: codec.ExecutionResultVersion, GlobalInputIndex: index}.Encode(codec.Phase1RuntimeConfig)
+		data, err := codec.ExecutionResult{Version: codec.ExecutionResultVersion, GlobalInputIndex: index}.Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1581,7 +1695,7 @@ func TestSimulateHostileReads(t *testing.T) {
 		}
 	})
 	t.Run("code and caps requests are not reads", func(t *testing.T) {
-		end, j, res := start(t, fakeView{newFakeSettlement()})
+		end, j, res := start(t, fakeView{f: newFakeSettlement()})
 		for _, req := range []simipc.Message{simipc.CodeRequest{}, simipc.CapRequest{Assets: []codec.AssetID{{31: 1}}}} {
 			if err := simipc.WriteMessage(end, req); err != nil {
 				t.Fatal(err)
@@ -1627,7 +1741,7 @@ func TestSimulateEqualsBatch(t *testing.T) {
 	execMod = bytes.ReplaceAll(execMod, index, binary.BigEndian.AppendUint64(nil, 5))
 	execMod = bytes.ReplaceAll(execMod, contract, c1[:])
 
-	plugin, err := wasm.New(wasm.Config{NetworkName: "test", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	plugin, err := wasm.New(wasm.Config{NetworkName: "test", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("wasm.New: %v", err)
 	}
@@ -1638,7 +1752,7 @@ func TestSimulateEqualsBatch(t *testing.T) {
 	var g uint64
 	add := func(b int, sender types.Address, args codec.InputArgs, chunk []byte) {
 		g++
-		data, err := codec.Input{SourceAccountBlockHash: hashOfIndex(g), Args: args}.Encode(codec.Phase1RuntimeConfig)
+		data, err := codec.Input{SourceAccountBlockHash: hashOfIndex(g), Args: args}.Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1647,7 +1761,7 @@ func TestSimulateEqualsBatch(t *testing.T) {
 			batches = append(batches, nil)
 		}
 		batches[b] = append(batches[b], ledger.Input{
-			Ctx:     domain.InputContext{GlobalInputIndex: g, L1Sender: sender, SourceData: chunk, MomentumHeight: 10, MomentumTime: simMomentumTime, MomentumHash: simMomentumHash},
+			Ctx:     domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: g, L1Sender: sender, SourceData: chunk, MomentumHeight: 10, MomentumTime: simMomentumTime, MomentumHash: simMomentumHash},
 			Payload: data,
 		})
 	}
@@ -1690,11 +1804,11 @@ func TestSimulateEqualsBatch(t *testing.T) {
 			t.Fatalf("batch %d sidecar: %d receipts, err %v", k, len(receipts), err)
 		}
 		rc := receipts[0]
-		records, err := codec.DecodeBundle(readFile(t, recovery.BundlePath(l.Bundles, cs[k].DAHash)), codec.Phase1RuntimeConfig)
+		records, err := codec.DecodeBundle(readFile(t, recovery.BundlePath(l.Bundles, cs[k].DAHash)), codec.Phase1RuntimeConfig())
 		if err != nil || len(records) != 1 {
 			t.Fatalf("batch %d bundle: %d records, err %v", k, len(records), err)
 		}
-		want, err := codec.DecodeExecutionResult(records[0].ExecutionResult, codec.Phase1RuntimeConfig)
+		want, err := codec.DecodeExecutionResult(records[0].ExecutionResult, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1758,6 +1872,23 @@ func TestSimulateEqualsBatch(t *testing.T) {
 	writeFile(t, recordPath(layoutOf(dir), 2), rec2)
 	s.accept(cs[2], 100)
 	requireTags(t, doPoll(t, r), 2, 2, -1, StatusOK)
+
+	// c3 has not run yet, so its code is fetched through the index now.
+	t.Run("a contract deployed under a wider config simulates", func(t *testing.T) {
+		cfg := codec.Phase1RuntimeConfig()
+		cfg.MaxCallPayload, cfg.MaxChunkedPayload = 1, 1
+		setCurrent(r.c, cfg)
+		// The simulator started under the old config restarts once.
+		input := simParams(simModuleCall(x, c3), `"latest"`)
+		if res := callRPC(t, srv, "zeno_simulate", input); res.Error == nil {
+			t.Fatalf("the first simulation under a new config = %s, want a restart", res.Result)
+		} else if res.Error.Code != -32006 || res.Error.Message != "the simulator is restarting under the domain's new runtimeConfig; retry" {
+			t.Fatalf("the first simulation under a new config = %+v, want a restart", res.Error)
+		}
+		if out := simulateOK(t, srv, simModuleCall(x, c3), `"latest"`); out.Status != "SUCCESS" {
+			t.Fatalf("simulation status = %s, want SUCCESS", out.Status)
+		}
+	})
 	compare(t, simulateOK(t, srv, simModuleCall(x, c3), `"latest"`), 7, 3)
 }
 
@@ -1796,19 +1927,19 @@ func BenchmarkSimulateProve(b *testing.B) {
 	}
 }
 
-// pinTo replaces the runtimeConfig the chain has pinned.
-func pinTo(c *Chain, cfg codec.RuntimeConfig) {
+// setCurrent replaces the runtimeConfig the chain holds as current.
+func setCurrent(c *Chain, cfg codec.RuntimeConfig) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pinned = &cfg
+	c.current = &cfg
 }
 
 func TestSimulateDomainMaxInputGas(t *testing.T) {
 	bin := simBinaries(t)
 	r := simChain(t)
-	cfg := codec.Phase1RuntimeConfig
+	cfg := codec.Phase1RuntimeConfig()
 	cfg.MaxInputGas = 500
-	pinTo(r.r.c, cfg)
+	setCurrent(r.r.c, cfg)
 	startSims(t, r.srv, bin, SimulationConfig{MaxGas: 1000, MaxConcurrent: 1}, nil)
 	requireSimErr(t, r.srv, simCallJSON("", 501), "plasmaLimit 501 exceeds the domain's max_input_gas 500")
 	requireSimErr(t, r.srv, simCallJSON("", 1001), "plasmaLimit 1001 exceeds simulation.maxGas 1000")
@@ -1820,16 +1951,16 @@ func TestSimulateDomainMaxInputGas(t *testing.T) {
 func TestSimulateDomainMaxCallPayload(t *testing.T) {
 	bin := simBinaries(t)
 	payload := strings.Repeat("a", 8193)
-	t.Run("Phase 1 pin refuses", func(t *testing.T) {
+	t.Run("the Phase 1 config refuses", func(t *testing.T) {
 		r := simChain(t)
 		startSims(t, r.srv, bin, SimulationConfig{MaxConcurrent: 1}, nil)
 		requireRPCErr(t, r.srv, "zeno_simulate", simParams(simCallJSON(payload, 1), ""), -32602, "invalid params: input.payload must be hex of at most 8192 bytes")
 	})
-	t.Run("a wider pin accepts", func(t *testing.T) {
+	t.Run("a wider config accepts", func(t *testing.T) {
 		r := simChain(t)
-		cfg := codec.Phase1RuntimeConfig
+		cfg := codec.Phase1RuntimeConfig()
 		cfg.MaxCallPayload = 8193
-		pinTo(r.r.c, cfg)
+		setCurrent(r.r.c, cfg)
 		startSims(t, r.srv, bin, SimulationConfig{MaxConcurrent: 1}, nil)
 		if out := simulateOK(t, r.srv, simCallJSON(payload, 1), ""); out.Status != "SUCCESS" {
 			t.Fatalf("status = %s", out.Status)
@@ -1838,7 +1969,7 @@ func TestSimulateDomainMaxCallPayload(t *testing.T) {
 }
 
 func TestSimulateResultBound(t *testing.T) {
-	cfg := codec.Phase1RuntimeConfig
+	cfg := codec.Phase1RuntimeConfig()
 	cfg.MaxExecutionResult = 4096
 	// resultOf returns a Result whose state-diff value makes the
 	// encoding n bytes, encoded under the Phase 1 config so a size above
@@ -1849,7 +1980,7 @@ func TestSimulateResultBound(t *testing.T) {
 			data, err := codec.ExecutionResult{
 				Version: codec.ExecutionResultVersion, GlobalInputIndex: 9,
 				StateDiff: []codec.StateDiffEntry{{Value: make([]byte, size)}},
-			}.Encode(codec.Phase1RuntimeConfig)
+			}.Encode(codec.Phase1RuntimeConfig())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1895,18 +2026,18 @@ func TestSimulateResultBound(t *testing.T) {
 	})
 }
 
-func TestSimulateUnpinnedDomain(t *testing.T) {
+func TestSimulateDomainWithoutRecord(t *testing.T) {
 	bin := simBinaries(t)
 	r := simChain(t)
 	r.r.c.mu.Lock()
-	r.r.c.pinned = nil
+	r.r.c.current = nil
 	r.r.c.mu.Unlock()
 	rec := startSims(t, r.srv, bin, SimulationConfig{MaxConcurrent: 1}, func(s *Server) { s.simTiming.restartBase = 10 * time.Millisecond })
 	const waitLine = "waits for the gateway to read the domain record"
 	eventually(t, 5*time.Second, "the wait line", func() bool { return r.sink.count(waitLine) == 1 })
 	time.Sleep(200 * time.Millisecond)
 	if n := rec.tried(); n != 0 {
-		t.Fatalf("%d start attempts while unpinned", n)
+		t.Fatalf("%d start attempts without a runtimeConfig", n)
 	}
 	if n := r.sink.count(waitLine); n != 1 {
 		t.Fatalf("%d wait lines, want 1", n)
@@ -1915,18 +2046,33 @@ func TestSimulateUnpinnedDomain(t *testing.T) {
 		t.Fatalf("%d launch failures logged, want 0", n)
 	}
 	requireRPCErr(t, r.srv, "zeno_simulate", simParams(simCallJSON("", 1), ""), -32002, fmt.Sprintf("domain %d: the gateway holds no usable domain record", 1))
-	pinTo(r.r.c, codec.Phase1RuntimeConfig)
+	setCurrent(r.r.c, codec.Phase1RuntimeConfig())
 	eventually(t, 10*time.Second, "a simulator start", func() bool { return rec.started() == 1 })
 }
 
-func TestSimulateWasmWorkerRunsUnderPin(t *testing.T) {
+func TestSimulateWasmWorkerRunsUnderCurrentConfig(t *testing.T) {
 	r := simChain(t)
-	cfg := codec.Phase1RuntimeConfig
+	cfg := codec.Phase1RuntimeConfig()
 	cfg.MaxCallPayload = 8193
-	pinTo(r.r.c, cfg)
+	setCurrent(r.r.c, cfg)
 	startSims(t, r.srv, simWasmBinary(t), SimulationConfig{MaxConcurrent: 1, TimeoutMs: 5_000}, nil)
 	out := simulateOK(t, r.srv, simCallJSON(strings.Repeat("a", 8193), 1), "")
 	if out.Status == "" || !out.Simulated {
-		t.Fatalf("simulation = %+v, want a result under the wider pin", out)
+		t.Fatalf("simulation = %+v, want a result under the wider config", out)
+	}
+}
+
+func TestSimulatorRestartsUnderANewRuntimeConfig(t *testing.T) {
+	bin := simBinaries(t)
+	r := simChain(t)
+	rec := startSims(t, r.srv, bin, SimulationConfig{MaxConcurrent: 1}, nil)
+	eventually(t, 10*time.Second, "a simulator start", func() bool { return rec.started() == 1 })
+	cfg := codec.Phase1RuntimeConfig()
+	cfg.MaxCallPayload = 8193
+	setCurrent(r.r.c, cfg)
+	requireSimErr(t, r.srv, simCallJSON("", 1), "the simulator is restarting under the domain's new runtimeConfig; retry")
+	eventually(t, 10*time.Second, "a second simulator start", func() bool { return rec.started() == 2 })
+	if out := simulateOK(t, r.srv, simCallJSON(strings.Repeat("a", 8193), 1), ""); out.Status != "SUCCESS" {
+		t.Fatalf("status = %s, want SUCCESS", out.Status)
 	}
 }

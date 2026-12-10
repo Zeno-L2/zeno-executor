@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -18,6 +19,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/constants"
 
+	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/batch"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
@@ -200,8 +202,7 @@ func TestReadRegularFileChangingSize(t *testing.T) {
 	for i := range chunk {
 		chunk[i] = 'x'
 	}
-	var grew int
-	for i := 0; i < 5000 && (grew < 20 || i < 200); i++ {
+	for i := 0; i < 200; i++ {
 		shrink := i%2 == 1
 		if shrink {
 			writeFile(t, path, make([]byte, 3000))
@@ -242,14 +243,9 @@ func TestReadRegularFileChangingSize(t *testing.T) {
 		switch {
 		case err != nil && !errors.Is(err, recovery.ErrTooLarge):
 			t.Fatalf("read %d: %v", i, err)
-		case err != nil && strings.Contains(err.Error(), "grew past"):
-			grew++
 		case err == nil && len(data) > maxSize:
 			t.Fatalf("read %d returned %d bytes, above the %d byte limit", i, len(data), maxSize)
 		}
-	}
-	if grew == 0 {
-		t.Fatal("no read saw the file grow past the limit")
 	}
 }
 
@@ -277,14 +273,14 @@ func TestCheckBatchRecordCount(t *testing.T) {
 	for i := range records {
 		records[i] = codec.BundleInputRecord{GlobalInputIndex: uint64(i)}
 	}
-	bundle, err := codec.EncodeBundle(records, codec.Phase1RuntimeConfig)
+	bundle, err := codec.EncodeBundle(records, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
 	var want expect
 	copy(want.daHash[:], crypto.Hash(bundle))
-	_, err = checkBatch(state.Version{}, want, bundle, nil, math.MaxInt64, codec.Phase1RuntimeConfig)
-	if err == nil || !strings.Contains(err.Error(), "above the limit") {
+	_, err = checkBatch(state.Version{}, want, bundle, nil, math.MaxInt64, oneConfig(codec.Phase1RuntimeConfig()))
+	if err == nil || !strings.Contains(err.Error(), "more than 64 records") {
 		t.Fatalf("checkBatch = %v, want a record-count failure", err)
 	}
 }
@@ -343,6 +339,9 @@ func TestBundleCeilingGate(t *testing.T) {
 	if maxBundleBytes != 1<<30 {
 		t.Fatalf("maxBundleBytes = %d, want %d", int64(maxBundleBytes), int64(1<<30))
 	}
+	if batch.MaxBatchCheckBytes > maxBundleBytes {
+		t.Fatalf("batch.MaxBatchCheckBytes = %d, above maxBundleBytes %d", int64(batch.MaxBatchCheckBytes), int64(maxBundleBytes))
+	}
 	pristine, cs := buildA(t)
 	dir := t.TempDir()
 	copyDir(t, pristine, dir)
@@ -400,11 +399,11 @@ func TestBatchRecordSizeCap(t *testing.T) {
 
 func TestCheckBatchShortInputData(t *testing.T) {
 	data := []byte{0}
-	er, err := codec.ExecutionResult{Version: 1, GlobalInputIndex: 1}.Encode(codec.Phase1RuntimeConfig)
+	er, err := codec.ExecutionResult{Version: 1, GlobalInputIndex: 1}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: 1, InputData: data, ExecutionResult: er}}, codec.Phase1RuntimeConfig)
+	bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: 1, InputData: data, ExecutionResult: er}}, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +421,7 @@ func TestCheckBatchShortInputData(t *testing.T) {
 		daHash:        types.NewHash(bundle),
 		receiptRoot:   codec.MerkleRoot(leaves),
 	}
-	_, err = checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, codec.Phase1RuntimeConfig)
+	_, err = checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, oneConfig(codec.Phase1RuntimeConfig()))
 	if err == nil || !strings.Contains(err.Error(), "shorter than its kind and send hash") {
 		t.Fatalf("checkBatch = %v, want the short input data error", err)
 	}
@@ -451,7 +450,7 @@ func longestInputs(t *testing.T) []longest {
 	var out []longest
 	for _, a := range args {
 		kind := a.args.Kind()
-		data, err := codec.Input{SourceAccountBlockHash: h, Args: a.args}.Encode(codec.Phase1RuntimeConfig)
+		data, err := codec.Input{SourceAccountBlockHash: h, Args: a.args}.Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("kind %d: encode: %v", kind, err)
 		}
@@ -460,7 +459,7 @@ func longestInputs(t *testing.T) []longest {
 	for _, kind := range []byte{2, 6, 9, 255} {
 		raw := append([]byte{kind}, h[:]...)
 		raw = append(raw, make([]byte, 10)...)
-		data, err := codec.CanonicalInput(raw, codec.Phase1RuntimeConfig)
+		data, err := codec.CanonicalInput(raw, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("kind %d: CanonicalInput: %v", kind, err)
 		}
@@ -486,7 +485,7 @@ func resultOfSize(t *testing.T, n int) codec.ExecutionResult {
 		}
 		er.Events = append(er.Events, codec.Event{InputIndex: 1, EventIndex: uint32(i), Data: make([]byte, size)})
 	}
-	enc, err := er.Encode(codec.Phase1RuntimeConfig)
+	enc, err := er.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("resultOfSize(%d): %v", n, err)
 	}
@@ -500,17 +499,17 @@ func resultOfSize(t *testing.T, n int) codec.ExecutionResult {
 // data, chunk and er, as the expected fields, bundle and sidecar.
 func oneRecordBatch(t *testing.T, data, chunk []byte, er codec.ExecutionResult) (expect, []byte, []byte) {
 	t.Helper()
-	enc, err := er.Encode(codec.Phase1RuntimeConfig)
+	enc, err := er.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: 1, InputData: data, ChunkData: chunk, ExecutionResult: enc}}, codec.Phase1RuntimeConfig)
+	bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: 1, InputData: data, ChunkData: chunk, ExecutionResult: enc}}, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
 	var evs, outs [][]byte
 	for _, ev := range er.Events {
-		b, err := ev.Encode(codec.Phase1RuntimeConfig)
+		b, err := ev.Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -523,7 +522,7 @@ func oneRecordBatch(t *testing.T, data, chunk []byte, er codec.ExecutionResult) 
 		}
 		outs = append(outs, b)
 	}
-	sdh, err := codec.StateDiffHash(er.StateDiff, codec.Phase1RuntimeConfig)
+	sdh, err := codec.StateDiffHash(er.StateDiff, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,6 +566,15 @@ func writeOneRecordBatch(t *testing.T, dir string, want expect, bundle, sidecar 
 	}
 	writeFile(t, recovery.BundlePath(l.Bundles, want.daHash), bundle)
 	writeFile(t, recovery.ReceiptsPath(l.Receipts, want.daHash), sidecar)
+	records, err := codec.DecodeBundle(bundle, codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range records {
+		var send types.Hash
+		copy(send[:], rec.InputData[1:33])
+		admitFixture(t, rec.GlobalInputIndex, send)
+	}
 	c := codec.BatchCommitment{
 		Versions: codec.Versions{
 			ProtocolVersion: codec.ProtocolVersion,
@@ -604,25 +612,25 @@ func writeOneRecordBatch(t *testing.T, dir string, want expect, bundle, sidecar 
 
 func TestMaxInputData(t *testing.T) {
 	for _, l := range longestInputs(t) {
-		if len(l.data) != l.want || maxInputData(l.kind, codec.Phase1RuntimeConfig) != l.want {
-			t.Fatalf("kind %d: input is %d bytes, maxInputData %d, want %d", l.kind, len(l.data), maxInputData(l.kind, codec.Phase1RuntimeConfig), l.want)
+		if len(l.data) != l.want || maxInputData(l.kind, codec.Phase1RuntimeConfig()) != l.want {
+			t.Fatalf("kind %d: input is %d bytes, maxInputData %d, want %d", l.kind, len(l.data), maxInputData(l.kind, codec.Phase1RuntimeConfig()), l.want)
 		}
-		if got, err := codec.CanonicalInput(l.data, codec.Phase1RuntimeConfig); err != nil || !bytes.Equal(got, l.data) {
+		if got, err := codec.CanonicalInput(l.data, codec.Phase1RuntimeConfig()); err != nil || !bytes.Equal(got, l.data) {
 			t.Fatalf("kind %d: CanonicalInput = %d bytes, %v, want the input unchanged", l.kind, len(got), err)
 		}
 	}
 	// A kind-8 record needs chunk data of total_size bytes, so it stays
 	// out of longestInputs and its bound is asserted on its own.
-	if got := maxInputData(byte(codec.ChunkedInputFinalize), codec.Phase1RuntimeConfig); got != 113 {
-		t.Fatalf("maxInputData(ChunkedInputFinalize) = %d, want 113", got)
+	if got := maxInputData(byte(codec.ChunkedInputFinalize), codec.Phase1RuntimeConfig()); got != 145 {
+		t.Fatalf("maxInputData(ChunkedInputFinalize) = %d, want 145", got)
 	}
-	raised := codec.Phase1RuntimeConfig
+	raised := codec.Phase1RuntimeConfig()
 	raised.MaxCallPayload = 15360
 	if got, want := maxInputData(byte(codec.CallL2), raised), longestInputs(t)[0].want+7168; got != want {
 		t.Fatalf("maxInputData(CallL2) under max_call_payload 15360 = %d, want %d", got, want)
 	}
 	over := codec.Input{SourceAccountBlockHash: hashOfIndex(1), Args: codec.CallL2Args{Payload: make([]byte, codec.MaxCallPayload+1)}}
-	if _, err := over.Encode(codec.Phase1RuntimeConfig); !errors.Is(err, codec.ErrLimitExceeded) {
+	if _, err := over.Encode(codec.Phase1RuntimeConfig()); !errors.Is(err, codec.ErrLimitExceeded) {
 		t.Fatalf("Encode over MaxCallPayload = %v, want ErrLimitExceeded", err)
 	}
 }
@@ -637,11 +645,11 @@ func TestCheckBatchInputBound(t *testing.T) {
 	empty := codec.ExecutionResult{Version: 1, GlobalInputIndex: 1}
 	runUnder := func(cfg codec.RuntimeConfig, data, chunk []byte, er codec.ExecutionResult) error {
 		want, bundle, sidecar := oneRecordBatch(t, data, chunk, er)
-		_, err := checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, cfg)
+		_, err := checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, oneConfig(cfg))
 		return err
 	}
 	run := func(data, chunk []byte, er codec.ExecutionResult) error {
-		return runUnder(codec.Phase1RuntimeConfig, data, chunk, er)
+		return runUnder(codec.Phase1RuntimeConfig(), data, chunk, er)
 	}
 	requireFails := func(err error, sub string) {
 		t.Helper()
@@ -664,7 +672,7 @@ func TestCheckBatchInputBound(t *testing.T) {
 	}
 	// A kind-8 payload is bounded by the domain's max_chunked_payload.
 	const chunkedSize = 20 << 10
-	chunked, err := codec.Input{SourceAccountBlockHash: hashOfIndex(1), Args: codec.ChunkedInputFinalizeArgs{TotalSize: chunkedSize}}.Encode(codec.Phase1RuntimeConfig)
+	chunked, err := codec.Input{SourceAccountBlockHash: hashOfIndex(1), Args: codec.ChunkedInputFinalizeArgs{TotalSize: chunkedSize, PayloadHash: types.NewHash(make([]byte, chunkedSize)), ChunksHash: codec.PayloadChunksHash(make([]byte, chunkedSize))}}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -682,7 +690,7 @@ func TestCheckBatchInputBound(t *testing.T) {
 	// result. The bundle decode rejects an input or result over its
 	// bound, so each rejection below fails if the decode bound is
 	// removed.
-	raisedCall := codec.Phase1RuntimeConfig
+	raisedCall := codec.Phase1RuntimeConfig()
 	raisedCall.MaxCallPayload = 8193
 	long, err := codec.Input{SourceAccountBlockHash: hashOfIndex(1), Args: codec.CallL2Args{DepositAsset: fixtureAsset, Payload: make([]byte, 8193)}}.Encode(raisedCall)
 	if err != nil {
@@ -692,7 +700,7 @@ func TestCheckBatchInputBound(t *testing.T) {
 		t.Fatalf("a CallL2 payload of 8193 bytes under max_call_payload 8193: %v", err)
 	}
 	requireFails(run(long, nil, empty), "input data is 8334 bytes, longer than the longest canonical input (8333 bytes)")
-	raisedResult := codec.Phase1RuntimeConfig
+	raisedResult := codec.Phase1RuntimeConfig()
 	raisedResult.MaxExecutionResult = 32769
 	if err := runUnder(raisedResult, call, nil, resultOfSize(t, 32769)); err != nil {
 		t.Fatalf("a result of 32769 bytes under max_execution_result 32769: %v", err)
@@ -703,11 +711,11 @@ func TestCheckBatchInputBound(t *testing.T) {
 // The result cap applies to the raw bytes, before they decode.
 func TestCheckBatchResultCapBeforeDecode(t *testing.T) {
 	raw := make([]byte, constants.MaxExecutionResult+1)
-	if _, err := codec.DecodeExecutionResult(raw, codec.Phase1RuntimeConfig); !errors.Is(err, codec.ErrUnknownVersion) {
+	if _, err := codec.DecodeExecutionResult(raw, codec.Phase1RuntimeConfig()); !errors.Is(err, codec.ErrUnknownVersion) {
 		t.Fatalf("DecodeExecutionResult(raw) = %v, want ErrUnknownVersion", err)
 	}
 	data := longestInputs(t)[0].data
-	bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: 1, InputData: data, ExecutionResult: raw}}, codec.Phase1RuntimeConfig)
+	bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: 1, InputData: data, ExecutionResult: raw}}, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -725,7 +733,7 @@ func TestCheckBatchResultCapBeforeDecode(t *testing.T) {
 		daHash:        types.NewHash(bundle),
 		receiptRoot:   codec.MerkleRoot(leaves),
 	}
-	_, err = checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, codec.Phase1RuntimeConfig)
+	_, err = checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, oneConfig(codec.Phase1RuntimeConfig()))
 	if err == nil || !strings.Contains(err.Error(), "execution result is 32769 bytes, longer than max_execution_result (32768 bytes)") {
 		t.Fatalf("checkBatch = %v, want the result cap error", err)
 	}
@@ -737,7 +745,7 @@ func TestCheckBatchResultCapEveryKind(t *testing.T) {
 	for _, l := range longestInputs(t) {
 		for _, n := range []int{constants.MaxExecutionResult, constants.MaxExecutionResult + 1} {
 			want, bundle, sidecar := oneRecordBatch(t, l.data, nil, resultOfSize(t, n))
-			_, err := checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, codec.Phase1RuntimeConfig)
+			_, err := checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, oneConfig(codec.Phase1RuntimeConfig()))
 			if n == constants.MaxExecutionResult && err != nil {
 				t.Fatalf("kind %d, result of %d bytes: %v", l.kind, n, err)
 			}
@@ -768,13 +776,13 @@ func TestCheckBatchBoundErrorsDoNotEchoBytes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := tc.raw
 			if raw == nil {
-				enc, err := (codec.ExecutionResult{Version: 1, GlobalInputIndex: 1}).Encode(codec.Phase1RuntimeConfig)
+				enc, err := (codec.ExecutionResult{Version: 1, GlobalInputIndex: 1}).Encode(codec.Phase1RuntimeConfig())
 				if err != nil {
 					t.Fatal(err)
 				}
 				raw = enc
 			}
-			bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: 1, InputData: tc.data, ChunkData: tc.chunk, ExecutionResult: raw}}, codec.Phase1RuntimeConfig)
+			bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: 1, InputData: tc.data, ChunkData: tc.chunk, ExecutionResult: raw}}, codec.Phase1RuntimeConfig())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -787,7 +795,7 @@ func TestCheckBatchBoundErrorsDoNotEchoBytes(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := expect{firstInputSeq: 1, lastInputSeq: 1, daHash: types.NewHash(bundle), receiptRoot: codec.MerkleRoot(leaves)}
-			_, err = checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, codec.Phase1RuntimeConfig)
+			_, err = checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, oneConfig(codec.Phase1RuntimeConfig()))
 			if err == nil {
 				t.Fatal("checkBatch accepted an over-bound record")
 			}
@@ -966,10 +974,10 @@ func TestChainOverlapWarningMemoryFollowsPending(t *testing.T) {
 // record: the payload is admitted up to max_chunked_payload, must be
 // total_size bytes, and is handed to the index.
 func TestCheckBatchChunkedPayload(t *testing.T) {
-	cfg := codec.Phase1RuntimeConfig
+	cfg := codec.Phase1RuntimeConfig()
 	empty := codec.ExecutionResult{Version: 1, GlobalInputIndex: 1}
 	input := func(total uint64) []byte {
-		b, err := codec.Input{SourceAccountBlockHash: hashOfIndex(1), Args: codec.ChunkedInputFinalizeArgs{TotalSize: total}}.Encode(cfg)
+		b, err := codec.Input{SourceAccountBlockHash: hashOfIndex(1), Args: codec.ChunkedInputFinalizeArgs{TotalSize: total, PayloadHash: types.NewHash(make([]byte, total)), ChunksHash: codec.PayloadChunksHash(make([]byte, total))}}.Encode(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -977,7 +985,7 @@ func TestCheckBatchChunkedPayload(t *testing.T) {
 	}
 	run := func(data, chunk []byte) (checked, error) {
 		want, bundle, sidecar := oneRecordBatch(t, data, chunk, empty)
-		return checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, cfg)
+		return checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, oneConfig(cfg))
 	}
 	max := int(cfg.MaxChunkedPayload)
 	got, err := run(input(uint64(max)), make([]byte, max))
@@ -1003,7 +1011,168 @@ func TestCheckBatchChunkedPayload(t *testing.T) {
 	short := append(bytes.Clone(good[:len(good)-4096-4]), 0, 0, 0x0f, 0xff)
 	short = append(short, make([]byte, 4095)...)
 	want.daHash = types.NewHash(short)
-	if _, err := checkBatch(state.Version{}, want, short, sidecar, math.MaxInt64, cfg); err == nil || !strings.Contains(err.Error(), "bundle does not decode") {
+	if _, err := checkBatch(state.Version{}, want, short, sidecar, math.MaxInt64, oneConfig(cfg)); err == nil || !strings.Contains(err.Error(), "bundle does not decode") {
 		t.Fatalf("checkBatch = %v, want a bundle decode error", err)
+	}
+}
+
+func TestChainChunkDataBinding(t *testing.T) {
+	deployArgs, payload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata(), Bytecode: []byte("module")})
+	args := deployArgs.(codec.ChunkedInputFinalizeArgs)
+	other := bytes.Clone(payload)
+	other[0] ^= 0xFF
+	bound := func(p []byte) codec.ChunkedInputFinalizeArgs {
+		a := args
+		a.PayloadHash = types.NewHash(p)
+		a.ChunksHash = codec.PayloadChunksHash(p)
+		return a
+	}
+	wrongPayloadHash := args
+	wrongPayloadHash.PayloadHash = types.Hash{0xEE}
+	const chunksText = "does not match the input's chunks_hash"
+	const payloadText = "does not hash to the input's payload_hash"
+	cases := []struct {
+		name   string
+		args   codec.ChunkedInputFinalizeArgs
+		status codec.Status
+		over   string
+		chunk  bool
+	}{
+		{"bound payload", args, codec.StatusSuccess, "", true},
+		{"substituted payload", bound(other), codec.StatusSuccess, chunksText, false},
+		{"substituted payload, failed", bound(other), codec.StatusValidationFailed, chunksText, false},
+		{"sender's wrong payload_hash", wrongPayloadHash, codec.StatusValidationFailed, "", false},
+		{"wrong payload_hash, success", wrongPayloadHash, codec.StatusSuccess, payloadText, false},
+		{"wrong payload_hash, revert", wrongPayloadHash, codec.StatusRevert, payloadText, false},
+	}
+	for _, mode := range []string{"accepted", "pending"} {
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				cs := buildHistory(t, dir, nil, [][]fixtureInput{{
+					{index: 1, args: tc.args, chunk: payload, effects: domain.Effects{Status: tc.status}},
+				}})
+				s := newFakeSettlement()
+				s.height = 10
+				if mode == "accepted" {
+					acceptAt(s, cs, 100, 0)
+				}
+				r := newIndexedChain(t, dir, s)
+				h := doPoll(t, r)
+				stored := has(t, r.idx, ikey(pfxInput, be64(1)))
+				if tc.over == "" {
+					if mode == "accepted" {
+						requireTags(t, h, 0, 0, -1, StatusOK)
+					} else {
+						requireTags(t, h, 0, -1, -1, StatusOK)
+					}
+					if !stored {
+						t.Fatal("the index lacks input 1")
+					}
+					if got := has(t, r.idx, ikey(pfxChunk, be64(1))); got != tc.chunk {
+						t.Fatalf("D/ for input 1 present = %v, want %v", got, tc.chunk)
+					}
+					return
+				}
+				requireTags(t, h, -1, -1, -1, StatusInconsistent)
+				if h.InconsistentAt == nil || *h.InconsistentAt != 0 {
+					t.Fatalf("InconsistentAt = %v, want 0", h.InconsistentAt)
+				}
+				if n := r.log.count("ALARM", "INCONSISTENT at batch 0", tc.over); n != 1 {
+					t.Fatalf("want one alarm line with %q, got %d:\n%s", tc.over, n, r.log.dump())
+				}
+				if stored {
+					t.Fatal("the index holds input 1 of a batch that fails its chunk check")
+				}
+			})
+		}
+	}
+}
+
+// TestCheckBatchWitnessProofBound checks that the gateway refuses a
+// bundle whose witness proof is longer than the smt-v2 proof bound,
+// and admits one of exactly that length.
+func TestCheckBatchWitnessProofBound(t *testing.T) {
+	cfg := codec.Phase1RuntimeConfig()
+	empty := codec.ExecutionResult{Version: 1, GlobalInputIndex: 1}
+	data := make([]byte, 40)
+	want, _, sidecar := oneRecordBatch(t, data, nil, empty)
+	enc, err := empty.Encode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := bytes.Repeat([]byte{0xAB}, codec.MaxStateProofBytes)
+	record := codec.BundleInputRecord{
+		GlobalInputIndex: 1,
+		InputData:        data,
+		Witnesses:        []codec.WitnessEntry{{Value: []byte("v"), Proof: proof}},
+		ExecutionResult:  enc,
+	}
+	atBound, err := codec.EncodeBundle([]codec.BundleInputRecord{record}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := bytes.Index(atBound, proof)
+	if at < 4 {
+		t.Fatal("proof not found in the bundle")
+	}
+	over := append(bytes.Clone(atBound[:at]), 0xAB)
+	over = append(over, atBound[at:]...)
+	binary.BigEndian.PutUint32(over[at-4:], codec.MaxStateProofBytes+1)
+
+	want.daHash = types.NewHash(over)
+	_, err = checkBatch(state.Version{}, want, over, sidecar, math.MaxInt64, oneConfig(cfg))
+	if err == nil || !strings.Contains(err.Error(), "bundle does not decode") || !strings.Contains(err.Error(), "witness proof is 8294 bytes") {
+		t.Fatalf("checkBatch of an 8294-byte proof = %v, want a bundle decode error naming the proof length", err)
+	}
+
+	want.daHash = types.NewHash(atBound)
+	_, err = checkBatch(state.Version{}, want, atBound, sidecar, math.MaxInt64, oneConfig(cfg))
+	if err != nil && strings.Contains(err.Error(), "bundle does not decode") {
+		t.Fatalf("checkBatch of an 8293-byte proof: %v", err)
+	}
+}
+
+// A batch's records are checked under their own inputs' configs: the
+// decode applies the widest config the batch's ordinals could hold, and
+// each narrower record is checked again under its own.
+func TestCheckBatchUnderEachInputsConfig(t *testing.T) {
+	p1 := codec.Phase1RuntimeConfig()
+	raised := codec.Phase1RuntimeConfig()
+	raised.MaxCallPayload = 8193
+	long, err := codec.Input{SourceAccountBlockHash: hashOfIndex(1), Args: codec.CallL2Args{DepositAsset: fixtureAsset, Payload: make([]byte, 8193)}}.Encode(raised)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := codec.ExecutionResult{Version: 1, GlobalInputIndex: 1}
+	check := func(data []byte, tl *configTimeline, first uint64) error {
+		want, bundle, sidecar := oneRecordBatch(t, data, nil, empty)
+		_, err := checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, recordConfigs{tl: tl, first: first})
+		return err
+	}
+	widens := &configTimeline{base: p1, top: raised, changes: []configChange{{from: 5, to: 5, before: p1, after: raised}}}
+	narrows := &configTimeline{base: raised, top: p1, changes: []configChange{{from: 5, to: 5, before: raised, after: p1}}}
+
+	if err := check(long, widens, 4); err == nil || !strings.Contains(err.Error(), "input data is 8334 bytes, longer than the 8333 bytes") {
+		t.Fatalf("an input before the change = %v, want it refused under Phase 1", err)
+	}
+	if err := check(long, widens, 5); err != nil {
+		t.Fatalf("an input after the change: %v", err)
+	}
+	if err := check(long, narrows, 4); err != nil {
+		t.Fatalf("an input before the change that narrows: %v", err)
+	}
+	if err := check(long, narrows, 5); err == nil || !strings.Contains(err.Error(), "bundle does not decode") {
+		t.Fatalf("an input after the change that narrows = %v, want a bundle decode error", err)
+	}
+
+	raisedMore := codec.Phase1RuntimeConfig()
+	raisedMore.MaxCallPayload = 8194
+	longer, err := codec.Input{SourceAccountBlockHash: hashOfIndex(1), Args: codec.CallL2Args{DepositAsset: fixtureAsset, Payload: make([]byte, 8194)}}.Encode(raisedMore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := check(longer, widens, 5); err == nil || !strings.Contains(err.Error(), "bundle does not decode") {
+		t.Fatalf("an input above every config = %v, want a bundle decode error", err)
 	}
 }

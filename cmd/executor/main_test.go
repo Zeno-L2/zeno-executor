@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,7 +24,6 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/types"
 
-	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/supervisor"
@@ -282,6 +283,8 @@ func runWithProbe(t *testing.T, marker string, keySource map[string]any, inherit
 		"storagePath":         storage,
 		"submissionKeySource": keySource,
 		"workerBinaries":      map[string]any{"0": probeBin},
+
+		"allowUnisolatedWorkers": true,
 		"workers": []any{
 			map[string]any{
 				"domainId":    float64(1),
@@ -419,10 +422,6 @@ func runWithProbe(t *testing.T, marker string, keySource map[string]any, inherit
 	if !ok {
 		t.Fatalf("frame type = %T, want ipc.WorkerConfig", got)
 	}
-	wantRuntimeConfig, err := codec.DecodeRuntimeConfig(fx.Expected.DomainRecord.RuntimeConfig)
-	if err != nil {
-		t.Fatalf("DecodeRuntimeConfig: %v", err)
-	}
 	wantCfg := ipc.WorkerConfig{
 		DomainID:          1,
 		ExecutorAddress:   executorAddress,
@@ -431,10 +430,10 @@ func runWithProbe(t *testing.T, marker string, keySource map[string]any, inherit
 		NetworkName:       "test",
 		StoragePath:       storage,
 		MaxPendingBatches: 8,
-		RuntimeConfig:     wantRuntimeConfig,
 		GenesisStateRoot:  fx.Expected.DomainRecord.GenesisStateRoot,
+		PillarName:        "test",
 	}
-	if gotCfg != wantCfg {
+	if !reflect.DeepEqual(gotCfg, wantCfg) {
 		t.Errorf("Config frame = %+v, want %+v", gotCfg, wantCfg)
 	}
 
@@ -589,6 +588,42 @@ func fdNumbers(fds []probeFD) []int {
 	return out
 }
 
+func TestWaitForNodeRedactsTheEndpoint(t *testing.T) {
+	p := supervisor.Policy{BackoffMin: time.Millisecond, BackoffMax: 2 * time.Millisecond}
+	const endpoint = "http://user:s3cret@node.example:35997/rpc?token=t0k3n"
+
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+
+	calls := 0
+	check := func() error {
+		calls++
+		switch calls {
+		case 1:
+			return &url.Error{Op: "Post", URL: endpoint, Err: errors.New("connection refused")}
+		case 2:
+			return fmt.Errorf("%w: read %s", recovery.ErrHalted, endpoint)
+		}
+		return nil
+	}
+	if !waitForNode(context.Background(), endpoint, check, p, logf) {
+		t.Fatalf("waitForNode = false, want true")
+	}
+	if len(lines) != 2 {
+		t.Fatalf("lines = %d, want 2", len(lines))
+	}
+	for _, l := range lines {
+		for _, leak := range []string{"s3cret", "t0k3n", "/rpc"} {
+			if strings.Contains(l, leak) {
+				t.Errorf("line %q leaks %q", l, leak)
+			}
+		}
+		if !strings.Contains(l, "http://node.example:35997") {
+			t.Errorf("line %q lacks the redacted endpoint", l)
+		}
+	}
+}
+
 func TestWaitForNode(t *testing.T) {
 	p := supervisor.Policy{BackoffMin: time.Millisecond, BackoffMax: 2 * time.Millisecond}
 	const endpoint = "http://node.example:35997"
@@ -695,5 +730,36 @@ func TestBootRejectsMismatchedKey(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), seed) {
 		t.Errorf("seed found in supervisor stderr")
+	}
+}
+
+func TestRollbackReorgFlag(t *testing.T) {
+	hs := []types.Hash{{0x01}, {0x02}, {0x03}}
+	h1, h2, h3 := hs[0].String(), hs[1].String(), hs[2].String()
+	f := rollbackFlag{}
+	for _, v := range []string{"1:" + h1, "2:" + h2, "1:" + h3, "1:" + h1} {
+		if err := f.Set(v); err != nil {
+			t.Fatalf("Set(%q): %v", v, err)
+		}
+	}
+	want := rollbackFlag{1: {hs[0], hs[2]}, 2: {hs[1]}}
+	if !reflect.DeepEqual(f, want) {
+		t.Fatalf("entries = %v, want %v", f, want)
+	}
+
+	for _, v := range []string{"", "1", ":" + h1, "x:" + h1, "-1:" + h1, "4294967296:" + h1, "1:" + h1[:63], "1:0x" + h1[:62], "1:" + h1 + "0"} {
+		if err := (rollbackFlag{}).Set(v); err == nil {
+			t.Errorf("Set(%q) succeeded, want an error", v)
+		}
+	}
+
+	full := rollbackFlag{}
+	for i := 0; i < ipc.MaxRollbackHashes; i++ {
+		if err := full.Set("3:" + types.Hash{byte(i), 0xEE}.String()); err != nil {
+			t.Fatalf("Set %d: %v", i, err)
+		}
+	}
+	if err := full.Set("3:" + types.Hash{0xFF, 0xEE}.String()); err == nil {
+		t.Fatalf("Set accepted hash %d for one domain", ipc.MaxRollbackHashes+1)
 	}
 }

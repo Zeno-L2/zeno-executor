@@ -24,7 +24,7 @@ import (
 // testDomain is a minimal, deterministic domain.Domain whose Apply can be told, through its
 // input payload, to allocate memory or sleep. Both are deliberate test side effects: the leaf
 // value Apply writes is still a pure function of the input.
-type testDomain struct{ cfg codec.RuntimeConfig }
+type testDomain struct{}
 
 type testInput struct {
 	idx uint64
@@ -39,7 +39,7 @@ var retained [][]byte
 func (d testDomain) Genesis() domain.StateInit { return domain.StateInit{} }
 
 func (d testDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.Input, error) {
-	in, err := codec.DecodeInput(payload, d.cfg)
+	in, err := codec.DecodeInput(payload, ctx.RuntimeConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -144,6 +144,12 @@ func (d simDomain) Apply(state domain.StateAccess, in domain.Input) (domain.Effe
 		}
 		os.Exit(code)
 	case "panic":
+		// The crash is deliberate. One line names it, and
+		// stderr is closed before the panic, so the runtime's
+		// goroutine dump stays out of the test log. The
+		// process still dies of a Go panic, with exit status 2.
+		fmt.Fprintln(os.Stderr, "testbin simulator: crashing on the panic command")
+		os.Stderr.Close()
 		panic("testbin simulator: panic")
 	case "fail":
 		return domain.Effects{}, errSimFail
@@ -240,7 +246,7 @@ func simEcho(si simInput) domain.Effects {
 
 func main() {
 	worker.Main(
-		func(c worker.Config) (domain.Domain, error) { return testDomain{cfg: c.RuntimeConfig}, nil },
+		func(worker.Config) (domain.Domain, error) { return testDomain{}, nil },
 		func(c worker.SimConfig, code worker.CodeFetcher) (domain.Domain, error) {
 			return simDomain{fetch: code, cfg: c.RuntimeConfig}, nil
 		},

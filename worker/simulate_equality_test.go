@@ -121,7 +121,7 @@ func (nilReceipts) Put(types.Hash, types.Hash, []byte) error { return nil }
 func TestSimulatorEqualsBatch(t *testing.T) {
 	restoreMemoryLimit(t)
 	for _, id := range []string{"EXEC-008", "EXEC-009", "CV-ABORT-1", "EXEC-DEP-2", "CV-CAP-5", "CV-CAP-6", "CV-FRAME-1"} {
-		t.Run(id, func(t *testing.T) { equalityRun(t, loadEqualityVector(t, id), codec.Phase1RuntimeConfig, true) })
+		t.Run(id, func(t *testing.T) { equalityRun(t, loadEqualityVector(t, id), codec.Phase1RuntimeConfig(), true) })
 	}
 }
 
@@ -130,7 +130,7 @@ func TestSimulatorEqualsBatch(t *testing.T) {
 // agree on the outcome.
 func TestSimulatorEqualsBatchRaisedConfig(t *testing.T) {
 	restoreMemoryLimit(t)
-	raised := codec.Phase1RuntimeConfig
+	raised := codec.Phase1RuntimeConfig()
 	raised.MaxExecutionResult *= 2
 	raised.MaxStateValueSize *= 2
 	raised.MaxEventsPerExecution *= 2
@@ -147,7 +147,7 @@ func TestSimulatorEqualsBatchRaisedConfig(t *testing.T) {
 // input under the Phase 1 bound.
 func TestSimulatorLoweredInputGas(t *testing.T) {
 	restoreMemoryLimit(t)
-	lowered := codec.Phase1RuntimeConfig
+	lowered := codec.Phase1RuntimeConfig()
 	lowered.MaxInputGas = 100
 	v := loadEqualityVector(t, "EXEC-008")
 	module := mustHex(t, v.ModuleWasmHex)
@@ -156,7 +156,7 @@ func TestSimulatorLoweredInputGas(t *testing.T) {
 	done := make(chan int, 1)
 	go func() {
 		code := simulate(context.Background(), bufio.NewReader(b), b, func(c SimConfig, code CodeFetcher) (domain.Domain, error) {
-			return wasm.New(wasm.Config{NetworkName: c.NetworkName, FetchModule: code, RuntimeConfig: c.RuntimeConfig})
+			return wasm.New(wasm.Config{NetworkName: c.NetworkName, FetchModule: code})
 		})
 		b.Close()
 		done <- code
@@ -181,7 +181,7 @@ func TestSimulatorLoweredInputGas(t *testing.T) {
 		}
 		switch r := m.(type) {
 		case simipc.Failed:
-			if !strings.Contains(r.Message, "exceeds the domain's max_input_gas 100") {
+			if !strings.Contains(r.Message, "exceeds the input's max_input_gas 100") {
 				t.Fatalf("Failed %q, want the max_input_gas refusal", r.Message)
 			}
 			return
@@ -224,7 +224,7 @@ func equalityRun(t *testing.T, v equalityVector, cfg codec.RuntimeConfig, pinVec
 
 	// Batch 1: seed the vector's pre-state and deploy its module into a
 	// disk-store plugin.
-	disk, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: cfg})
+	disk, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("wasm.New: %v", err)
 	}
@@ -253,7 +253,7 @@ func equalityRun(t *testing.T, v equalityVector, cfg codec.RuntimeConfig, pinVec
 	metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
 	deployPayload := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: module}.Encode()
 	queue := &inputQueue{inputs: []ledger.Input{
-		{Ctx: domain.InputContext{GlobalInputIndex: 0, L1Sender: deployer, SourceData: deployPayload}, Payload: encode(codec.ChunkedInputFinalizeArgs{
+		{Ctx: domain.InputContext{RuntimeConfig: cfg, GlobalInputIndex: 0, L1Sender: deployer, SourceData: deployPayload}, Payload: encode(codec.ChunkedInputFinalizeArgs{
 			TargetContract: codec.WasmDeployer,
 			PlasmaLimit:    10_000_000,
 			PayloadHash:    types.NewHash(deployPayload),
@@ -261,8 +261,7 @@ func equalityRun(t *testing.T, v equalityVector, cfg codec.RuntimeConfig, pinVec
 		})},
 	}}
 	driver, err := batch.New(batch.Config{
-		RuntimeConfig: cfg,
-		DomainID:      1, ExecutorID: types.Address{9}, Domain: disk, Store: store,
+		DomainID: 1, ExecutorID: types.Address{9}, Domain: disk, Store: store,
 		Inputs: queue, Bundles: memBundles{}, Receipts: nilReceipts{}, FirstBatchID: 1,
 	})
 	if err != nil {
@@ -285,7 +284,7 @@ func equalityRun(t *testing.T, v equalityVector, cfg codec.RuntimeConfig, pinVec
 
 	var simPlugin *wasm.Plugin
 	newSim := func(c SimConfig, code CodeFetcher) (domain.Domain, error) {
-		p, err := wasm.New(wasm.Config{NetworkName: c.NetworkName, FetchModule: code, RuntimeConfig: c.RuntimeConfig})
+		p, err := wasm.New(wasm.Config{NetworkName: c.NetworkName, FetchModule: code})
 		simPlugin = p
 		return p, err
 	}
@@ -364,7 +363,7 @@ func equalityRun(t *testing.T, v equalityVector, cfg codec.RuntimeConfig, pinVec
 	got := run()
 
 	queue.inputs = append(queue.inputs, ledger.Input{
-		Ctx: domain.InputContext{
+		Ctx: domain.InputContext{RuntimeConfig: cfg,
 			GlobalInputIndex: v.GlobalInputIndex, MomentumHeight: v.MomentumHeight, MomentumTime: v.MomentumTime,
 			MomentumHash: momentumHash,
 			L1Sender:     l1Sender, Caps: caps,
@@ -413,12 +412,12 @@ func equalityRun(t *testing.T, v equalityVector, cfg codec.RuntimeConfig, pinVec
 		t.Errorf("simulated status %v gas %d, vector expects %s gas %d",
 			got.Status, got.GasUsed, v.Status, v.GasUsed)
 	}
-	vectorResult, err := codec.DecodeExecutionResult(mustHex(t, v.ExecutionResult), codec.Phase1RuntimeConfig)
+	vectorResult, err := codec.DecodeExecutionResult(mustHex(t, v.ExecutionResult), codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("decode vector result: %v", err)
 	}
 	vectorResult.PreStateRoot, vectorResult.PostStateRoot = types.Hash{}, types.Hash{}
-	vectorBytes, err := vectorResult.Encode(codec.Phase1RuntimeConfig)
+	vectorBytes, err := vectorResult.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}

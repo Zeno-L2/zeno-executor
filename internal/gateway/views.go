@@ -36,7 +36,7 @@ type readContext struct {
 	b       *budget
 	version state.Version
 	hi      uint64              // the batch's LastInputSeq
-	cfg     codec.RuntimeConfig // the domain's pinned runtimeConfig
+	cfg     codec.RuntimeConfig // codec.WidestRuntimeConfig: every input the index holds decodes under it
 	proofs  []pathProof
 	seen    map[trie.Path]bool
 }
@@ -223,12 +223,13 @@ func (s *Server) readerOf(c *Chain) domain.Reader {
 }
 
 // describe returns rd's decoded input, nil when rd is nil or cannot
-// decode it.
-func describe(rd domain.Reader, cfg codec.RuntimeConfig, inputData []byte) any {
+// decode it. It decodes under codec.WidestRuntimeConfig, as eventOf
+// does.
+func describe(rd domain.Reader, inputData []byte) any {
 	if rd == nil {
 		return nil
 	}
-	d, err := rd.DescribeInput(inputData, cfg)
+	d, err := rd.DescribeInput(inputData, codec.WidestRuntimeConfig())
 	if err != nil {
 		return nil
 	}
@@ -343,10 +344,7 @@ func (s *Server) read(params []json.RawMessage, b *budget) (any, error) {
 	if err := stateAt(r); err != nil {
 		return nil, err
 	}
-	// readerOf is nil until the record is read, and the record is stored
-	// only once the config is pinned.
-	cfg, _ := c.runtimeConfig()
-	rc := &readContext{v: v, b: b, version: r.version, hi: bv.LastInputSeq, cfg: cfg, seen: map[trie.Path]bool{}}
+	rc := &readContext{v: v, b: b, version: r.version, hi: bv.LastInputSeq, cfg: codec.WidestRuntimeConfig(), seen: map[trie.Path]bool{}}
 	out, err := vw.Read(rc, args)
 	if err != nil {
 		var re *rpcError

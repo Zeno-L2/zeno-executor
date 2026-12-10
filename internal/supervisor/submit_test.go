@@ -3,11 +3,13 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
+	"github.com/zenon-network/go-zenon/wallet"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
@@ -152,11 +155,14 @@ type submitHarness struct {
 	gateErr   map[uint32]error
 	gateCalls []gateCall
 
-	relayPaused map[uint32]bool
-	queue       map[uint32]uint64 // each domain's release queue length
-	processed   map[types.Hash]bool
-	relayErr    map[uint32]error
-	relayCalls  int
+	relayPaused   map[uint32]bool
+	relayPauseEnd map[uint32]uint64 // the PauseEnd each domain's relay read returns
+	queue         map[uint32]uint64 // each domain's release queue length
+	processed     map[types.Hash]bool
+	relayErr      map[uint32]error
+	relayCalls    int
+
+	acceptedCalls int // AcceptedEntries reads
 }
 
 type gateCall struct {
@@ -183,10 +189,11 @@ func newSubmitHarness(t *testing.T, domains ...uint32) *submitHarness {
 		gateBy:   map[uint32]settlement.Gates{},
 		gateErr:  map[uint32]error{},
 
-		relayPaused: map[uint32]bool{},
-		queue:       map[uint32]uint64{},
-		processed:   map[types.Hash]bool{},
-		relayErr:    map[uint32]error{},
+		relayPaused:   map[uint32]bool{},
+		relayPauseEnd: map[uint32]uint64{},
+		queue:         map[uint32]uint64{},
+		processed:     map[types.Hash]bool{},
+		relayErr:      map[uint32]error{},
 		gate: settlement.Gates{
 			Height: 100,
 			Member: &definition.ExecutorSetMember{
@@ -206,7 +213,7 @@ func newSubmitHarness(t *testing.T, domains ...uint32) *submitHarness {
 	cfg.WorkerBinaries[definition.RuntimeKindWASM] = "/bin/true"
 	cfg.ExecutorAddress = harnessExecutor
 	cfg.ConfirmationDepth = harnessDepth
-	cfg.PillarName = "pillar-a"
+	cfg.PillarName = testPillar
 	cfg.ZnndEndpoint = "http://user:s3cret@znnd.test:35997/rpc"
 	src := Sources{
 		Anchors: fakeAnchors{
@@ -226,6 +233,19 @@ func newSubmitHarness(t *testing.T, domains ...uint32) *submitHarness {
 				}
 				return nil, errors.New("fake: no such entry")
 			},
+			accepted: func(d uint32, from uint64, max int) (settlement.Accepted, error) {
+				h.acceptedCalls++
+				next := h.tips[d].NextBatchID
+				out := settlement.Accepted{Height: h.tips[d].Height, NextBatchID: next}
+				for id := from; id < next && id < from+uint64(max); id++ {
+					e := h.entries[entryKey{d, id}]
+					if e == nil {
+						return settlement.Accepted{}, fmt.Errorf("%w: batch %d is below nextBatchId %d but has no entry", recovery.ErrHalted, id, next)
+					}
+					out.Entries = append(out.Entries, e)
+				}
+				return out, nil
+			},
 			gates: func(d uint32, pillar string, executor types.Address) (settlement.Gates, error) {
 				h.gateCalls = append(h.gateCalls, gateCall{d, pillar, executor})
 				if err := h.gateErr[d]; err != nil {
@@ -241,7 +261,7 @@ func newSubmitHarness(t *testing.T, domains ...uint32) *submitHarness {
 				if err := h.relayErr[d]; err != nil {
 					return settlement.RelayState{}, err
 				}
-				rs := settlement.RelayState{Height: h.tips[d].Height, Paused: h.relayPaused[d], QueueLen: h.queue[d]}
+				rs := settlement.RelayState{Height: h.tips[d].Height, Paused: h.relayPaused[d], PauseEnd: h.relayPauseEnd[d], QueueLen: h.queue[d]}
 				if q == nil {
 					return rs, nil
 				}
@@ -286,7 +306,7 @@ func (h *submitHarness) st(d uint32) *workerState { return h.slot(d).st }
 func (h *submitHarness) setTip(d uint32, n uint64) {
 	t := settlement.Tip{Height: 100, NextBatchID: n, FirstInput: 1, HaveInput: true}
 	if n > 0 {
-		t.Prev = &definition.BatchEntry{PostStateRoot: types.Hash{0x01}}
+		t.Prev = &definition.BatchEntry{PostStateRoot: types.Hash{0x01}, ExecutorPillar: testPillar}
 	}
 	h.tips[d] = t
 }
@@ -571,7 +591,7 @@ func TestSubmitSkipsHaltedAndConfigErrorSlots(t *testing.T) {
 	})
 }
 
-func TestSubmitOneSendAtATime(t *testing.T) {
+func TestSubmitOneBatchSendAtATime(t *testing.T) {
 	h := newSubmitHarness(t, 1, 2)
 	c1 := h.hold(1, 0)
 	h.hold(2, 0)
@@ -955,39 +975,385 @@ func TestSubmitSlotStateChangeDuringBuildPublishesNothing(t *testing.T) {
 }
 
 func TestSubmitUnconfirmedAlert(t *testing.T) {
-	h := newSubmitHarness(t, 1)
-	c := h.hold(1, 0)
-	h.step()
-	b := h.lastBlock()
-	ack := b.MomentumAcknowledged.Height
-	threshold := alertDepths * uint64(harnessDepth)
+	t.Run("the alert text and its clearing", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		c := h.hold(1, 0)
+		h.step()
+		b := h.lastBlock()
+		ack := b.MomentumAcknowledged.Height
+		threshold := alertDepths * uint64(harnessDepth)
 
-	h.node.momentum.Height = ack + threshold - 1
-	h.step()
-	h.step()
-	if h.logHas("WARN: send") || h.sup.SubmitterStatus().Error != "" {
-		t.Fatalf("below the threshold: log %q, error %q; want neither", h.out.String(), h.sup.SubmitterStatus().Error)
+		h.node.momentum.Height = ack + threshold - 1
+		h.step()
+		h.step()
+		if h.logHas("WARN: send") || h.sup.SubmitterStatus().Error != "" {
+			t.Fatalf("below the threshold: log %q, error %q; want neither", h.out.String(), h.sup.SubmitterStatus().Error)
+		}
+
+		h.node.momentum.Height = ack + threshold
+		h.step()
+		if got := strings.Count(h.out.String(), "WARN: send"); got != 1 {
+			t.Fatalf("%d alert lines at the threshold, want 1", got)
+		}
+		if e := h.sup.SubmitterStatus().Error; !strings.Contains(e, "has not been received by Settlement") {
+			t.Fatalf("Error = %q, want the unconfirmed text", e)
+		}
+		h.step()
+		h.step()
+		if got := strings.Count(h.out.String(), "WARN: send"); got != 1 {
+			t.Fatalf("%d alert lines after more checks, want 1", got)
+		}
+
+		h.accept(c, b)
+		h.step()
+		if e := h.sup.SubmitterStatus().Error; e != "" {
+			t.Fatalf("Error = %q after the outcome, want it cleared", e)
+		}
+	})
+
+	t.Run("an alert outlives the other lane's outcome", func(t *testing.T) {
+		h, _ := newRelayHarness(t, 1, twoMsgs()...)
+		h.step()
+		rb := h.lastBlock()
+		h.hold(1, 1)
+		h.step()
+		h.wantPublished(2)
+		bb := h.lastBlock()
+		h.node.momentum.Height = rb.MomentumAcknowledged.Height + alertDepths*uint64(harnessDepth)
+		h.step()
+		if got := strings.Count(h.out.String(), "WARN: send"); got != 2 {
+			t.Fatalf("%d alert lines, want one per lane", got)
+		}
+
+		h.receiveSend(rb)
+		h.processed[relayIDOf(1, 0, twoMsgs()[0])] = true
+		h.step()
+		if h.sub.pending[laneWithdrawal] != nil {
+			t.Fatal("the relay was not resolved")
+		}
+		if e := h.sup.SubmitterStatus().Error; !strings.Contains(e, bb.Hash.String()) {
+			t.Fatalf("Error = %q, want the batch's alert", e)
+		}
+	})
+}
+
+// atMomentum sets the node's frontier momentum to a version v momentum
+// at fusion price price and height height.
+func (h *submitHarness) atMomentum(v, price, height uint64) {
+	m := testMomentum(v, price)
+	m.Height = height
+	h.node.momentum = m
+}
+
+func TestSubmitRepricesOnlyTheExecutorsOwnSend(t *testing.T) {
+	forged := map[string]func(t *testing.T, b0 *nom.AccountBlock) *nom.AccountBlock{
+		"another data under the recorded hash": func(t *testing.T, b0 *nom.AccountBlock) *nom.AccountBlock {
+			f := b0.Copy()
+			f.Data = []byte{0xde, 0xad}
+			return f
+		},
+		"another previous hash under the recorded hash": func(t *testing.T, b0 *nom.AccountBlock) *nom.AccountBlock {
+			f := b0.Copy()
+			f.PreviousHash = types.Hash{0x66}
+			return f
+		},
+		"a copy signed by another key": func(t *testing.T, b0 *nom.AccountBlock) *nom.AccountBlock {
+			f := b0.Copy()
+			f.FusedPlasma++
+			f.Hash = f.ComputeHash()
+			f.Signature = foreignKeyPair(t).Sign(f.Hash.Bytes())
+			return f
+		},
+		"a copy from another address": func(t *testing.T, b0 *nom.AccountBlock) *nom.AccountBlock {
+			f := b0.Copy()
+			f.Address = types.Address{0x09}
+			f.Hash = f.ComputeHash()
+			return f
+		},
+		"a copy with another previous hash": func(t *testing.T, b0 *nom.AccountBlock) *nom.AccountBlock {
+			f := b0.Copy()
+			f.PreviousHash = types.Hash{0x66}
+			f.Hash = f.ComputeHash()
+			f.Signature = testKeyPair(t).Sign(f.Hash.Bytes())
+			return f
+		},
+	}
+	for name, forge := range forged {
+		t.Run(name, func(t *testing.T) {
+			h := newSubmitHarness(t, 1)
+			h.node.momentum = testMomentum(3, 1000)
+			h.hold(1, 0)
+			h.step()
+			h.wantPublished(1)
+			b0 := h.lastBlock()
+			before, _ := h.last()
+			h.node.put(forge(t, b0))
+
+			h.atMomentum(3, 1500, 43)
+			h.step()
+			h.wantPublished(1)
+			if got, _ := h.last(); got != before {
+				t.Fatalf("Last = %+v, want it unchanged at %+v", got, before)
+			}
+			if !h.logHas("not replacing send " + b0.Hash.String()) {
+				t.Fatalf("log = %q, want the refusal line", h.out.String())
+			}
+		})
 	}
 
-	h.node.momentum.Height = ack + threshold
-	h.step()
-	if got := strings.Count(h.out.String(), "WARN: send"); got != 1 {
-		t.Fatalf("%d alert lines at the threshold, want 1", got)
-	}
-	if e := h.sup.SubmitterStatus().Error; !strings.Contains(e, "not replaced automatically") {
-		t.Fatalf("Error = %q, want the unconfirmed text", e)
-	}
-	h.step()
-	h.step()
-	if got := strings.Count(h.out.String(), "WARN: send"); got != 1 {
-		t.Fatalf("%d alert lines after more checks, want 1", got)
+	t.Run("a record without data replaces nothing", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.node.momentum = testMomentum(3, 1000)
+		h.hold(1, 0)
+		h.step()
+		h.wantPublished(1)
+		p := h.sub.pending[laneBatch]
+		p.r.DataHex = ""
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(1)
+	})
+}
+
+// foreignKeyPair returns a key pair other than testKeyPair's.
+func foreignKeyPair(t *testing.T) *wallet.KeyPair {
+	t.Helper()
+	priv := ed25519.NewKeyFromSeed([]byte(strings.Repeat("f", ed25519.SeedSize)))
+	pub := priv.Public().(ed25519.PublicKey)
+	return &wallet.KeyPair{Public: pub, Private: priv, Address: types.PubKeyToAddress(pub)}
+}
+
+func TestSubmitRepricesUnderpricedSend(t *testing.T) {
+	// start returns a harness with batch 0 published as b0 at fusion
+	// price 1000.
+	start := func(t *testing.T) (*submitHarness, codec.BatchCommitment, *nom.AccountBlock) {
+		t.Helper()
+		h := newSubmitHarness(t, 1)
+		h.node.momentum = testMomentum(3, 1000)
+		c := h.hold(1, 0)
+		h.step()
+		h.wantPublished(1)
+		return h, c, h.lastBlock()
 	}
 
-	h.accept(c, b)
-	h.step()
-	if e := h.sup.SubmitterStatus().Error; e != "" {
-		t.Fatalf("Error = %q after the outcome, want it cleared", e)
+	t.Run("a risen price replaces the send", func(t *testing.T) {
+		h, c, b0 := start(t)
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(2)
+		b1 := h.lastBlock()
+		if b1.Height != b0.Height || b1.PreviousHash != b0.PreviousHash || !bytes.Equal(b1.Data, b0.Data) || b1.FusedPlasma != 31500 {
+			t.Fatalf("replacement = height %d previous %s fused %d, want b0's height, previous and data at 31500", b1.Height, b1.PreviousHash, b1.FusedPlasma)
+		}
+		r, _ := h.last()
+		if r.Hash != b1.Hash || r.Outcome != "" || r.Height != b0.Height || r.DataHash != types.NewHash(b0.Data) {
+			t.Fatalf("Last = %+v, want an unresolved record of the replacement", r)
+		}
+		if p := h.sub.pending[laneBatch]; p == nil || p.r != r {
+			t.Fatalf("pending = %+v, want the replacement's record", p)
+		}
+		if !h.logHas("replaced by " + b1.Hash.String()) {
+			t.Fatalf("log = %q, want the replacement line", h.out.String())
+		}
+
+		h.accept(c, b1)
+		h.step()
+		if r, _ := h.last(); r.Outcome != OutcomeAccepted {
+			t.Fatalf("outcome = %q, want accepted", r.Outcome)
+		}
+	})
+
+	t.Run("a refused replacement is tried once per momentum", func(t *testing.T) {
+		h, _, b0 := start(t)
+		h.node.publish = func(b *nom.AccountBlock) error {
+			if b.Hash == b0.Hash {
+				return nil
+			}
+			return errors.New("node refused")
+		}
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(2)
+		r, _ := h.last()
+		if r.Hash == b0.Hash {
+			t.Fatal("the refused replacement was not recorded")
+		}
+		h.step()
+		h.wantPublished(2)
+		if got, _ := h.last(); got != r {
+			t.Fatalf("Last = %+v, want it unchanged at %+v", got, r)
+		}
+		h.atMomentum(3, 1500, 44)
+		h.step()
+		h.wantPublished(3)
+	})
+
+	unreplaced := map[string]struct {
+		start  [2]uint64 // the harness's version and price
+		now    [3]uint64 // the version, price and height the step runs at
+		status bool      // b0 is held by a momentum
+		noRead bool      // the step reads no plasma requirement
+	}{
+		"an unchanged price replaces nothing":       {[2]uint64{3, 1000}, [3]uint64{3, 1000, 43}, false, false},
+		"the frontier is the acknowledged momentum": {[2]uint64{3, 1000}, [3]uint64{3, 1500, 42}, false, true},
+		"before dynamic plasma":                     {[2]uint64{1, 0}, [3]uint64{1, 1500, 43}, false, true},
+		"a send a momentum holds is not replaced":   {[2]uint64{3, 1000}, [3]uint64{3, 1500, 43}, true, true},
 	}
+	for name, tc := range unreplaced {
+		t.Run(name, func(t *testing.T) {
+			h := newSubmitHarness(t, 1)
+			h.node.momentum = testMomentum(tc.start[0], tc.start[1])
+			h.hold(1, 0)
+			h.step()
+			h.wantPublished(1)
+			b0 := h.lastBlock()
+			if tc.status {
+				h.node.statuses[b0.Hash] = znnd.SendStatus{Block: b0}
+			}
+			h.atMomentum(tc.now[0], tc.now[1], tc.now[2])
+			reads := h.node.plasmaCalls
+			h.step()
+			h.wantPublished(1)
+			if tc.noRead && h.node.plasmaCalls != reads {
+				t.Fatalf("%d plasma reads, want none", h.node.plasmaCalls-reads)
+			}
+		})
+	}
+
+	t.Run("insufficient plasma waits for the next momentum", func(t *testing.T) {
+		h, _, _ := start(t)
+		h.node.req.AvailablePlasma = 10499
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(1)
+		if e := h.sup.SubmitterStatus().Error; !strings.Contains(e, "insufficient plasma") {
+			t.Fatalf("Error = %q, want the insufficient plasma text", e)
+		}
+		h.node.req.AvailablePlasma = 10500
+		h.atMomentum(3, 1500, 44)
+		h.step()
+		h.wantPublished(2)
+		if e := h.sup.SubmitterStatus().Error; e != "" {
+			t.Fatalf("Error = %q, want it cleared", e)
+		}
+	})
+
+	// poolDrop is a publish hook that drops the pooled blocks above a
+	// block published below the node's frontier, as the pool does.
+	poolDrop := func(h *submitHarness) func(*nom.AccountBlock) error {
+		return func(b *nom.AccountBlock) error {
+			if f := h.node.frontier; f != nil && b.Height < f.Height {
+				for height := range h.node.blocks {
+					if height > b.Height {
+						delete(h.node.blocks, height)
+					}
+				}
+				h.node.frontier = b
+			}
+			return nil
+		}
+	}
+
+	// twoLanes returns a harness at fusion price 1000 whose relay is
+	// published at height 1 and whose batch is published at height 2,
+	// on a node that drops the pooled blocks above a block published
+	// below its frontier, as the pool does.
+	twoLanes := func(t *testing.T) *submitHarness {
+		t.Helper()
+		h, _ := newRelayHarness(t, 1, twoMsgs()...)
+		h.node.momentum = testMomentum(3, 1000)
+		h.step()
+		h.wantPublished(1)
+		h.hold(1, 1)
+		h.step()
+		h.wantPublished(2)
+		h.node.publish = poolDrop(h)
+		return h
+	}
+
+	t.Run("the lower send is re-priced and the upper one rebuilt", func(t *testing.T) {
+		h := twoLanes(t)
+		relay, batch := h.node.published[0], h.node.published[1]
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(3)
+		rep := h.lastBlock()
+		if rep.Height != relay.Height || rep.FusedPlasma != 31500 {
+			t.Fatalf("replacement = height %d fused %d, want the relay's height at 31500", rep.Height, rep.FusedPlasma)
+		}
+		if r := h.sub.log.(*memLog).lanes[laneBatch]; r.Hash != batch.Hash || r.Outcome != OutcomeDropped {
+			t.Fatalf("batch record = %+v, want it dropped", r)
+		}
+		if !h.logHas("was dropped by the replacement") {
+			t.Fatalf("log = %q, want the dropped line", h.out.String())
+		}
+		if h.sub.pending[laneBatch] != nil || h.sub.retry[1] != nil {
+			t.Fatalf("pending = %+v, retry = %+v; want the batch lane free and no backoff", h.sub.pending[laneBatch], h.sub.retry[1])
+		}
+		h.step()
+		h.wantPublished(4)
+		if again := h.lastBlock(); again.Height != 2 || again.PreviousHash != rep.Hash {
+			t.Fatalf("rebuilt batch = height %d previous %s, want height 2 after the replacement", again.Height, again.PreviousHash)
+		}
+	})
+
+	t.Run("a re-priced batch drops the relay above it", func(t *testing.T) {
+		h, _ := newRelayHarness(t, 1, twoMsgs()...)
+		h.node.momentum = testMomentum(3, 1000)
+		h.hold(1, 1)
+		h.step()
+		h.step()
+		h.wantPublished(2)
+		relay := h.lastBlock()
+		h.node.publish = poolDrop(h)
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(3)
+		rep := h.lastBlock()
+		if r := h.sub.log.(*memLog).lanes[laneWithdrawal]; r.Hash != relay.Hash || r.Outcome != OutcomeDropped {
+			t.Fatalf("relay record = %+v, want it dropped", r)
+		}
+		if h.sub.pending[laneWithdrawal] != nil || h.sub.relayRetry[1] != nil {
+			t.Fatalf("pending = %+v, relayRetry = %+v; want the lane free and no backoff", h.sub.pending[laneWithdrawal], h.sub.relayRetry[1])
+		}
+		h.step()
+		h.wantPublished(4)
+		if again := h.lastBlock(); again.Height != 2 || again.PreviousHash != rep.Hash {
+			t.Fatalf("rebuilt relay = height %d previous %s, want height 2 after the replacement", again.Height, again.PreviousHash)
+		}
+	})
+
+	t.Run("a re-priced batch drops the release above it", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.node.momentum = testMomentum(3, 1000)
+		h.hold(1, 0)
+		h.queue[1] = 1
+		h.step()
+		h.step()
+		h.wantPublished(2)
+		release := h.lastBlock()
+		h.node.publish = poolDrop(h)
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(3)
+		if r := h.sub.log.(*memLog).lanes[laneWithdrawal]; r.Hash != release.Hash || r.Outcome != OutcomeDropped {
+			t.Fatalf("release record = %+v, want it dropped", r)
+		}
+		if !h.logHas("dropped by the replacement") || h.sub.releaseRetry[1] != nil {
+			t.Fatalf("log = %q, releaseRetry = %+v; want the replacement line and no backoff", h.out.String(), h.sub.releaseRetry[1])
+		}
+	})
+
+	t.Run("the upper send's plasma counts toward the replacement", func(t *testing.T) {
+		h := twoLanes(t)
+		h.node.req.AvailablePlasma = 0
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(3)
+		if rep := h.lastBlock(); rep.Height != 1 || rep.FusedPlasma != 31500 {
+			t.Fatalf("replacement = height %d fused %d, want height 1 at 31500", rep.Height, rep.FusedPlasma)
+		}
+	})
 }
 
 func TestSubmitStall(t *testing.T) {
@@ -1026,7 +1392,7 @@ func TestSubmitStall(t *testing.T) {
 }
 
 func TestSubmitRetractRule(t *testing.T) {
-	t.Run("a retract during publish then acceptance halts", func(t *testing.T) {
+	t.Run("a retract during publish then acceptance is compared, not halted", func(t *testing.T) {
 		h := newSubmitHarness(t, 1)
 		c := h.hold(1, 0)
 		h.node.publish = func(*nom.AccountBlock) error {
@@ -1039,14 +1405,50 @@ func TestSubmitRetractRule(t *testing.T) {
 		}
 		h.accept(c, h.lastBlock())
 		h.step()
-		if f := h.fault(1); !strings.Contains(f, "retracted") {
-			t.Fatalf("fault = %q, want a retracted fault", f)
+		if f := h.fault(1); f != "" {
+			t.Fatalf("fault = %q, want none", f)
+		}
+		if r, _ := h.last(); r.Outcome != OutcomeAccepted {
+			t.Fatalf("outcome = %q, want accepted", r.Outcome)
 		}
 		if h.unresolved(1) != nil {
 			t.Fatal("unresolved was kept")
 		}
 		if h.mark(1) != 1 {
 			t.Fatalf("mark = %d, want 1", h.mark(1))
+		}
+		st := h.st(1)
+		st.mu.Lock()
+		recheck, owed := st.recheck, st.owed
+		st.mu.Unlock()
+		if recheck == nil || *recheck != 0 || owed != nil {
+			t.Fatalf("recheck = %v, owed = %v, want recheck 0 and no owed comparison", recheck, owed)
+		}
+		if !h.logHas("after its worker retracted it") {
+			t.Fatalf("log = %q, want the compared-not-halted line", h.out.String())
+		}
+	})
+
+	t.Run("a re-announce before the acceptance becomes the owed comparison", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		c := h.hold(1, 0)
+		h.node.publish = func(*nom.AccountBlock) error {
+			retract(0, h.st(1))
+			return nil
+		}
+		h.step()
+		h.holdCommitment(c)
+		h.accept(c, h.lastBlock())
+		h.step()
+		if f := h.fault(1); f != "" {
+			t.Fatalf("fault = %q, want none", f)
+		}
+		st := h.st(1)
+		st.mu.Lock()
+		recheck, owed := st.recheck, st.owed
+		st.mu.Unlock()
+		if recheck != nil || owed == nil || !reflect.DeepEqual(*owed, c) {
+			t.Fatalf("recheck = %v, owed = %v, want the held commitment owed", recheck, owed)
 		}
 	})
 
@@ -1240,7 +1642,7 @@ func (f *resolveFixture) resolve() (sendCheck, error) {
 		},
 		relay: func(uint32, *settlement.RelayQuery) (settlement.RelayState, error) { return f.relay, f.relayErr },
 	}
-	return resolveSend(f.node, anchors, harnessExecutor, f.r)
+	return resolveSend(f.node, anchors, harnessExecutor, testPillar, f.r)
 }
 
 // received makes the node report the send received at height 90.
@@ -1257,6 +1659,10 @@ func (f *resolveFixture) mustResolve(want sendCheck) {
 	if got.Fault != nil {
 		f.t.Fatalf("resolveSend fault: %v", got.Fault)
 	}
+	if (got.Frontier != nil) != want.Unconfirmed {
+		f.t.Fatalf("resolveSend frontier = %+v, want it set exactly for an unconfirmed send", got.Frontier)
+	}
+	got.Frontier = nil
 	if got != want {
 		f.t.Fatalf("resolveSend = %+v, want %+v", got, want)
 	}
@@ -1288,6 +1694,32 @@ func TestResolveSendOutcomes(t *testing.T) {
 		if err != nil || got.Outcome != OutcomeRejected || !errors.Is(got.Fault, ErrInconsistent) {
 			t.Fatalf("resolveSend = %+v, %v; want rejected with a consistency fault", got, err)
 		}
+	})
+
+	t.Run("another pillar's differing previous entry", func(t *testing.T) {
+		f := newResolveFixture(t)
+		f.received()
+		f.tip.Prev = otherEntry(t, f.c)
+		f.tip.Prev.PostStateRoot = types.Hash{0x77}
+		f.mustResolve(sendCheck{Outcome: OutcomeSupersededByMember})
+	})
+
+	t.Run("another pillar's equal previous entry", func(t *testing.T) {
+		f := newResolveFixture(t)
+		f.received()
+		f.tip.Prev = otherEntry(t, f.c)
+		f.mustResolve(sendCheck{Outcome: OutcomeSupersededByMember})
+	})
+
+	t.Run("another pillar's differing accepted entry", func(t *testing.T) {
+		f := newResolveFixture(t)
+		f.received()
+		f.tip.NextBatchID = 6
+		f.tip.Prev = &definition.BatchEntry{}
+		e := otherEntry(t, f.c)
+		e.PostStateRoot = types.Hash{0x77}
+		f.entries[3] = e
+		f.mustResolve(sendCheck{Outcome: OutcomeSupersededByMember})
 	})
 
 	t.Run("nextBatchId equal to the batch is rejected", func(t *testing.T) {
@@ -1372,7 +1804,7 @@ func TestResolveSendUnconfirmedAndDropped(t *testing.T) {
 	t.Run("at the frontier", func(t *testing.T) {
 		f := newResolveFixture(t)
 		f.node.frontier = f.blk
-		f.mustResolve(sendCheck{Unconfirmed: true, Age: 20})
+		f.mustResolve(sendCheck{Unconfirmed: true, Age: 20, Pooled: f.blk})
 	})
 
 	t.Run("superseded at the frontier", func(t *testing.T) {
@@ -1388,7 +1820,7 @@ func TestResolveSendUnconfirmedAndDropped(t *testing.T) {
 		f := newResolveFixture(t)
 		f.node.frontier = &nom.AccountBlock{Height: 8}
 		f.node.blocks[5] = f.blk
-		f.mustResolve(sendCheck{Unconfirmed: true, Age: 20})
+		f.mustResolve(sendCheck{Unconfirmed: true, Age: 20, Pooled: f.blk})
 
 		other := *f.blk
 		other.Hash = types.Hash{0xb2}
@@ -1427,7 +1859,7 @@ func TestResolveSendCopies(t *testing.T) {
 		f := newResolveFixture(t)
 		cp := copyOf(f)
 		f.node.frontier = cp
-		f.mustResolve(sendCheck{Unconfirmed: true, Age: 20})
+		f.mustResolve(sendCheck{Unconfirmed: true, Age: 20, Pooled: cp})
 		if f.node.statusCount(cp.Hash) != 1 {
 			t.Fatal("the copy's own status was not read")
 		}
@@ -1628,8 +2060,98 @@ func TestSubmitGates(t *testing.T) {
 			t.Fatalf("log = %q, want one warning naming the global submit pause", h.out.String())
 		}
 		h.gate.GlobalPause = false
+		h.gate.Height = 101
+		h.setTipHeight(1, 101)
 		h.step()
 		h.wantPublished(1)
+	})
+
+	t.Run("a pause is read again only once the height moves", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.GlobalPause = true
+		blocked(t, h)
+		h.step()
+		if len(h.gateCalls) != 1 {
+			t.Fatalf("gate calls = %d, want the read skipped at the same Tip height", len(h.gateCalls))
+		}
+		h.gate.GlobalPause = false
+		h.step()
+		h.wantPublished(0)
+		if len(h.gateCalls) != 1 {
+			t.Fatalf("gate calls = %d, want no read at the same Tip height after the pause lifted", len(h.gateCalls))
+		}
+		h.gate.Height = 101
+		h.setTipHeight(1, 101)
+		h.step()
+		h.wantPublished(1)
+		if len(h.gateCalls) != 2 {
+			t.Fatalf("gate calls = %d, want one more read after the height moved", len(h.gateCalls))
+		}
+	})
+
+	t.Run("a standing block is read again only once the height moves", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.PillarActive = false
+		blocked(t, h)
+		h.step()
+		if len(h.gateCalls) != 1 {
+			t.Fatalf("gate calls = %d, want the read skipped at the same Tip height", len(h.gateCalls))
+		}
+		h.gate.PillarActive = true
+		h.step()
+		h.wantPublished(0)
+		if len(h.gateCalls) != 1 {
+			t.Fatalf("gate calls = %d, want no read at the same Tip height after the standing returned", len(h.gateCalls))
+		}
+		h.gate.Height = 101
+		h.setTipHeight(1, 101)
+		h.step()
+		h.wantPublished(1)
+		if len(h.gateCalls) != 2 {
+			t.Fatalf("gate calls = %d, want one more read after the height moved", len(h.gateCalls))
+		}
+	})
+
+	t.Run("an ownership block reads on every pass", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.Holder = "pillar-b"
+		blocked(t, h)
+		h.step()
+		if len(h.gateCalls) != 2 {
+			t.Fatalf("gate calls = %d, want a read on each pass at the same Tip height", len(h.gateCalls))
+		}
+		if got := h.sup.Status()[0].SubmitError; !strings.Contains(got, `held by pillar "pillar-b"`) {
+			t.Fatalf("SubmitError = %q, want the ownership error still set", got)
+		}
+	})
+
+	t.Run("an ownership block after a pause wait reads at a lagging Tip", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.GlobalPause = true
+		blocked(t, h)
+		if len(h.gateCalls) != 1 {
+			t.Fatalf("gate calls = %d, want 1 after the pause block", len(h.gateCalls))
+		}
+		h.gate.GlobalPause = false
+		h.gate.Holder = "pillar-b"
+		h.gate.Height = 101
+		h.setTipHeight(1, 101)
+		h.step()
+		if len(h.gateCalls) != 2 {
+			t.Fatalf("gate calls = %d, want 2 after the ownership block", len(h.gateCalls))
+		}
+		h.setTipHeight(1, 100)
+		h.step()
+		if len(h.gateCalls) != 3 {
+			t.Fatalf("gate calls = %d, want a read at the lagging Tip height", len(h.gateCalls))
+		}
+		if got := h.sup.Status()[0].SubmitError; !strings.Contains(got, `held by pillar "pillar-b"`) {
+			t.Fatalf("SubmitError = %q, want the ownership error still set", got)
+		}
 	})
 
 	t.Run("domain pause blocks only that domain", func(t *testing.T) {
@@ -1747,6 +2269,27 @@ func TestSubmitGates(t *testing.T) {
 		if reads(1) != 2 || reads(2) != 1 {
 			t.Fatalf("gate reads = %d and %d, want 2 and 1 after only domain 1's height moved", reads(1), reads(2))
 		}
+	})
+
+	t.Run("a failed read after a pause wait is retried at the recorded height", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.GlobalPause = true
+		blocked(t, h)
+		h.setTipHeight(1, 101)
+		h.gateErr[1] = errors.New("connection refused")
+		blocked(t, h)
+		if len(h.gateCalls) != 2 {
+			t.Fatalf("gate calls = %d, want 2 after the failed read", len(h.gateCalls))
+		}
+		delete(h.gateErr, 1)
+		h.gate.GlobalPause = false
+		h.setTipHeight(1, 100)
+		h.step()
+		if len(h.gateCalls) != 3 {
+			t.Fatalf("gate calls = %d, want a read at the recorded height after the failed read", len(h.gateCalls))
+		}
+		h.wantPublished(1)
 	})
 
 	t.Run("a wait recorded above a lagging Tip height does not skip the read", func(t *testing.T) {
@@ -2066,7 +2609,9 @@ func TestSubmitRejectionStatus(t *testing.T) {
 		h.setDomainPause(1, true)
 		h.step()
 		h.wantPublished(4)
+		h.gate.Height = 101
 		h.setDomainPause(1, false)
+		h.setTipHeight(1, 101)
 		h.rejectAttempt(1, 0)
 		h.wantRejectError(1, "5 consecutive")
 
@@ -2075,7 +2620,9 @@ func TestSubmitRejectionStatus(t *testing.T) {
 		h.wantPublished(5)
 		h.wantRejectError(1, "5 consecutive")
 
+		h.gate.Height = 102
 		h.setDomainPause(1, false)
+		h.setTipHeight(1, 102)
 		h.rejectAttempt(1, 0)
 		h.wantRejectError(1, "6 consecutive")
 	})
@@ -2254,7 +2801,7 @@ func TestResumeFollowsThePendingSend(t *testing.T) {
 	if r, _ := h.last(); r.Outcome != OutcomeAccepted {
 		t.Fatalf("Last = %+v, want accepted", r)
 	}
-	if h.unresolved(2) != nil || h.sub.pending != nil {
+	if h.unresolved(2) != nil || h.sub.pending != [2]*pendingSend{} {
 		t.Fatal("the send was not released")
 	}
 	if h.logHas("INFO") {
@@ -2264,6 +2811,36 @@ func TestResumeFollowsThePendingSend(t *testing.T) {
 	h.wantPublished(1)
 	if r, _ := h.last(); r.DomainID != 1 {
 		t.Fatalf("next send for domain %d, want 1", r.DomainID)
+	}
+}
+
+func TestResumeFollowsBothLanes(t *testing.T) {
+	h, _, b, _, lg := restoredHarness(t)
+	rb := &nom.AccountBlock{
+		Hash: types.Hash{0xb3}, Height: 6, Address: harnessExecutor, ToAddress: types.SettlementContract,
+		MomentumAcknowledged: types.HashHeight{Height: 30},
+	}
+	lg.Sent(SendRecord{
+		DomainID: 2, Method: definition.SettlementRelayMessageMethodName, Height: 6,
+		Hash: rb.Hash, DataHash: types.Hash{0x03}, OutboxID: types.Hash{0x0d},
+	})
+	h.sub.resume(lg, nil, nil)
+	if h.sub.pending[laneBatch] == nil || h.sub.pending[laneBatch].r.Hash != b.Hash {
+		t.Fatalf("batch lane = %+v, want the batch send", h.sub.pending[laneBatch])
+	}
+	if p := h.sub.pending[laneWithdrawal]; p == nil || p.r.Hash != rb.Hash {
+		t.Fatalf("withdrawal lane = %+v, want the relay send", p)
+	}
+	if u := h.unresolved(2); u == nil || u.batchID != 3 {
+		t.Fatalf("unresolved = %+v, want batch 3", u)
+	}
+
+	h.node.put(b)
+	h.node.put(rb)
+	h.step()
+	h.wantPublished(0)
+	if h.node.statusCount(b.Hash) == 0 || h.node.statusCount(rb.Hash) == 0 {
+		t.Fatalf("status reads: batch %d, relay %d; want both sends checked", h.node.statusCount(b.Hash), h.node.statusCount(rb.Hash))
 	}
 }
 
@@ -2328,7 +2905,7 @@ func TestResumeSkipsResolvedRecords(t *testing.T) {
 			lg := &memLog{}
 			lg.Sent(r)
 			h.sub.resume(lg, nil, nil)
-			if h.sub.pending != nil || h.unresolved(2) != nil {
+			if h.sub.pending != [2]*pendingSend{} || h.unresolved(2) != nil {
 				t.Fatal("a resolved record was restored")
 			}
 			h.step()
@@ -2350,8 +2927,8 @@ func TestResumeUnconfiguredDomain(t *testing.T) {
 		lg := &memLog{}
 		lg.Sent(r)
 		h.sub.resume(lg, nil, nil)
-		if h.sub.pending == nil || h.sub.pending.slot != -1 {
-			t.Fatalf("pending = %+v, want slot -1", h.sub.pending)
+		if h.sub.pending[laneBatch] == nil || h.sub.pending[laneBatch].slot != -1 {
+			t.Fatalf("pending = %+v, want slot -1", h.sub.pending[laneBatch])
 		}
 		if !h.logHas("domain 9 is not configured") {
 			t.Fatalf("log = %q, want the restore warning", h.out.String())
@@ -2378,7 +2955,7 @@ func TestResumeUnconfiguredDomain(t *testing.T) {
 		if r, _ := h.last(); r.Outcome != OutcomeAccepted {
 			t.Fatalf("Last = %+v, want accepted", r)
 		}
-		if h.sub.pending != nil {
+		if h.sub.pending != [2]*pendingSend{} {
 			t.Fatal("the send was not released")
 		}
 		if !h.logHas("WARN") || !h.logHas("domain 9") || !h.logHas("finished accepted") {
@@ -2428,14 +3005,21 @@ func TestResumeUnconfiguredDomain(t *testing.T) {
 	})
 }
 
-func TestResumeRetractThenAcceptHalts(t *testing.T) {
+func TestResumeRetractThenAcceptIsCompared(t *testing.T) {
 	h, c2, b, _, lg := restoredHarness(t)
 	h.sub.resume(lg, nil, nil)
 	retract(3, h.st(2))
 	h.accept(c2, b)
 	h.step()
-	if f := h.fault(2); !strings.Contains(f, "retracted") {
-		t.Fatalf("fault = %q, want a retracted fault", f)
+	if f := h.fault(2); f != "" {
+		t.Fatalf("fault = %q, want none", f)
+	}
+	st := h.st(2)
+	st.mu.Lock()
+	recheck := st.recheck
+	st.mu.Unlock()
+	if recheck == nil || *recheck != 3 {
+		t.Fatalf("recheck = %v, want batch 3", recheck)
 	}
 }
 
@@ -2514,7 +3098,7 @@ func TestLogFailureStopsSending(t *testing.T) {
 		h.wantPublished(1)
 		h.accept(c, h.lastBlock())
 		h.step()
-		if h.sub.pending != nil || h.mark(1) != 1 {
+		if h.sub.pending != [2]*pendingSend{} || h.mark(1) != 1 {
 			t.Fatalf("pending = %+v, mark = %d; want the send released and mark 1", h.sub.pending, h.mark(1))
 		}
 		if r, _ := h.last(); r.Outcome != OutcomeAccepted {
@@ -2625,7 +3209,7 @@ func TestResumeUndecodableSend(t *testing.T) {
 		if r, _ := h.last(); r.Outcome != OutcomeAccepted {
 			t.Fatalf("Last = %+v, want accepted", r)
 		}
-		if h.mark(2) != 4 || h.fault(2) != "" || h.sub.pending != nil || h.unresolved(2) != nil {
+		if h.mark(2) != 4 || h.fault(2) != "" || h.sub.pending != [2]*pendingSend{} || h.unresolved(2) != nil {
 			t.Fatalf("mark = %d, fault = %q, pending = %+v; want 4, none, released", h.mark(2), h.fault(2), h.sub.pending)
 		}
 		out := h.out.String()
@@ -2695,7 +3279,7 @@ func TestResumeUnreadableRecord(t *testing.T) {
 		if r, _ := h.last(); r.Outcome != OutcomeAbandoned {
 			t.Fatalf("Last = %+v, want abandoned", r)
 		}
-		if h.sub.pending != nil || h.unresolved(2) != nil || len(h.node.statusCalls) != 0 {
+		if h.sub.pending != [2]*pendingSend{} || h.unresolved(2) != nil || len(h.node.statusCalls) != 0 {
 			t.Fatalf("pending = %+v, status calls = %d; want a release and no node read", h.sub.pending, len(h.node.statusCalls))
 		}
 		h.node.status = nil
@@ -2814,4 +3398,266 @@ func TestTurnBlock(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSubmitterSignsOnlyOnTheConfiguredNetwork(t *testing.T) {
+	const mismatch = "the node is on another network"
+
+	t.Run("batch", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.sup.cfg.NetworkName = "mainnet"
+		h.hold(1, 0)
+		h.step()
+		h.wantPublished(0)
+		if r, ok := h.last(); ok {
+			t.Fatalf("Last = %+v, want no record", r)
+		}
+		if !h.logHas(mismatch) {
+			t.Fatalf("log = %q, want the mismatch line", h.out.String())
+		}
+	})
+
+	t.Run("relay", func(t *testing.T) {
+		h, _ := newRelayHarness(t, 1, twoMsgs()...)
+		h.sup.cfg.NetworkName = "mainnet"
+		h.step()
+		h.wantPublished(0)
+		if !h.logHas(mismatch) {
+			t.Fatalf("log = %q, want the mismatch line", h.out.String())
+		}
+	})
+
+	t.Run("reprice", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.node.momentum = testMomentum(3, 1000)
+		h.hold(1, 0)
+		h.step()
+		h.wantPublished(1)
+		h.sup.cfg.NetworkName = "mainnet"
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(1)
+		if !h.logHas(mismatch) {
+			t.Fatalf("log = %q, want the mismatch line", h.out.String())
+		}
+	})
+}
+
+// followHarness holds batch 1 of domain 1 over a tip whose previous
+// entry names pillar-b and ends in postStateRoot {0x99}, so the held
+// batch does not extend it.
+func followHarness(t *testing.T) *submitHarness {
+	t.Helper()
+	h := newSubmitHarness(t, 1)
+	h.hold(1, 1)
+	h.setTip(1, 1)
+	h.setMark(1, 1)
+	h.tips[1].Prev.PostStateRoot = types.Hash{0x99}
+	h.tips[1].Prev.ExecutorPillar = "pillar-b"
+	return h
+}
+
+// recut replaces domain 1's held batch 1 with one that extends the tip
+// of followHarness.
+func (h *submitHarness) recut() codec.BatchCommitment {
+	h.t.Helper()
+	retract(1, h.st(1))
+	c := h.commitment(1, 1, 20)
+	c.PreStateRoot = types.Hash{0x99}
+	h.holdCommitment(c)
+	return c
+}
+
+func TestSubmitAnotherMembersBatch(t *testing.T) {
+	supersededSend := func(t *testing.T, retracted bool) {
+		h := newSubmitHarness(t, 1)
+		c := h.hold(1, 0)
+		if retracted {
+			h.node.publish = func(*nom.AccountBlock) error {
+				retract(0, h.st(1))
+				return nil
+			}
+		}
+		h.step()
+		differing := c
+		differing.PostStateRoot = types.Hash{0x77}
+		h.receive(1, h.lastBlock(), 1, otherEntry(t, differing))
+		h.step()
+		if r, _ := h.last(); r.Outcome != OutcomeSupersededByMember {
+			t.Fatalf("outcome = %q, want %q", r.Outcome, OutcomeSupersededByMember)
+		}
+		if f := h.fault(1); f != "" {
+			t.Fatalf("fault = %q, want none", f)
+		}
+		if rs := h.sub.retry[1]; rs != nil {
+			t.Fatalf("retry = %+v, want none", rs)
+		}
+		if got := h.st(1).rejectError; got != "" {
+			t.Fatalf("rejectError = %q, want none", got)
+		}
+		if !h.logHas("superseded: Settlement accepted another member's batch 0") {
+			t.Fatalf("log = %q, want the superseded line", h.out.String())
+		}
+	}
+	t.Run("a superseded send neither faults nor counts", func(t *testing.T) { supersededSend(t, false) })
+	t.Run("a retracted send keeps the member outcome", func(t *testing.T) { supersededSend(t, true) })
+
+	t.Run("a held batch that does not extend another pillar's tip waits, then sends the re-cut batch", func(t *testing.T) {
+		h := followHarness(t)
+		h.step()
+		h.wantPublished(0)
+		if f := h.fault(1); f != "" {
+			t.Fatalf("fault = %q, want none", f)
+		}
+		if !h.logHas("waiting for the worker to follow it") {
+			t.Fatalf("log = %q, want the wait line", h.out.String())
+		}
+		c := h.recut()
+		h.setTipHeight(1, 101)
+		h.step()
+		h.wantPublished(1)
+		if want := packSubmit(t, c); !bytes.Equal(h.lastBlock().Data, want) {
+			t.Fatal("the send does not carry the re-cut commitment")
+		}
+	})
+
+	t.Run("another input under another pillar's tip waits", func(t *testing.T) {
+		h := followHarness(t)
+		h.tips[1].Prev.PostStateRoot = types.Hash{0x01}
+		tip := h.tips[1]
+		tip.FirstInput = 5
+		h.tips[1] = tip
+		h.step()
+		h.wantPublished(0)
+		if f := h.fault(1); f != "" {
+			t.Fatalf("fault = %q, want none", f)
+		}
+		if !h.logHas("waiting for the worker to follow it") {
+			t.Fatalf("log = %q, want the wait line", h.out.String())
+		}
+	})
+
+	t.Run("a lagging re-cut's held batch waits under this pillar's tip", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.setTip(1, 6)
+		h.setMark(1, 6)
+		h.tips[1].Prev.PostStateRoot = types.Hash{0x15}
+		for id := uint64(0); id < 6; id++ {
+			h.entries[entryKey{1, id}] = entryFor(t, h.commitment(1, id, 50))
+		}
+		h.entries[entryKey{1, 4}] = otherEntry(t, h.commitment(1, 4, 50))
+		c := h.commitment(1, 6, 70)
+		c.PreStateRoot = types.Hash{0x10}
+		h.holdCommitment(c)
+		h.step()
+		h.wantPublished(0)
+		if f := h.fault(1); f != "" {
+			t.Fatalf("fault = %q, want none", f)
+		}
+		if !h.logHas("waiting for the worker to follow it") {
+			t.Fatalf("log = %q, want the wait line", h.out.String())
+		}
+		reads := h.acceptedCalls
+		if reads == 0 {
+			t.Fatal("the first pass made no AcceptedEntries read")
+		}
+		h.step()
+		if h.acceptedCalls != reads {
+			t.Fatalf("AcceptedEntries reads = %d, want %d at the same height", h.acceptedCalls, reads)
+		}
+	})
+
+	t.Run("a gate wait at a height does not make a non-extending held batch a follow wait there", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.setTip(1, 1)
+		h.setMark(1, 1)
+		h.entries[entryKey{1, 0}] = entryFor(t, h.commitment(1, 0, 10))
+		h.hold(1, 1)
+		h.gate.Primary = "pillar-b"
+		h.step()
+		h.wantPublished(0)
+		if len(h.gateCalls) != 1 {
+			t.Fatalf("gate calls = %d, want the gate wait recorded", len(h.gateCalls))
+		}
+		retract(1, h.st(1))
+		c := h.commitment(1, 1, 20)
+		c.PreStateRoot = types.Hash{0x10}
+		h.holdCommitment(c)
+		h.step()
+		h.wantPublished(0)
+		if f := h.fault(1); !strings.Contains(f, "preStateRoot") {
+			t.Fatalf("fault = %q, want the preStateRoot halt at the same height", f)
+		}
+	})
+
+	t.Run("a lasting wait shows a submit status", func(t *testing.T) {
+		h := followHarness(t)
+		status := func() string { return h.sup.Status()[0].SubmitError }
+		for _, height := range []uint64{100, 119} {
+			h.setTipHeight(1, height)
+			h.step()
+			if got := status(); got != "" {
+				t.Fatalf("SubmitError = %q at height %d, want none", got, height)
+			}
+		}
+		h.setTipHeight(1, 120)
+		h.step()
+		const want = "has waited 20 momenta for the worker to follow"
+		if got := status(); !strings.Contains(got, want) {
+			t.Fatalf("SubmitError = %q at height 120, want it to contain %q", got, want)
+		}
+		h.setTipHeight(1, 121)
+		h.step()
+		if got := status(); !strings.Contains(got, "has waited") {
+			t.Fatalf("SubmitError = %q at height 121, want it kept", got)
+		}
+		if n := strings.Count(h.out.String(), "domain 1 ERROR: batch 1 has waited"); n != 1 {
+			t.Fatalf("log has the error %d times, want once:\n%s", n, h.out.String())
+		}
+		h.recut()
+		h.setTipHeight(1, 122)
+		h.step()
+		h.wantPublished(1)
+		if got := status(); got != "" {
+			t.Fatalf("SubmitError = %q once the wait ended, want none", got)
+		}
+	})
+	t.Run("a wait for the next batch starts its own clock", func(t *testing.T) {
+		h := followHarness(t)
+		status := func() string { return h.sup.Status()[0].SubmitError }
+		h.setTipHeight(1, 100)
+		h.step()
+		h.setTip(1, 2)
+		h.setTipHeight(1, 130)
+		h.tips[1].Prev.PostStateRoot = types.Hash{0x99}
+		h.tips[1].Prev.ExecutorPillar = "pillar-b"
+		h.setMark(1, 2)
+		h.hold(1, 2)
+		h.step()
+		if got := status(); got != "" {
+			t.Fatalf("SubmitError = %q for a batch whose wait began at height 130, want none", got)
+		}
+	})
+
+	t.Run("a wait after a send starts its own clock", func(t *testing.T) {
+		h := followHarness(t)
+		status := func() string { return h.sup.Status()[0].SubmitError }
+		for _, height := range []uint64{100, 120} {
+			h.setTipHeight(1, height)
+			h.step()
+		}
+		if got := status(); got == "" {
+			t.Fatal("SubmitError is empty after a wait of 20 momenta, want the wait text")
+		}
+		h.recut()
+		h.setTipHeight(1, 122)
+		h.rejectAttempt(1, 1)
+		retract(1, h.st(1))
+		h.hold(1, 1)
+		h.setTipHeight(1, 140)
+		h.step()
+		if got := status(); got != "" {
+			t.Fatalf("SubmitError = %q for a wait that began at height 140, want none", got)
+		}
+	})
 }

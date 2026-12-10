@@ -280,3 +280,15 @@ func TestNextBatchToIgnoresTheCaps(t *testing.T) {
 		}
 	})
 }
+
+func TestNextBatchToIgnoresTheCheckBudget(t *testing.T) {
+	f := newAligned(t, seq(0, 3)...)
+	f.d.maxCheckBytes = 1
+	b, ok, err := f.d.NextBatchTo(2)
+	if err != nil || !ok {
+		t.Fatalf("NextBatchTo(2): ok=%v err=%v", ok, err)
+	}
+	if len(b.Receipts) != 3 {
+		t.Fatalf("batch = %d records, want 3", len(b.Receipts))
+	}
+}

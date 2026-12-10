@@ -283,15 +283,20 @@ func TestConfirmationHeightBespoke(t *testing.T) {
 }
 
 // sendBlock is the JSON the node returns for a send block, with the detail fields the caller adds.
-func sendBlock(hash types.Hash, data []byte, extra string) string {
+// hashedBlock sets b's Hash to the hash of its content and returns b.
+func hashedBlock(b *nom.AccountBlock) *nom.AccountBlock {
+	b.Hash = b.ComputeHash()
+	return b
+}
+
+func sendBlock(data []byte, extra string) string {
 	b := &nom.AccountBlock{
-		Hash:                 hash,
 		Height:               7,
 		Amount:               big.NewInt(0),
 		Data:                 data,
 		MomentumAcknowledged: types.HashHeight{Hash: types.Hash{0x0a}, Height: 33},
 	}
-	raw, err := json.Marshal(b)
+	raw, err := json.Marshal(hashedBlock(b))
 	if err != nil {
 		panic(err)
 	}
@@ -311,8 +316,8 @@ func TestSendStatusBespoke(t *testing.T) {
 		t.Cleanup(s.Close)
 		return NewClient(s.URL)
 	}
-	want := types.Hash{0x01}
 	data := []byte{1, 2, 3}
+	want := hashedBlock(&nom.AccountBlock{Height: 7, Amount: big.NewInt(0), Data: data, MomentumAcknowledged: types.HashHeight{Hash: types.Hash{0x0a}, Height: 33}}).Hash
 
 	t.Run("null", func(t *testing.T) {
 		c := serve(t, func() string { return "null" })
@@ -324,7 +329,7 @@ func TestSendStatusBespoke(t *testing.T) {
 
 	t.Run("known without a paired block", func(t *testing.T) {
 		c := serve(t, func() string {
-			return sendBlock(want, data, `,"confirmationDetail":{"momentumHeight":40},"pairedAccountBlock":null`)
+			return sendBlock(data, `,"confirmationDetail":{"momentumHeight":40},"pairedAccountBlock":null`)
 		})
 		got, err := c.SendStatus(want)
 		if err != nil || got.Block == nil || got.Received || got.ReceiveHeight != 0 {
@@ -337,7 +342,7 @@ func TestSendStatusBespoke(t *testing.T) {
 
 	t.Run("paired block unconfirmed", func(t *testing.T) {
 		c := serve(t, func() string {
-			return sendBlock(want, data, `,"confirmationDetail":{"momentumHeight":40},"pairedAccountBlock":{"confirmationDetail":null}`)
+			return sendBlock(data, `,"confirmationDetail":{"momentumHeight":40},"pairedAccountBlock":{"confirmationDetail":null}`)
 		})
 		got, err := c.SendStatus(want)
 		if err != nil || got.Block == nil || got.Received {
@@ -347,7 +352,7 @@ func TestSendStatusBespoke(t *testing.T) {
 
 	t.Run("received", func(t *testing.T) {
 		c := serve(t, func() string {
-			return sendBlock(want, data, `,"confirmationDetail":{"momentumHeight":40},"pairedAccountBlock":{"confirmationDetail":{"momentumHeight":44}}`)
+			return sendBlock(data, `,"confirmationDetail":{"momentumHeight":40},"pairedAccountBlock":{"confirmationDetail":{"momentumHeight":44}}`)
 		})
 		got, err := c.SendStatus(want)
 		if err != nil || got.Block == nil || !got.Received || got.ReceiveHeight != 44 {
@@ -357,7 +362,7 @@ func TestSendStatusBespoke(t *testing.T) {
 
 	t.Run("null confirmationDetail", func(t *testing.T) {
 		c := serve(t, func() string {
-			return sendBlock(want, data, `,"confirmationDetail":null,"pairedAccountBlock":{"confirmationDetail":{"momentumHeight":44}}`)
+			return sendBlock(data, `,"confirmationDetail":null,"pairedAccountBlock":{"confirmationDetail":{"momentumHeight":44}}`)
 		})
 		got, err := c.SendStatus(want)
 		if err != nil || got.Block != nil || got.Received {
@@ -367,7 +372,7 @@ func TestSendStatusBespoke(t *testing.T) {
 
 	t.Run("another hash", func(t *testing.T) {
 		c := serve(t, func() string {
-			return sendBlock(types.Hash{0x02}, data, `,"confirmationDetail":{"momentumHeight":40}`)
+			return sendBlock([]byte{9}, `,"confirmationDetail":{"momentumHeight":40}`)
 		})
 		_, err := c.SendStatus(want)
 		mustPlain(t, "block with another hash", err)
@@ -398,7 +403,7 @@ func TestAccountBlockAtHeightBespoke(t *testing.T) {
 		return NewClient(s.URL)
 	}
 	block := func(addr types.Address, height uint64) string {
-		raw, err := json.Marshal(&nom.AccountBlock{Address: addr, Height: height, Amount: big.NewInt(0)})
+		raw, err := json.Marshal(hashedBlock(&nom.AccountBlock{Address: addr, Height: height, Amount: big.NewInt(0)}))
 		if err != nil {
 			panic(err)
 		}
@@ -745,5 +750,85 @@ func TestAccountBlocksByHeight(t *testing.T) {
 			_, err := c.AccountBlocksByHeight(addr, 5, 2)
 			mustPlain(t, tc.name, err)
 		})
+	}
+}
+
+func TestClientRefusesABlockThatDoesNotHashToItsHash(t *testing.T) {
+	addr := types.Address{0x01}
+	good := hashedBlock(&nom.AccountBlock{Address: addr, Height: 7, Amount: big.NewInt(0), Data: []byte{1}})
+	forged := *good
+	forged.Data = []byte{2}
+	enc := func(b *nom.AccountBlock) string {
+		raw, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	serve := func(result string) *Client {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req rpcRequest
+			if err := jsonDecode(r, &req); err != nil {
+				t.Errorf("decode request: %v", err)
+			}
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, req.ID, result)
+		}))
+		t.Cleanup(s.Close)
+		return NewClient(s.URL)
+	}
+	calls := map[string]func(c *Client, result string) error{
+		"frontier": func(c *Client, _ string) error { _, err := c.FrontierAccountBlock(addr); return err },
+		"send status": func(c *Client, _ string) error {
+			_, err := c.SendStatus(good.Hash)
+			return err
+		},
+		"block at height": func(c *Client, _ string) error { _, err := c.AccountBlockAtHeight(addr, 7); return err },
+		"blocks by height": func(c *Client, _ string) error {
+			_, err := c.AccountBlocksByHeight(addr, 7, 1)
+			return err
+		},
+	}
+	results := map[string]func(b *nom.AccountBlock) string{
+		"frontier": enc,
+		"send status": func(b *nom.AccountBlock) string {
+			return enc(b)[:len(enc(b))-1] + `,"confirmationDetail":{"momentumHeight":40}}`
+		},
+		"block at height":  func(b *nom.AccountBlock) string { return `{"list":[` + enc(b) + `]}` },
+		"blocks by height": func(b *nom.AccountBlock) string { return `{"list":[` + enc(b) + `]}` },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			if err := call(serve(results[name](good)), ""); err != nil {
+				t.Fatalf("honest block: %v", err)
+			}
+			err := call(serve(results[name](&forged)), "")
+			mustPlain(t, "forged block", err)
+			if !strings.Contains(err.Error(), "content hashes to") {
+				t.Fatalf("err = %v, want it to say the content hashes to another hash", err)
+			}
+		})
+	}
+	t.Run("detailed momentums", func(t *testing.T) {
+		list := func(b *nom.AccountBlock) string {
+			return `{"list":[{"momentum":{"height":1},"blocks":[` + enc(b) + `]}]}`
+		}
+		if _, err := serve(list(good)).DetailedMomentumsByHeight(1, 1); err != nil {
+			t.Fatalf("honest block: %v", err)
+		}
+		_, err := serve(list(&forged)).DetailedMomentumsByHeight(1, 1)
+		mustPlain(t, "forged block", err)
+	})
+}
+
+func TestIsLoopbackHost(t *testing.T) {
+	for _, h := range []string{"127.0.0.1", "127.255.0.9", "127.0.0.2", "::1", "::ffff:127.0.0.1"} {
+		if !IsLoopbackHost(h) {
+			t.Errorf("IsLoopbackHost(%q) = false, want true", h)
+		}
+	}
+	for _, h := range []string{"", "localhost", "LocalHost", "znnd", "localhost.example", "0.0.0.0", "::", "10.0.0.1", "192.168.1.1", "fe80::1", "::ffff:10.0.0.1", "[::1]", "127.0.0.1:35997"} {
+		if IsLoopbackHost(h) {
+			t.Errorf("IsLoopbackHost(%q) = true, want false", h)
+		}
 	}
 }

@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -64,6 +66,8 @@ func runHelper(mode string) int {
 		return runForkAndExitHelper()
 	case "sleep":
 		return runSleepHelper()
+	case "dial":
+		return runDialHelper()
 	default:
 		return 1
 	}
@@ -210,6 +214,17 @@ func runSleepHelper() int {
 		return 1
 	}
 	time.Sleep(time.Duration(n) * time.Second)
+	return 0
+}
+
+// runDialHelper connects to the TCP address in WORKERPROC_ARG and
+// exits 0 when it connects, 101 on any error.
+func runDialHelper() int {
+	conn, err := net.DialTimeout("tcp", os.Getenv("WORKERPROC_ARG"), 2*time.Second)
+	if err != nil {
+		return 101
+	}
+	conn.Close()
 	return 0
 }
 
@@ -491,9 +506,9 @@ func TestNonLinuxEnforcementOff(t *testing.T) {
 	}
 
 	h := NewHost()
-	limits, uids, reason := h.Enforcement()
-	if limits || uids || reason != "platform has no per-process limits" {
-		t.Fatalf("Enforcement: got (%v, %v, %q), want (false, false, %q)", limits, uids, reason, "platform has no per-process limits")
+	limits, uids, netns, reason := h.Enforcement()
+	if limits || uids || netns || reason != "platform has no per-process limits" {
+		t.Fatalf("Enforcement: got (%v, %v, %v, %q), want (false, false, false, %q)", limits, uids, netns, reason, "platform has no per-process limits")
 	}
 
 	dir := t.TempDir() + "/a/b/c"
@@ -504,3 +519,69 @@ func TestNonLinuxEnforcementOff(t *testing.T) {
 		t.Fatalf("PrepareDir: %s was not created as a directory", dir)
 	}
 }
+
+func TestCheckPids(t *testing.T) {
+	if err := (&Host{}).CheckPids(1); err != nil {
+		t.Fatalf("CheckPids with limits off: got %v, want nil", err)
+	}
+
+	// A tree that would refuse is never read while limits are off.
+	off := &Host{cgroup: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(off.cgroup, "pids.max"), []byte("1\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := off.CheckPids(1); err != nil {
+		t.Fatalf("CheckPids with limits off and a low pids.max: got %v, want nil", err)
+	}
+
+	tests := []struct {
+		name    string
+		content *string // nil: no pids.max file
+		dir     bool    // pids.max is a directory
+		workers int
+		want    []string // substrings of the error; none: no error
+	}{
+		{name: "no file", workers: 1},
+		{name: "max", content: ptr("max\n"), workers: 1},
+		{name: "exactly the need", content: ptr("1280\n"), workers: 1},
+		{name: "one below the need", content: ptr("1279\n"), workers: 1, want: []string{"pids.max is 1279", "below the 1280 needed"}},
+		{name: "two workers, exactly the need", content: ptr("2304\n"), workers: 2},
+		{name: "two workers, one below the need", content: ptr("2303\n"), workers: 2, want: []string{"below the 2304 needed"}},
+		{name: "unparsable", content: ptr("lots\n"), workers: 1, want: []string{`"lots"`}},
+		{name: "unreadable", dir: true, workers: 1, want: []string{"read ", "pids.max"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Host{limits: true, cgroup: t.TempDir()}
+			file := filepath.Join(h.cgroup, "pids.max")
+			if tc.content != nil {
+				if err := os.WriteFile(file, []byte(*tc.content), 0o644); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+			}
+			if tc.dir {
+				if err := os.Mkdir(file, 0o755); err != nil {
+					t.Fatalf("Mkdir: %v", err)
+				}
+			}
+
+			err := h.CheckPids(tc.workers)
+			if len(tc.want) == 0 {
+				if err != nil {
+					t.Fatalf("CheckPids: got %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("CheckPids: got nil, want an error containing %q", tc.want)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Fatalf("CheckPids: got %q, want it to contain %q", err, w)
+				}
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }

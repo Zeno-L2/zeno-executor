@@ -15,6 +15,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/settlement"
 )
 
 type handOffMode int
@@ -23,6 +24,7 @@ const (
 	verifyHandOff     handOffMode = iota // verify against ref, store verified
 	compareHandOff                       // compare with the stored hand-off
 	unverifiedHandOff                    // Settlement unreadable: store unverified
+	discardHandOff                       // another member's accepted batch made the batch wrong: its withdrawals are read and dropped
 )
 
 const (
@@ -71,6 +73,8 @@ type handOff struct {
 	ref            reference          // verify mode
 	stored         []StoredWithdrawal // compare mode
 	storedVerified bool               // compare mode: the stored file is verified
+	storedRoot     types.Hash         // compare mode: the stored file's OutboxRoot
+	src            Sources            // what close reads an accepted entry through
 	got            []StoredWithdrawal // received withdrawals, in order
 	prevInput      uint64             // the previous withdrawal's inputIndex, valid when got is non-empty
 	prevOutbox     uint32             // the previous withdrawal's outboxIndex, valid when got is non-empty
@@ -82,21 +86,29 @@ func storeError(what string, err error) error {
 }
 
 // openHandOff checks c, decides how its withdrawals are checked and
-// returns the open hand-off. A batch with an unverified file is
-// compared with it whatever the observed nextBatchId. A batch at or
-// above the observed nextBatchId is verified against its own
-// commitment. A batch below it with a verified file is compared with
-// the file. A batch below it with no file is verified against
+// returns the open hand-off. A report that another member's accepted
+// batch made wrong, as checkTip finds or as the entry below shows, is
+// read and dropped. A batch with an unverified file is compared with it
+// whatever the observed nextBatchId. A batch at or above the observed
+// nextBatchId is verified against its own commitment. A batch below it
+// with a verified file of its own outbox root is compared with the
+// file. A batch below it with no such file is verified against
 // Settlement's accepted entry, or stored unverified when Settlement
-// cannot be read.
+// cannot be read. A file of another outbox root holds another batch's
+// withdrawals: the entry decides, a failed read keeps the file and
+// leaves the report owed, and the verified report replaces the file.
 func openHandOff(c codec.BatchCommitment, committed bool, w WorkerConfig, executor types.Address, src Sources, st *workerState) (*handOff, error) {
 	if err := checkCommitment(c, w, executor); err != nil {
 		return nil, err
 	}
-	if err := checkTip(c, src, st); err != nil {
+	stale, err := checkTip(c, src, st)
+	if err != nil {
 		return nil, err
 	}
-	h := &handOff{c: c, committed: committed}
+	if stale {
+		return &handOff{c: c, committed: committed, mode: discardHandOff}, nil
+	}
+	h := &handOff{c: c, committed: committed, src: src}
 
 	verified, ok := st.withdrawals.Lookup(c.BatchID)
 	if ok && !verified {
@@ -121,16 +133,21 @@ func openHandOff(c codec.BatchCommitment, committed bool, w WorkerConfig, execut
 	}
 	st.mu.Unlock()
 
+	other := false
 	if ok {
 		ho, found, err := h.compareWith(st)
 		if err != nil {
 			return nil, err
 		}
-		if found {
+		if found && ho.storedRoot == c.OutboxRoot {
 			return ho, nil
 		}
 		// The relayer can remove a verified file between the lookup and
-		// the load; the batch is then checked against Settlement.
+		// the load; the batch is then checked against Settlement. A
+		// file whose root is not the batch's holds another batch's
+		// withdrawals, which the entry decides.
+		other = found
+		h = &handOff{c: c, committed: committed, src: src}
 	}
 
 	e, err := acceptedEntry(c.DomainID, c.BatchID, src, st)
@@ -138,9 +155,39 @@ func openHandOff(c codec.BatchCommitment, committed bool, w WorkerConfig, execut
 		if errors.Is(err, recovery.ErrHalted) {
 			return nil, fault(st, fmt.Errorf("%w: domain %d batch %d has no readable accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, err))
 		}
+		if other {
+			st.mu.Lock()
+			st.owed = &c
+			st.mu.Unlock()
+			log.Printf("supervisor: domain %d WARN: batch %d: report differs from the stored withdrawals and Settlement cannot be read: %s; the file is kept and the report is compared again", c.DomainID, c.BatchID, redactEndpointErr(st.rawURL, err))
+			h.mode = discardHandOff
+			return h, nil
+		}
 		log.Printf("supervisor: domain %d WARN: batch %d withdrawals stored unverified: Settlement read: %s; the supervisor checks them once Settlement answers", c.DomainID, c.BatchID, redactEndpointErr(st.rawURL, err))
 		h.mode = unverifiedHandOff
 		return h, nil
+	}
+	if superseded(e, c, st.pillarName) {
+		logSuperseded(e, c)
+		h.mode = discardHandOff
+		return h, nil
+	}
+	if diff := settlement.EntryMatches(e, c); diff != nil {
+		recut, err := foreignBelow(src.Anchors, c.DomainID, c.BatchID, uint64(st.maxHeld), st.pillarName)
+		switch {
+		case err != nil && errors.Is(err, recovery.ErrHalted):
+			return nil, fault(st, fmt.Errorf("%w: domain %d batch %d: Settlement read below it: %w", ErrInconsistent, c.DomainID, c.BatchID, err))
+		case err != nil:
+			st.mu.Lock()
+			st.owed = &c
+			st.mu.Unlock()
+			h.mode = discardHandOff
+			return h, nil
+		case recut:
+			logRecut(c, diff)
+			h.mode = discardHandOff
+			return h, nil
+		}
 	}
 	ref, err := referenceOf(e)
 	if err != nil {
@@ -164,6 +211,7 @@ func (h *handOff) compareWith(st *workerState) (ho *handOff, found bool, err err
 	h.mode = compareHandOff
 	h.stored = b.Withdrawals
 	h.storedVerified = b.Verified
+	h.storedRoot = b.OutboxRoot
 	return h, true, nil
 }
 
@@ -176,6 +224,19 @@ func referenceOf(e *definition.BatchEntry) (reference, error) {
 	return reference{root: e.OutboxRoot, first: e.FirstInputSeq, last: e.LastInputSeq, summary: s}, nil
 }
 
+// handOffAmount returns the asset and amount of m, a message a
+// hand-off carries: a kind 1 withdrawal or a kind 2 burn. ok is false
+// for any other kind.
+func handOffAmount(m codec.OutboxMessage) (asset codec.AssetID, amount codec.U256, ok bool) {
+	switch t := m.Target.(type) {
+	case codec.L1Withdrawal:
+		return t.Asset, t.Amount, true
+	case codec.L1Burn:
+		return t.Asset, t.Amount, true
+	}
+	return codec.AssetID{}, codec.U256{}, false
+}
+
 // add appends one received withdrawal. The frame's placement and the
 // hand-off's size are already checked by frameOrder; the content checks
 // run in close.
@@ -184,8 +245,8 @@ func (h *handOff) add(v ipc.Withdrawal, st *workerState) error {
 	if err != nil {
 		return fmt.Errorf("%w: batch %d withdrawal: %w", ErrMalformed, v.BatchID, err)
 	}
-	if _, ok := m.Target.(codec.L1Withdrawal); !ok {
-		return fmt.Errorf("%w: batch %d withdrawal is not a kind 1 outbox message", ErrMalformed, v.BatchID)
+	if _, _, ok := handOffAmount(m); !ok {
+		return fmt.Errorf("%w: batch %d withdrawal is not a kind 1 or kind 2 outbox message", ErrMalformed, v.BatchID)
 	}
 	if len(h.got) > 0 && !after(m.InputIndex, m.OutboxIndex, h.prevInput, h.prevOutbox) {
 		return fault(st, fmt.Errorf("%w: domain %d batch %d withdrawal (%d, %d) is not after (%d, %d)",
@@ -210,17 +271,29 @@ func (h *handOff) close(st *workerState) error {
 		if err := st.withdrawals.Put(b); err != nil {
 			return storeError(fmt.Sprintf("write batch %d", c.BatchID), err)
 		}
+	case discardHandOff:
+		return nil
 	case compareHandOff:
+		var cause error
 		if len(h.got) != len(h.stored) {
-			return fault(st, fmt.Errorf("%w: domain %d batch %d differs from the stored hand-off: %d withdrawals, stored %d",
-				ErrInconsistent, c.DomainID, c.BatchID, len(h.got), len(h.stored)))
+			cause = fmt.Errorf("%w: domain %d batch %d differs from the stored hand-off: %d withdrawals, stored %d",
+				ErrInconsistent, c.DomainID, c.BatchID, len(h.got), len(h.stored))
 		}
 		for i, g := range h.got {
+			if cause != nil {
+				break
+			}
 			s := h.stored[i]
 			if !bytes.Equal(g.Message, s.Message) || !bytes.Equal(g.Proof, s.Proof) {
-				return fault(st, fmt.Errorf("%w: domain %d batch %d differs from the stored hand-off at withdrawal %d",
-					ErrInconsistent, c.DomainID, c.BatchID, i))
+				cause = fmt.Errorf("%w: domain %d batch %d differs from the stored hand-off at withdrawal %d",
+					ErrInconsistent, c.DomainID, c.BatchID, i)
 			}
+		}
+		if cause != nil {
+			if !h.storedVerified {
+				return h.unverifiedMismatch(st, cause)
+			}
+			return fault(st, cause)
 		}
 	case unverifiedHandOff:
 		b := StoredBatch{DomainID: c.DomainID, BatchID: c.BatchID, Withdrawals: h.got}
@@ -238,6 +311,65 @@ func (h *handOff) close(st *workerState) error {
 	return recordRecovered(c, st)
 }
 
+// unverifiedMismatch settles a hand-off that differs from the stored
+// unverified file against Settlement's accepted entry. A batch the
+// entry matches is verified against it and replaces the file. A batch
+// another member's batch made wrong is dropped. A failed read replaces
+// the file with the received withdrawals, still unverified, for
+// retryUnverified to check. Otherwise cause is the fault.
+func (h *handOff) unverifiedMismatch(st *workerState, cause error) error {
+	c := h.c
+	storeLatest := func(err error) error {
+		b := StoredBatch{DomainID: c.DomainID, BatchID: c.BatchID, Withdrawals: h.got}
+		if perr := st.withdrawals.Put(b); perr != nil {
+			return storeError(fmt.Sprintf("write batch %d", c.BatchID), perr)
+		}
+		log.Printf("supervisor: domain %d WARN: batch %d withdrawals differ from the stored unverified ones and Settlement cannot be read: %s; the latest are stored unverified and checked once Settlement answers", c.DomainID, c.BatchID, redactEndpointErr(st.rawURL, err))
+		return nil
+	}
+
+	e, err := acceptedEntry(c.DomainID, c.BatchID, h.src, st)
+	if err != nil {
+		if errors.Is(err, recovery.ErrHalted) {
+			return fault(st, cause)
+		}
+		return storeLatest(err)
+	}
+	diff := settlement.EntryMatches(e, c)
+	switch {
+	case diff == nil:
+		ref, err := referenceOf(e)
+		if err == nil {
+			err = verifyBatch(ref, h.got)
+		}
+		if err != nil {
+			return fault(st, fmt.Errorf("%w: domain %d batch %d withdrawals fail verification against Settlement's accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, err))
+		}
+		b := StoredBatch{DomainID: c.DomainID, BatchID: c.BatchID, Verified: true, OutboxRoot: e.OutboxRoot, Withdrawals: h.got}
+		if err := st.withdrawals.Put(b); err != nil {
+			return storeError(fmt.Sprintf("write batch %d", c.BatchID), err)
+		}
+		if h.committed {
+			return recordCommitted(c, st)
+		}
+		return recordRecovered(c, st)
+	case superseded(e, c, st.pillarName):
+		logSuperseded(e, c)
+		return nil
+	}
+	recut, err := foreignBelow(h.src.Anchors, c.DomainID, c.BatchID, uint64(st.maxHeld), st.pillarName)
+	switch {
+	case err != nil && errors.Is(err, recovery.ErrHalted):
+		return fault(st, cause)
+	case err != nil:
+		return storeLatest(err)
+	case recut:
+		logRecut(c, diff)
+		return nil
+	}
+	return fault(st, cause)
+}
+
 // verifyBatch checks each withdrawal's position and proof against ref,
 // then the totals.
 func verifyBatch(ref reference, ws []StoredWithdrawal) error {
@@ -247,9 +379,9 @@ func verifyBatch(ref reference, ws []StoredWithdrawal) error {
 		if err != nil {
 			return fmt.Errorf("withdrawal %d: %w", i, err)
 		}
-		l1, ok := m.Target.(codec.L1Withdrawal)
+		asset, amount, ok := handOffAmount(m)
 		if !ok {
-			return fmt.Errorf("withdrawal %d is not a kind 1 outbox message", i)
+			return fmt.Errorf("withdrawal %d is not a kind 1 or kind 2 outbox message", i)
 		}
 		if m.InputIndex < ref.first || m.InputIndex > ref.last {
 			return fmt.Errorf("withdrawal %d has inputIndex %d, outside the batch's range [%d, %d]", i, m.InputIndex, ref.first, ref.last)
@@ -257,12 +389,12 @@ func verifyBatch(ref reference, ws []StoredWithdrawal) error {
 		if err := codec.VerifyMerkleProof(ref.root, w.Message, w.Proof); err != nil {
 			return fmt.Errorf("withdrawal %d (%d, %d) proof: %w", i, m.InputIndex, m.OutboxIndex, err)
 		}
-		sum, ok := sums[l1.Asset]
+		sum, ok := sums[asset]
 		if !ok {
 			sum = new(big.Int)
-			sums[l1.Asset] = sum
+			sums[asset] = sum
 		}
-		sum.Add(sum, new(big.Int).SetBytes(l1.Amount[:]))
+		sum.Add(sum, new(big.Int).SetBytes(amount[:]))
 	}
 	return checkTotals(sums, ref.summary)
 }
@@ -363,7 +495,32 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 		err = verifyBatch(ref, b.Withdrawals)
 	}
 	if err != nil {
-		return fault(st, fmt.Errorf("%w: domain %d batch %d stored withdrawals differ from Settlement's accepted entry: %w", ErrInconsistent, w.DomainID, id, err))
+		stale := e.ExecutorPillar != st.pillarName
+		if !stale {
+			recut, ferr := foreignBelow(src.Anchors, w.DomainID, id, uint64(st.maxHeld), st.pillarName)
+			if ferr != nil {
+				if errors.Is(ferr, recovery.ErrHalted) {
+					return fault(st, fmt.Errorf("%w: domain %d batch %d: Settlement read for the accepted batches below it: %w", ErrInconsistent, w.DomainID, id, ferr))
+				}
+				recordRetryFailure(w.DomainID, id, ferr, st)
+				return nil
+			}
+			stale = recut
+		}
+		if !stale {
+			return fault(st, fmt.Errorf("%w: domain %d batch %d stored withdrawals differ from Settlement's accepted entry: %w", ErrInconsistent, w.DomainID, id, err))
+		}
+		if rerr := st.withdrawals.Remove(id); rerr != nil {
+			recordRetryFailure(w.DomainID, id, rerr, st)
+			return nil
+		}
+		log.Printf("supervisor: domain %d batch %d: stored unverified withdrawals are not those of Settlement's accepted batch (%v); another member's batch was accepted at or below it; the file is removed", w.DomainID, id, err)
+		st.mu.Lock()
+		st.verify.delay = st.verify.base
+		st.verify.after = time.Now().Add(st.verify.base)
+		st.verify.failing = false
+		st.mu.Unlock()
+		return nil
 	}
 	b.Verified, b.OutboxRoot = true, e.OutboxRoot
 	if err := st.withdrawals.Put(b); err != nil {

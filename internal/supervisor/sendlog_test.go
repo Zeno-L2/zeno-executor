@@ -1,15 +1,20 @@
 package supervisor
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
+
+	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 )
 
 // logRec returns a readable record for domain d and batch b whose hashes derive from tag.
@@ -585,7 +590,8 @@ func TestSendLogRotationBoundary(t *testing.T) {
 		if err != nil || fi.Mode().Perm() != 0o600 {
 			t.Fatalf("rotated file = %v, %v; want mode 0600", fi, err)
 		}
-		if want := int64(len(writtenLines(b))); l.size != want || fi.Size() != want {
+		// a has no outcome, so the rotation copies it ahead of b.
+		if want := int64(len(writtenLines(a, b))); l.size != want || fi.Size() != want {
 			t.Fatalf("size = %d, file size = %d, want %d", l.size, fi.Size(), want)
 		}
 		// b's line is as long as a's, so a size that kept the old bytes would rotate again.
@@ -609,7 +615,7 @@ func TestSendLogRotationBoundary(t *testing.T) {
 		if got, want := readLog(t, path+".1"), logLines(a); got != want {
 			t.Fatalf(".1 = %q, want %q", got, want)
 		}
-		if got, want := readLog(t, path), writtenLines(b); got != want {
+		if got, want := readLog(t, path), writtenLines(a, b); got != want {
 			t.Fatalf("file = %q, want %q", got, want)
 		}
 	})
@@ -767,4 +773,196 @@ func TestSendLogVersion2Records(t *testing.T) {
 			t.Fatalf("accepted = %v, want %v", l.accepted, want)
 		}
 	})
+}
+
+func TestSendLogLanes(t *testing.T) {
+	batchA := logRec(1, 1, 0x01)
+	relayB := SendRecord{
+		DomainID: 1, Method: definition.SettlementRelayMessageMethodName, BatchID: 1, Height: 8,
+		Hash: types.Hash{0x02}, DataHash: types.Hash{0x02, 0x01}, OutboxID: types.Hash{0x0d},
+	}
+	batchC := logRec(1, 2, 0x03)
+	sent := func(t *testing.T, l *fileLog, rs ...SendRecord) {
+		t.Helper()
+		for _, r := range rs {
+			if err := l.Sent(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	resolved := func(t *testing.T, l *fileLog, r SendRecord, o Outcome) {
+		t.Helper()
+		if err := l.Resolved(logResolved(r, o)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopen := func(t *testing.T, l *fileLog) *fileLog {
+		t.Helper()
+		l.Close()
+		return mustOpenLog(t, l.path)
+	}
+
+	t.Run("each lane keeps its own unresolved record", func(t *testing.T) {
+		l := mustOpenLog(t, newLogPath(t))
+		sent(t, l, batchA, relayB)
+		resolved(t, l, batchA, OutcomeAccepted)
+		sent(t, l, batchC)
+		for _, lg := range []*fileLog{l, reopen(t, l)} {
+			if got, want := lg.Unresolved(), []SendRecord{batchC, relayB}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("Unresolved = %+v, want %+v", got, want)
+			}
+			if got, _ := lg.Last(); got != batchC {
+				t.Fatalf("Last = %+v, want %+v", got, batchC)
+			}
+		}
+		if got := reopen(t, l).accepted; !reflect.DeepEqual(got, map[uint32]uint64{1: batchA.BatchID}) {
+			t.Fatalf("accepted = %v, want batch %d of domain 1", got, batchA.BatchID)
+		}
+	})
+
+	t.Run("a resolved relay leaves no unresolved record", func(t *testing.T) {
+		l := mustOpenLog(t, newLogPath(t))
+		sent(t, l, relayB)
+		resolved(t, l, relayB, OutcomeReceived)
+		if got := reopen(t, l).Unresolved(); len(got) != 0 {
+			t.Fatalf("Unresolved = %+v, want none", got)
+		}
+	})
+
+	t.Run("an unreadable batch line stays unreadable beside a readable relay line", func(t *testing.T) {
+		h := types.Hash{0x02}
+		u := fmt.Sprintf(`{"version":3,"domainId":2,"batchId":3,"hash":"%s","extra":1}`, h)
+		path := newLogPath(t)
+		writeLog(t, path, u+"\n"+writtenLines(relayB))
+		l := mustOpenLog(t, path)
+		if l.unreadable == nil {
+			t.Fatal("unreadable is nil, want the batch line's reason")
+		}
+		env := SendRecord{DomainID: 2, BatchID: 3, Hash: h}
+		if got, want := l.Unresolved(), []SendRecord{env, relayB}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("Unresolved = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("a rotation copies each lane's unresolved record", func(t *testing.T) {
+		l := mustOpenLog(t, newLogPath(t))
+		l.limit = 1
+		batchA2 := logRec(1, 3, 0x04)
+		sent(t, l, relayB)
+		sent(t, l, batchA)
+		resolved(t, l, batchA, OutcomeAccepted)
+		sent(t, l, batchA2)
+		resolved(t, l, batchA2, OutcomeAccepted)
+		if got, want := reopen(t, l).Unresolved(), []SendRecord{relayB}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("Unresolved = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("a rotation with both lanes unresolved keeps both records", func(t *testing.T) {
+		l := mustOpenLog(t, newLogPath(t))
+		l.limit = 1
+		sent(t, l, relayB)
+		sent(t, l, batchA)
+		for _, lg := range []*fileLog{l, reopen(t, l)} {
+			if got, want := lg.Unresolved(), []SendRecord{batchA, relayB}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("Unresolved = %+v, want %+v", got, want)
+			}
+		}
+		l = mustOpenLog(t, l.path)
+		l.limit = 1
+		replaced := batchA
+		replaced.Hash = types.Hash{0x44}
+		sent(t, l, replaced)
+		replaced.Hash = types.Hash{0x45}
+		sent(t, l, replaced)
+		if got, want := reopen(t, l).Unresolved(), []SendRecord{replaced, relayB}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("Unresolved = %+v, want %+v", got, want)
+		}
+	})
+}
+
+func TestSendLogKeepsTheSignedData(t *testing.T) {
+	path := newLogPath(t)
+	l := mustOpenLog(t, path)
+	r := logRec(1, 3, 0xaa)
+	r.DataHex = "0102ff"
+	r.PreviousHex = types.Hash{0x06}.String()
+	if err := l.Sent(r); err != nil {
+		t.Fatal(err)
+	}
+	l.f.Close()
+
+	got := mustOpenLog(t, path).Unresolved()
+	if len(got) != 1 || got[0] != r {
+		t.Fatalf("Unresolved after reopen = %+v, want %+v", got, r)
+	}
+}
+
+func TestSendLogReadsRegularFilesOnly(t *testing.T) {
+	for _, suffix := range []string{"", ".1"} {
+		t.Run("log"+suffix, func(t *testing.T) {
+			t.Run("symlink", func(t *testing.T) {
+				path := newLogPath(t)
+				elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+				writeLog(t, elsewhere, logLines(logRec(1, 1, 0x01)))
+				if err := os.Symlink(elsewhere, path+suffix); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := openSendLog(path); err == nil || !strings.Contains(err.Error(), "submission log") {
+					t.Fatalf("openSendLog through a symlink = %v, want a submission log error", err)
+				}
+			})
+			t.Run("fifo", func(t *testing.T) {
+				path := newLogPath(t)
+				if err := syscall.Mkfifo(path+suffix, 0o600); err != nil {
+					t.Skipf("no FIFO: %v", err)
+				}
+				errc := make(chan error, 1)
+				go func() {
+					l, err := openSendLog(path)
+					if l != nil {
+						l.Close()
+					}
+					errc <- err
+				}()
+				select {
+				case err := <-errc:
+					if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+						t.Fatalf("openSendLog = %v, want not a regular file", err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("openSendLog did not return within 10s")
+				}
+			})
+			t.Run("size", func(t *testing.T) {
+				path := newLogPath(t)
+				sparse(t, path+suffix, maxSendLogFileSize+1)
+				_, err := openSendLog(path)
+				if !errors.Is(err, recovery.ErrTooLarge) || !strings.Contains(err.Error(), "above the") {
+					t.Fatalf("openSendLog of a file one byte over the cap = %v, want ErrTooLarge from the size check", err)
+				}
+			})
+		})
+	}
+	t.Run("rotated log of exactly 32 MiB", func(t *testing.T) {
+		path := newLogPath(t)
+		sparse(t, path+".1", 32<<20)
+		l := mustOpenLog(t, path)
+		if _, ok := l.Last(); ok {
+			t.Fatal("a log holding no line replayed a record")
+		}
+	})
+}
+
+// sparse creates the file at path with size bytes of zeros.
+func sparse(t *testing.T, path string, size int64) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -114,11 +114,11 @@ func deployerInput(t *testing.T, src types.Hash, idx uint64, sender types.Addres
 		PlasmaLimit:    10_000_000,
 		PayloadHash:    hashOf(crypto.Hash(payload)),
 		TotalSize:      uint64(len(payload)),
-	}}.Encode(codec.Phase1RuntimeConfig)
+	}}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("encode deployer input: %v", err)
 	}
-	return ledger.Input{Ctx: domain.InputContext{GlobalInputIndex: idx, L1Sender: sender, SourceData: payload}, Payload: data}
+	return ledger.Input{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: idx, L1Sender: sender, SourceData: payload}, Payload: data}
 }
 
 // --- test 8: end-to-end through the real wasm.Plugin ---
@@ -126,7 +126,7 @@ func deployerInput(t *testing.T, src types.Hash, idx uint64, sender types.Addres
 func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 	moduleBytes, preState := loadExec008(t)
 
-	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("wasm.New: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 
 	encode := func(args codec.InputArgs) []byte {
 		t.Helper()
-		b, err := (codec.Input{SourceAccountBlockHash: src, Args: args}).Encode(codec.Phase1RuntimeConfig)
+		b, err := (codec.Input{SourceAccountBlockHash: src, Args: args}).Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("encode input: %v", err)
 		}
@@ -166,19 +166,18 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 		deployerInput(t, src, 0, deployer, deployCall),
 		// The module hard-codes global_input_index 1005; the deploy input's index is
 		// otherwise unconstrained (the driver does no index arithmetic).
-		{Ctx: domain.InputContext{GlobalInputIndex: 1005, L1Sender: deployer, Caps: allCaps(codec.U256{0x80})}, Payload: call},
+		{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 1005, L1Sender: deployer, Caps: allCaps(codec.U256{0x80})}, Payload: call},
 	}
 
 	cfg := Config{
-		RuntimeConfig: codec.Phase1RuntimeConfig,
-		DomainID:      1,
-		ExecutorID:    types.Address{9},
-		Domain:        plugin,
-		Store:         store,
-		Inputs:        &fakeInputSource{inputs: inputs},
-		Bundles:       newFakeBundleStore(),
-		Receipts:      newFakeReceiptStore(),
-		FirstBatchID:  1,
+		DomainID:     1,
+		ExecutorID:   types.Address{9},
+		Domain:       plugin,
+		Store:        store,
+		Inputs:       &fakeInputSource{inputs: inputs},
+		Bundles:      newFakeBundleStore(),
+		Receipts:     newFakeReceiptStore(),
+		FirstBatchID: 1,
 	}
 	d, err := New(cfg)
 	if err != nil {
@@ -193,7 +192,7 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 		t.Fatalf("len(Receipts) = %d, want 2", len(got.Receipts))
 	}
 
-	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -214,7 +213,7 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 				t.Fatalf("ChunkData = %x, want the DEPLOY payload", rec.ChunkData)
 			}
 		case 0:
-			callResult, err = codec.DecodeExecutionResult(rec.ExecutionResult, codec.Phase1RuntimeConfig)
+			callResult, err = codec.DecodeExecutionResult(rec.ExecutionResult, codec.Phase1RuntimeConfig())
 			if err != nil {
 				t.Fatalf("decode call ExecutionResult: %v", err)
 			}
@@ -271,7 +270,7 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 	moduleA := loadModule(t, "EXEC-DEPLOY-1")
 	moduleB := loadModule(t, "EXEC-UPGRADE-1")
 
-	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("wasm.New: %v", err)
 	}
@@ -293,7 +292,7 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 
 	encode := func(args codec.InputArgs) []byte {
 		t.Helper()
-		b, err := (codec.Input{SourceAccountBlockHash: src, Args: args}).Encode(codec.Phase1RuntimeConfig)
+		b, err := (codec.Input{SourceAccountBlockHash: src, Args: args}).Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("encode input: %v", err)
 		}
@@ -303,7 +302,7 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 	inputs := []ledger.Input{
 		deployerInput(t, src, deployIdx, deployer, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: ownerMetadata, Bytecode: moduleA}),
 		deployerInput(t, src, 1, deployer, codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: contractC, Bytecode: moduleB}),
-		{Ctx: domain.InputContext{GlobalInputIndex: 2, L1Sender: deployer}, Payload: encode(codec.CallL2Args{
+		{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 2, L1Sender: deployer}, Payload: encode(codec.CallL2Args{
 			TargetContract: codec.WasmDeployer,
 			PlasmaLimit:    10_000_000,
 			Payload:        codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: contractC, Metadata: newOwner[:]}.Encode(),
@@ -311,15 +310,14 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 	}
 
 	cfg := Config{
-		RuntimeConfig: codec.Phase1RuntimeConfig,
-		DomainID:      1,
-		ExecutorID:    types.Address{9},
-		Domain:        plugin,
-		Store:         store,
-		Inputs:        &fakeInputSource{inputs: inputs},
-		Bundles:       newFakeBundleStore(),
-		Receipts:      newFakeReceiptStore(),
-		FirstBatchID:  1,
+		DomainID:     1,
+		ExecutorID:   types.Address{9},
+		Domain:       plugin,
+		Store:        store,
+		Inputs:       &fakeInputSource{inputs: inputs},
+		Bundles:      newFakeBundleStore(),
+		Receipts:     newFakeReceiptStore(),
+		FirstBatchID: 1,
 	}
 	d, err := New(cfg)
 	if err != nil {
@@ -339,7 +337,7 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 		}
 	}
 
-	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -350,14 +348,14 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 	// Replay against a fresh plugin (so the code store accumulates only what this replay
 	// itself decodes) and a fresh state store reseeded, per record, from that record's own
 	// witness set alone.
-	replayPlugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	replayPlugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("wasm.New (replay): %v", err)
 	}
 	t.Cleanup(func() { replayPlugin.Close() })
 
 	for i, rec := range decoded {
-		er, err := codec.DecodeExecutionResult(rec.ExecutionResult, codec.Phase1RuntimeConfig)
+		er, err := codec.DecodeExecutionResult(rec.ExecutionResult, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("record %d: DecodeExecutionResult: %v", i, err)
 		}
@@ -417,7 +415,7 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 			ReturnData:       eff.ReturnData,
 			ClaimedDeposit:   eff.ClaimedDeposit,
 		}
-		replayedBytes, err := replayedER.Encode(codec.Phase1RuntimeConfig)
+		replayedBytes, err := replayedER.Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("record %d: Encode replayed ExecutionResult: %v", i, err)
 		}
@@ -470,7 +468,7 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 	}
 	target := mustHexHash(t, v.Receipt.ContractID)
 
-	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("wasm.New: %v", err)
 	}
@@ -499,7 +497,7 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 	src := hashN(1)
 	encode := func(args codec.InputArgs) []byte {
 		t.Helper()
-		b, err := (codec.Input{SourceAccountBlockHash: src, Args: args}).Encode(codec.Phase1RuntimeConfig)
+		b, err := (codec.Input{SourceAccountBlockHash: src, Args: args}).Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("encode input: %v", err)
 		}
@@ -509,20 +507,19 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 	inputs := []ledger.Input{
 		deployerInput(t, src, 0, deployer, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: moduleBytes}),
 		// The module's blob names the vector's own global_input_index.
-		{Ctx: domain.InputContext{GlobalInputIndex: v.GlobalInputIndex, L1Sender: deployer, Caps: allCaps(codec.U256{0x80})}, Payload: encode(
+		{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: v.GlobalInputIndex, L1Sender: deployer, Caps: allCaps(codec.U256{0x80})}, Payload: encode(
 			codec.CallL2Args{TargetContract: target, PlasmaLimit: 10_000_000, DepositAsset: codec.AssetID{}, DepositAmount: codec.U256{}})},
 	}
 
 	d, err := New(Config{
-		RuntimeConfig: codec.Phase1RuntimeConfig,
-		DomainID:      1,
-		ExecutorID:    types.Address{9},
-		Domain:        plugin,
-		Store:         store,
-		Inputs:        &fakeInputSource{inputs: inputs},
-		Bundles:       newFakeBundleStore(),
-		Receipts:      newFakeReceiptStore(),
-		FirstBatchID:  1,
+		DomainID:     1,
+		ExecutorID:   types.Address{9},
+		Domain:       plugin,
+		Store:        store,
+		Inputs:       &fakeInputSource{inputs: inputs},
+		Bundles:      newFakeBundleStore(),
+		Receipts:     newFakeReceiptStore(),
+		FirstBatchID: 1,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -539,7 +536,7 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 		t.Fatalf("call receipt GasUsed = %d, want the vector's %d", callReceipt.GasUsed, v.GasUsed)
 	}
 
-	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}

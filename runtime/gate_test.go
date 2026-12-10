@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery/recoverytest"
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 )
@@ -130,7 +131,7 @@ func TestGateStopsAtMaxPendingBatchesAndResumes(t *testing.T) {
 		t.Fatalf("LastInputSeq %d did not advance past %d", after.LastInputSeq, before.LastInputSeq)
 	}
 
-	records, err := recovery.ListBatchRecords(layoutOf(t, cfg))
+	records, err := recoverytest.BatchRecords(layoutOf(t, cfg))
 	if err != nil {
 		t.Fatal(err)
 	}

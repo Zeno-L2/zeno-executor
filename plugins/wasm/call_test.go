@@ -239,7 +239,7 @@ func TestBuildFrame(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := domain.InputContext{
+			ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(),
 				GlobalInputIndex: 42,
 				MomentumHeight:   100,
 				MomentumTime:     200, // distinct from MomentumHeight so a swap is caught
@@ -332,7 +332,7 @@ func TestApplyUndeployedTarget(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			eff, err := p.Apply(state, Input{Ctx: domain.InputContext{L1Sender: types.Address{1}}, Args: tc.args})
+			eff, err := p.Apply(state, Input{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: types.Address{1}}, Args: tc.args})
 			if err != nil {
 				t.Fatalf("Apply: %v", err)
 			}
@@ -432,7 +432,7 @@ func (f successFixture) state() *mapState {
 }
 
 func (f successFixture) input(kind string) Input {
-	ctx := domain.InputContext{GlobalInputIndex: f.globalInputIndex, MomentumHeight: 5, MomentumTime: 6, L1Sender: types.Address{1, 2, 3}}
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: f.globalInputIndex, MomentumHeight: 5, MomentumTime: 6, L1Sender: types.Address{1, 2, 3}}
 	depositAmount := u256(1000)
 	if kind == "Deposit" {
 		return Input{Ctx: ctx, Args: codec.DepositArgs{TargetContract: f.contractID, PlasmaLimit: 10_000_000, DepositAsset: codec.AssetID{}, DepositAmount: depositAmount}}
@@ -440,13 +440,15 @@ func (f successFixture) input(kind string) Input {
 	return Input{Ctx: ctx, Args: codec.CallL2Args{TargetContract: f.contractID, PlasmaLimit: 10_000_000, DepositAsset: codec.AssetID{}, DepositAmount: depositAmount, Payload: []byte("payload")}}
 }
 
-// Settlement rejects a plasma_limit above the domain's max_input_gas at the receive, so an
-// admitted input never carries one. Seeing one means this node's view differs from the
-// network's, which is a halt: Apply returns an error rather than a committed status. The
-// bound is the plugin's RuntimeConfig, so a lowered bound halts an input the Phase 1 bound
-// admits and a raised bound admits one it halts.
+// Settlement rejects a plasma_limit above the input's max_input_gas
+// at the receive, so an admitted input never carries one. Seeing one
+// means this node's view differs from the network's, which is a halt:
+// Apply returns an error rather than a committed status. The bound is
+// the input's RuntimeConfig, so on one plugin a lowered bound halts an
+// input the Phase 1 bound admits and a raised bound admits one it
+// halts.
 func TestApplyPlasmaLimitAboveMaxInputGasHalts(t *testing.T) {
-	phase1 := codec.Phase1RuntimeConfig
+	phase1 := codec.Phase1RuntimeConfig()
 	lowered := phase1
 	lowered.MaxInputGas = 10_000_000 - 1
 	raised := phase1
@@ -463,22 +465,18 @@ func TestApplyPlasmaLimitAboveMaxInputGasHalts(t *testing.T) {
 		{"raised bound", raised, raised.MaxInputGas, false},
 	}
 	for _, kind := range []string{"CallL2", "Deposit"} {
+		f := buildSuccessFixture(t)
+		p := newTestPlugin(t)
+		if err := p.store.put(entryAssembledModule, f.preCodeHash[:], f.raw); err != nil {
+			t.Fatalf("store.put assembled: %v", err)
+		}
+		if err := p.store.put(entryInstrumentedModule, f.codeHash[:], f.instrumented); err != nil {
+			t.Fatalf("store.put instrumented: %v", err)
+		}
 		for _, row := range rows {
 			t.Run(kind+"/"+row.name, func(t *testing.T) {
-				f := buildSuccessFixture(t)
-				p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: row.cfg})
-				if err != nil {
-					t.Fatalf("New: %v", err)
-				}
-				t.Cleanup(func() { _ = p.Close() })
-				if err := p.store.put(entryAssembledModule, f.preCodeHash[:], f.raw); err != nil {
-					t.Fatalf("store.put assembled: %v", err)
-				}
-				if err := p.store.put(entryInstrumentedModule, f.codeHash[:], f.instrumented); err != nil {
-					t.Fatalf("store.put instrumented: %v", err)
-				}
-
 				in := f.input(kind)
+				in.Ctx.RuntimeConfig = row.cfg
 				if row.plasma != 0 {
 					switch args := in.Args.(type) {
 					case codec.CallL2Args:
@@ -535,11 +533,11 @@ func TestApplySuccessEndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatalf("frame.Encode: %v", err)
 			}
-			wantOut, err := p.engine.Run(engine.HostContext{State: f.state(), ContractID: f.contractID}, f.codeHash, f.instrumented, encodedFrame, 10_000_000)
+			wantOut, err := p.engine.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, State: f.state(), ContractID: f.contractID}, f.codeHash, f.instrumented, encodedFrame, 10_000_000)
 			if err != nil {
 				t.Fatalf("engine.Run: %v", err)
 			}
-			decodedForCharge, err := codec.DecodeContractEffects(wantOut.ResultBlob, codec.Phase1RuntimeConfig)
+			decodedForCharge, err := codec.DecodeContractEffects(wantOut.ResultBlob, codec.Phase1RuntimeConfig())
 			if err != nil {
 				t.Fatalf("DecodeContractEffects: %v", err)
 			}
@@ -635,7 +633,7 @@ func TestApplyMissingAssembledModuleHalts(t *testing.T) {
 func TestApplyStep1HaltPaths(t *testing.T) {
 	target := types.Hash{8, 8, 8}
 	args := codec.CallL2Args{TargetContract: target, PlasmaLimit: 1000, DepositAsset: codec.AssetID{}, DepositAmount: u256(0)}
-	in := Input{Ctx: domain.InputContext{}, Args: args}
+	in := Input{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, Args: args}
 
 	t.Run("ReadError", func(t *testing.T) {
 		p := newTestPlugin(t)
@@ -880,7 +878,7 @@ func chunkedFixture(t *testing.T) (*Plugin, successFixture) {
 func TestApplyChunkedFinalize(t *testing.T) {
 	const plasma = 10_000_000
 	ctxWith := func(data []byte) domain.InputContext {
-		return domain.InputContext{GlobalInputIndex: 3, MomentumHeight: 5, MomentumTime: 6, L1Sender: types.Address{1, 2, 3}, SourceData: data}
+		return domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 3, MomentumHeight: 5, MomentumTime: 6, L1Sender: types.Address{1, 2, 3}, SourceData: data}
 	}
 	finalize := func(f successFixture, payload []byte, totalSize uint64, hash types.Hash) Input {
 		return Input{Ctx: ctxWith(payload), Args: codec.ChunkedInputFinalizeArgs{TargetContract: f.contractID, PlasmaLimit: plasma, PayloadHash: hash, TotalSize: totalSize}}

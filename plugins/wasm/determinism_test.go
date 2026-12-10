@@ -78,7 +78,7 @@ func loadVectorFile(t *testing.T) vectorFile {
 // a cold-cache cell holds one wazero runtime at a time rather than one per run.
 func newPluginAt(t *testing.T, dir string) *Plugin {
 	t.Helper()
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: dir, RuntimeConfig: codec.Phase1RuntimeConfig})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: dir})
 	if err != nil {
 		t.Fatalf("newPluginAt: New: %v", err)
 	}
@@ -165,7 +165,7 @@ func runVector(t *testing.T, p *Plugin, vec vectorJSON, coldCache bool) runOutco
 	t.Helper()
 
 	raw := mustHex(t, vec.ModuleWasmHex)
-	ctx := domain.InputContext{
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(),
 		GlobalInputIndex: vec.GlobalInputIndex,
 		MomentumHeight:   vec.MomentumHeight,
 		MomentumTime:     vec.MomentumTime,
@@ -261,7 +261,7 @@ func runVector(t *testing.T, p *Plugin, vec vectorJSON, coldCache bool) runOutco
 		}
 		pe := p.engine
 		if coldCache {
-			pe, err = engine.New(codec.MaxReturnData)
+			pe, err = engine.New()
 			if err != nil {
 				t.Fatalf("runVector: %s: probe engine.New: %v", vec.ID, err)
 			}
@@ -271,7 +271,7 @@ func runVector(t *testing.T, p *Plugin, vec vectorJSON, coldCache bool) runOutco
 		loadCost := loadCostOf(t, raw)
 		if limit := *vec.Input.PlasmaLimit; limit >= loadCost {
 			result, err := pe.Run(
-				engine.HostContext{State: probeAcc, ContractID: mustHash(t, vec.Receipt.ContractID)},
+				engine.HostContext{MaxReturnData: codec.MaxReturnData, State: probeAcc, ContractID: mustHash(t, vec.Receipt.ContractID)},
 				mustHash(t, vec.InstrumentedCodeHash), instrumented, mustHex(t, vec.InputFrameHex), limit-loadCost)
 			if err != nil {
 				t.Fatalf("runVector: %s: probe engine.Run: %v", vec.ID, err)
@@ -401,7 +401,7 @@ func TestDeterminismWitnessBackendTripwire(t *testing.T) {
 	}
 	backend := &mapState{values: values}
 
-	ctx := domain.InputContext{
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(),
 		GlobalInputIndex: vec.GlobalInputIndex,
 		MomentumHeight:   vec.MomentumHeight,
 		MomentumTime:     vec.MomentumTime,

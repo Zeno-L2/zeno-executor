@@ -111,38 +111,6 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 	}
 
 	switch method.Name {
-	case definition.SettlementCallL2MethodName:
-		var p callL2Params
-		if err := unpack(&p); err != nil {
-			return fault(err, "unpack %s", method.Name)
-		}
-		asset, amount, err := sendValue(b)
-		if err != nil {
-			return fault(err, "deposit value")
-		}
-		paramDomain = p.DomainId
-		args = codec.CallL2Args{TargetContract: p.TargetContract, PlasmaLimit: p.PlasmaLimit, DepositAsset: asset, DepositAmount: amount, Payload: p.Payload}
-	case definition.SettlementDepositMethodName:
-		var p depositParams
-		if err := unpack(&p); err != nil {
-			return fault(err, "unpack %s", method.Name)
-		}
-		asset, amount, err := sendValue(b)
-		if err != nil {
-			return fault(err, "deposit value")
-		}
-		paramDomain = p.DomainId
-		args = codec.DepositArgs{TargetContract: p.TargetContract, PlasmaLimit: p.PlasmaLimit, DepositAsset: asset, DepositAmount: amount}
-	case definition.SettlementBuyStorageMethodName:
-		var p buyStorageParams
-		if err := unpack(&p); err != nil {
-			return fault(err, "unpack %s", method.Name)
-		}
-		paramDomain = p.DomainId
-		if fee, err = codec.U256FromBig(b.Amount); err != nil {
-			return fault(err, "fee")
-		}
-		args = codec.BuyStorageArgs{ContractID: p.ContractId, Bytes: p.Bytes}
 	case definition.SettlementChunkedInputFinalizeMethodName:
 		var p finalizeParams
 		if err := unpack(&p); err != nil {
@@ -159,7 +127,14 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 		args = a
 		sourceData = data
 	default:
-		return fault(nil, "method %s is not an input method", method.Name)
+		d, a, f, ok, err := SendArgs(b)
+		if err != nil {
+			return fault(err, "decode")
+		}
+		if !ok {
+			return fault(nil, "method %s is not an input method", method.Name)
+		}
+		paramDomain, args, fee = d, a, f
 	}
 
 	if paramDomain != domainID {
@@ -181,8 +156,58 @@ func DecodeAssignedInput(domainID uint32, dm *nom.DetailedMomentum, globalInputI
 			InputKind:        args.Kind(),
 			UsedPlasma:       b.TotalPlasma,
 			SourceData:       sourceData,
+			RuntimeConfig:    cfg,
 		},
 	}, nil
+}
+
+// SendArgs decodes the send b as a CallL2, Deposit or BuyStorage call
+// to Settlement. It returns the domain the call names, the input
+// arguments it makes and its fee: the value a BuyStorage send pays,
+// zero for the other two. ok is false, with a nil error, when b calls
+// any other method. b must be hash-checked, so that its value and call
+// data are the send's.
+func SendArgs(b *nom.AccountBlock) (domainID uint32, args codec.InputArgs, fee codec.U256, ok bool, err error) {
+	method, err := definition.ABISettlement.MethodById(b.Data)
+	if err != nil {
+		return 0, nil, codec.U256{}, false, nil
+	}
+	unpack := func(p any) error {
+		return definition.ABISettlement.UnpackMethod(p, method.Name, b.Data)
+	}
+	switch method.Name {
+	case definition.SettlementCallL2MethodName:
+		var p callL2Params
+		if err := unpack(&p); err != nil {
+			return 0, nil, codec.U256{}, false, fmt.Errorf("unpack %s: %w", method.Name, err)
+		}
+		asset, amount, err := sendValue(b)
+		if err != nil {
+			return 0, nil, codec.U256{}, false, fmt.Errorf("deposit value: %w", err)
+		}
+		return p.DomainId, codec.CallL2Args{TargetContract: p.TargetContract, PlasmaLimit: p.PlasmaLimit, DepositAsset: asset, DepositAmount: amount, Payload: p.Payload}, codec.U256{}, true, nil
+	case definition.SettlementDepositMethodName:
+		var p depositParams
+		if err := unpack(&p); err != nil {
+			return 0, nil, codec.U256{}, false, fmt.Errorf("unpack %s: %w", method.Name, err)
+		}
+		asset, amount, err := sendValue(b)
+		if err != nil {
+			return 0, nil, codec.U256{}, false, fmt.Errorf("deposit value: %w", err)
+		}
+		return p.DomainId, codec.DepositArgs{TargetContract: p.TargetContract, PlasmaLimit: p.PlasmaLimit, DepositAsset: asset, DepositAmount: amount}, codec.U256{}, true, nil
+	case definition.SettlementBuyStorageMethodName:
+		var p buyStorageParams
+		if err := unpack(&p); err != nil {
+			return 0, nil, codec.U256{}, false, fmt.Errorf("unpack %s: %w", method.Name, err)
+		}
+		fee, err := codec.U256FromBig(b.Amount)
+		if err != nil {
+			return 0, nil, codec.U256{}, false, fmt.Errorf("fee: %w", err)
+		}
+		return p.DomainId, codec.BuyStorageArgs{ContractID: p.ContractId, Bytes: p.Bytes}, fee, true, nil
+	}
+	return 0, nil, codec.U256{}, false, nil
 }
 
 // findSend returns the account block hashed sourceHash. The block must be listed in the
@@ -226,7 +251,8 @@ func sendValue(b *nom.AccountBlock) (codec.AssetID, codec.U256, error) {
 // assemble to, in chunk_index order. The checks are those Settlement applies at the Start and
 // Chunk receives: a user send to Settlement from f's sender, the same domainId and payloadHash,
 // one chunk per index from 0, every chunk MaxChunkData bytes but the last, which holds the rest
-// of total_size.
+// of total_size. The tail's ChunksHash is the SHA3-256 of the chunk sends' chunk_hash fields in
+// chunk_index order.
 func assembleChunked(f *nom.AccountBlock, p finalizeParams, chunked []*nom.AccountBlock, cfg codec.RuntimeConfig) (codec.ChunkedInputFinalizeArgs, []byte, error) {
 	var zero codec.ChunkedInputFinalizeArgs
 	if len(chunked) == 0 {
@@ -267,7 +293,7 @@ func assembleChunked(f *nom.AccountBlock, p finalizeParams, chunked []*nom.Accou
 		return zero, nil, fmt.Errorf("total_size %d exceeds max_chunked_payload %d", sp.TotalSize, cfg.MaxChunkedPayload)
 	}
 
-	var payload []byte
+	var payload, chunkHashes []byte
 	for i, c := range chunked[1:] {
 		cm, err := definition.ABISettlement.MethodById(c.Data)
 		if err != nil || cm.Name != definition.SettlementChunkedInputChunkMethodName {
@@ -291,11 +317,13 @@ func assembleChunked(f *nom.AccountBlock, p finalizeParams, chunked []*nom.Accou
 			return zero, nil, fmt.Errorf("chunk %d holds %d bytes, want %d", i, len(cp.ChunkData), want)
 		}
 		payload = append(payload, cp.ChunkData...)
+		chunkHashes = append(chunkHashes, cp.ChunkHash[:]...)
 	}
 	return codec.ChunkedInputFinalizeArgs{
 		TargetContract: sp.TargetContract,
 		PlasmaLimit:    sp.PlasmaLimit,
 		PayloadHash:    p.PayloadHash,
 		TotalSize:      sp.TotalSize,
+		ChunksHash:     types.NewHash(chunkHashes),
 	}, payload, nil
 }

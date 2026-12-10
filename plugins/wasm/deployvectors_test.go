@@ -108,6 +108,7 @@ func chunkedDeployerCall(ctx domain.InputContext, call codec.DeployerCall) (doma
 		PlasmaLimit:    callPlasmaLimit,
 		PayloadHash:    hashOf(crypto.Hash(payload)),
 		TotalSize:      uint64(len(payload)),
+		ChunksHash:     codec.PayloadChunksHash(payload),
 	}
 }
 

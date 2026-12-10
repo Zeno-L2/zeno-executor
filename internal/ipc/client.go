@@ -20,10 +20,12 @@ import (
 // session rules in the package doc.
 var ErrChannel = errors.New("ipc: supervisor channel failed")
 
-// Client is the worker side of the channel: it implements ledger.MomentumSource,
-// ledger.AssignmentSource, ledger.CapSource, recovery.AnchorSource and the OnCommit function runtime.Config
-// takes. No locking: every call comes from the runtime's single loop goroutine, one request
-// and its whole reply at a time.
+// Client is the worker side of the channel: it implements
+// ledger.MomentumSource, ledger.AssignmentSource, ledger.CapSource,
+// ledger.ConfigSource, recovery.AnchorSource and the OnCommit and
+// OnProgress functions runtime.Config takes. No locking: every call
+// comes from the runtime's single loop goroutine, one request and its
+// whole reply at a time.
 type Client struct {
 	conn     io.ReadWriter
 	onBroken func()
@@ -301,6 +303,36 @@ func (c *Client) Assignment(domainID uint32, height uint64, hash types.Hash, nex
 	}
 }
 
+// RuntimeConfigs implements ledger.ConfigSource. A domainID other
+// than the one ReadConfig returned, or height 0, is a plain error:
+// nothing is sent and the client stays healthy.
+func (c *Client) RuntimeConfigs(domainID uint32, height uint64, hash, previousHash types.Hash) (ledger.RuntimeConfigs, error) {
+	if c.broken != nil {
+		return ledger.RuntimeConfigs{}, c.broken
+	}
+	if !c.haveDomainID || domainID != c.domainID {
+		return ledger.RuntimeConfigs{}, fmt.Errorf("ipc: domainId %d is not this worker's configured domain", domainID)
+	}
+	if height < 1 {
+		return ledger.RuntimeConfigs{}, errors.New("ipc: runtimeConfig height must be at least 1")
+	}
+	if err := c.send(RuntimeConfigRequest{Height: height, Hash: hash, PreviousHash: previousHash}); err != nil {
+		return ledger.RuntimeConfigs{}, err
+	}
+	m, err := c.recv()
+	if err != nil {
+		return ledger.RuntimeConfigs{}, err
+	}
+	switch v := m.(type) {
+	case RuntimeConfigs:
+		return ledger.RuntimeConfigs(v), nil
+	case SourceError:
+		return ledger.RuntimeConfigs{}, sourceErr(v)
+	default:
+		return ledger.RuntimeConfigs{}, c.fail(fmt.Errorf("ipc: unexpected reply %T to a runtimeConfig request", m))
+	}
+}
+
 // MaxBatchWithdrawals implements ledger.CapSource with one CapRequest. A domainID other than
 // the one ReadConfig returned, height 0, or an asset count outside [1, codec.MaxAssetsPerBatch]
 // is a plain error: nothing is sent and the client stays healthy.
@@ -382,6 +414,17 @@ func (c *Client) ReportCommitted(cs []codec.BatchCommitment, withdrawals func(co
 		}
 	}
 	return nil
+}
+
+// ReportProgress implements runtime.Config.OnProgress: it writes
+// Progress{InputIndex: globalInputIndex} and reads no reply. A broken
+// client writes nothing. A write failure marks the client broken, as
+// every send does, and the runtime sees it at its next channel call.
+func (c *Client) ReportProgress(globalInputIndex uint64) {
+	if c.broken != nil {
+		return
+	}
+	_ = c.send(Progress{InputIndex: globalInputIndex})
 }
 
 // handOff writes report, then one Withdrawal{batchID, w.Message,

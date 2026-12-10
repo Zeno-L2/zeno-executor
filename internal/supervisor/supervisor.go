@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/wallet"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -55,7 +57,7 @@ type WorkerStatus struct {
 	LastCommitted *codec.BatchCommitment // a copy; nil until the first valid Committed
 	SubmitError   string                 // why the domain's submission stalled; empty when it has not
 	RejectError   string                 // set once Settlement has rejected the domain's next batch rejectAlert times in a row; empty otherwise
-	RelayError    string                 // set once Settlement has rejected the relay of one withdrawal rejectAlert times in a row; empty otherwise
+	RelayError    string                 // names the latest withdrawal this executor skipped after Settlement rejected its relay rejectAlert times in a row; empty when none since the executor started
 }
 
 // Supervisor starts and supervises one worker process per configured domain.
@@ -78,7 +80,22 @@ type slot struct {
 	pid      int
 	restarts int
 	lastExit string
+	// rollback holds the -rollback-reorg hashes for this domain;
+	// RollbackReorg sets it before Run, and it is read-only afterwards.
+	rollback []types.Hash
+	// policy is s.policy with the higher of the max_input_gas of the
+	// domain's latest admitted runtimeConfig and of every runtimeConfig
+	// served since the executor started, and with the worker's
+	// cpuLimit. runOnce writes it under s.mu; supervise, on the same
+	// goroutine, reads it without the lock.
+	policy Policy
 }
+
+// RedactEndpoint is redactEndpoint for callers outside the package.
+func RedactEndpoint(endpoint string) string { return redactEndpoint(endpoint) }
+
+// RedactEndpointErr is redactEndpointErr for use outside the package.
+func RedactEndpointErr(raw string, err error) string { return redactEndpointErr(raw, err) }
 
 // redactEndpointErr returns err's text with the request URL of a failed call to the raw znnd
 // endpoint replaced by the endpoint's scheme and host, so userinfo, path and query never reach the log.
@@ -110,18 +127,51 @@ func redactEndpoint(endpoint string) string {
 func New(cfg Config, key *wallet.KeyPair, src Sources, policy Policy) *Supervisor {
 	slots := make([]*slot, len(cfg.Workers))
 	for i, w := range cfg.Workers {
-		slots[i] = &slot{w: w, st: &workerState{maxHeld: heldCap(cfg.MaxPendingBatches), endpoint: redactEndpoint(cfg.ZnndEndpoint), rawURL: cfg.ZnndEndpoint, halt: make(chan struct{}),
+		slots[i] = &slot{w: w, st: &workerState{maxHeld: heldCap(cfg.MaxPendingBatches), pillarName: cfg.PillarName, endpoint: redactEndpoint(cfg.ZnndEndpoint), rawURL: cfg.ZnndEndpoint, halt: make(chan struct{}),
 			verify: verifyRetry{base: unverifiedRetryInterval, max: unverifiedRetryMax, timeout: unverifiedReadTimeout, delay: unverifiedRetryInterval}}, state: StateStopped}
 	}
-	s := &Supervisor{cfg: cfg, key: key, src: src, policy: policy.WithDefaults(), slots: slots}
+	policy = policy.WithDefaults()
+	for _, sl := range slots {
+		sl.policy = policy
+	}
+	s := &Supervisor{cfg: cfg, key: key, src: src, policy: policy, slots: slots}
 	s.sub = newSubmitter(s)
 	return s
 }
 
-// Run acquires the executor's single-instance lease, prepares every worker's storage directory
-// and, once Sources.Ready reports true, starts one supervision goroutine per configured worker.
-// It returns nil without starting a worker if Ready returns false. It returns once ctx is done
-// and every worker has stopped. Call it at most once.
+// RollbackReorg sets each configured domain's -rollback-reorg hashes
+// to entries[domainID]; every start of its worker sends them in the
+// Config frame. It logs one line for each entries key that is not a
+// configured domain and ignores it. Call it before Run.
+func (s *Supervisor) RollbackReorg(entries map[uint32][]types.Hash) {
+	for _, sl := range s.slots {
+		sl.rollback = entries[sl.w.DomainID]
+	}
+	for id := range entries {
+		if !slices.ContainsFunc(s.slots, func(sl *slot) bool { return sl.w.DomainID == id }) {
+			log.Printf("supervisor: -rollback-reorg names domain %d, which is not configured; ignored", id)
+		}
+	}
+}
+
+// startConfig is the Config frame for sl's worker start under genesis.
+func (s *Supervisor) startConfig(sl *slot, genesis types.Hash) ipc.WorkerConfig {
+	wc := s.cfg.workerConfig(sl.w)
+	wc.GenesisStateRoot = genesis
+	wc.RollbackReorg = sl.rollback
+	return wc
+}
+
+// Run acquires the executor's single-instance lease, prepares every
+// worker's storage directory and, once Sources.Ready reports true,
+// starts one supervision goroutine per configured worker. It returns
+// nil without starting a worker if Ready returns false. It returns once
+// ctx is done and every worker has stopped. It returns an error
+// wrapping ErrConfig, before any worker starts, when the host does not
+// isolate workers and AllowUnisolatedWorkers is false, or when
+// Sources.Node's frontier momentum, read once Ready reports true, is
+// on a chain other than the one NetworkName names (see checkChain).
+// Call it at most once.
 func (s *Supervisor) Run(ctx context.Context) error {
 	if err := workerproc.SealInheritedFDs(); err != nil {
 		return fmt.Errorf("supervisor: %w", err)
@@ -164,12 +214,16 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 
 	host := workerproc.NewHost()
-	limits, uids, reason := host.Enforcement()
-	line := fmt.Sprintf("supervisor: enforcement: limits %s, uids %s", onOff(limits), onOff(uids))
+	limits, uids, netns, reason := host.Enforcement()
+	line := fmt.Sprintf("supervisor: enforcement: limits %s, uids %s, netns %s", onOff(limits), onOff(uids), onOff(netns))
 	if reason != "" {
 		line += ": " + reason
 	}
 	log.Print(line)
+
+	if err := checkIsolation(limits, uids, netns, reason, host.CheckPids(len(s.cfg.Workers)), s.cfg.AllowUnisolatedWorkers); err != nil {
+		return fmt.Errorf("supervisor: %w", err)
+	}
 
 	if uids {
 		if err := checkWorkerAccess(s.cfg); err != nil {
@@ -186,6 +240,19 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 	if s.src.Ready != nil && !s.src.Ready(ctx) {
 		return nil
+	}
+
+	if s.src.Node != nil {
+		m, err := s.src.Node.FrontierMomentum()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("supervisor: read the node's frontier momentum: %s", redactEndpointErr(s.cfg.ZnndEndpoint, err))
+		}
+		if err := checkChain(s.cfg.NetworkName, m); err != nil {
+			return fmt.Errorf("%w: %w; point znndEndpoint at a node on that network, or set networkName to the node's network", ErrConfig, err)
+		}
 	}
 
 	var wg sync.WaitGroup
@@ -254,7 +321,10 @@ func (s *Supervisor) SubmitterStatus() SubmitterStatus {
 	lg := s.sub.log
 	out.Error = s.sub.logText
 	if out.Error == "" {
-		out.Error = s.sub.alertText
+		out.Error = s.sub.alertText[laneBatch]
+	}
+	if out.Error == "" {
+		out.Error = s.sub.alertText[laneWithdrawal]
 	}
 	if out.Error == "" {
 		out.Error = s.sub.plasmaText
@@ -266,7 +336,7 @@ func (s *Supervisor) SubmitterStatus() SubmitterStatus {
 	return out
 }
 
-// supervise runs sl's worker to completion, restarting it under s.policy until ctx ends or the
+// supervise runs sl's worker to completion, restarting it under the domain's policy until ctx ends or the
 // worker reaches a terminal state (HALTED or CONFIG_ERROR).
 func (s *Supervisor) supervise(ctx context.Context, host *workerproc.Host, sl *slot) {
 	var backoff Backoff
@@ -303,7 +373,7 @@ func (s *Supervisor) supervise(ctx context.Context, host *workerproc.Host, sl *s
 			return
 		}
 
-		action, wait, next := s.policy.Next(backoff, end)
+		action, wait, next := sl.policy.Next(backoff, end)
 		backoff = next
 
 		if s.haltOnFault(sl) {
@@ -382,13 +452,28 @@ func (s *Supervisor) haltOnFault(sl *slot) bool {
 	return true
 }
 
-// admitDomain turns the start-time read of a domain's record into the
-// runtimeConfig its worker runs under. On a non-nil error no worker
-// starts and the attempt ends with the returned RunEnd: Inconsistent
-// for a read error wrapping recovery.ErrHalted, Unavailable for any
-// other read error and for a domain not registered at d.Height, and
-// Refused for a runtimeConfig codec.DecodeRuntimeConfig rejects or
-// whose max_outbox_per_execution this build cannot hand off.
+// admitRuntimeConfig decodes b, domainID's runtimeConfig at height,
+// and refuses one codec.DecodeRuntimeConfig rejects or whose
+// max_outbox_per_execution is above ipc.MaxServedOutboxPerExecution.
+func admitRuntimeConfig(domainID uint32, height uint64, b []byte) (codec.RuntimeConfig, error) {
+	rc, err := codec.DecodeRuntimeConfig(b)
+	if err != nil {
+		return codec.RuntimeConfig{}, fmt.Errorf("domain %d runtimeConfig at height %d is refused: %w", domainID, height, err)
+	}
+	if rc.MaxOutboxPerExecution > ipc.MaxServedOutboxPerExecution {
+		return codec.RuntimeConfig{}, fmt.Errorf("domain %d runtimeConfig at height %d is refused: max_outbox_per_execution %d is above %d, the highest this build serves", domainID, height, rc.MaxOutboxPerExecution, ipc.MaxServedOutboxPerExecution)
+	}
+	return rc, nil
+}
+
+// admitDomain checks the start-time read of a domain's record and
+// returns its runtimeConfig, which sizes the worker's Liveness. On a
+// non-nil error no worker starts and the attempt ends with the returned
+// RunEnd: Inconsistent for a read error wrapping recovery.ErrHalted,
+// Unavailable for any other read error and for a domain not registered
+// at d.Height, and Refused for a runtimeConfig
+// codec.DecodeRuntimeConfig rejects or whose max_outbox_per_execution
+// this build does not serve.
 func admitDomain(domainID uint32, d settlement.DomainAt, readErr error) (codec.RuntimeConfig, RunEnd, error) {
 	if readErr != nil {
 		err := fmt.Errorf("domain %d record at the confirmed height: %w", domainID, readErr)
@@ -400,12 +485,9 @@ func admitDomain(domainID uint32, d settlement.DomainAt, readErr error) (codec.R
 	if d.Record == nil {
 		return codec.RuntimeConfig{}, RunEnd{Unavailable: true}, fmt.Errorf("domain %d is not registered at height %d", domainID, d.Height)
 	}
-	rc, err := codec.DecodeRuntimeConfig(d.Record.RuntimeConfig)
+	rc, err := admitRuntimeConfig(domainID, d.Height, d.Record.RuntimeConfig)
 	if err != nil {
-		return codec.RuntimeConfig{}, RunEnd{Refused: true}, fmt.Errorf("domain %d runtimeConfig at height %d is refused: %w", domainID, d.Height, err)
-	}
-	if rc.MaxOutboxPerExecution > codec.MaxOutboxPerExecution {
-		return codec.RuntimeConfig{}, RunEnd{Refused: true}, fmt.Errorf("domain %d runtimeConfig at height %d is refused: max_outbox_per_execution %d is above %d; this build bounds a batch's withdrawal hand-off at ipc.MaxHandOffWithdrawals (%d) and does not yet serve a larger max_outbox_per_execution per domain", domainID, d.Height, rc.MaxOutboxPerExecution, codec.MaxOutboxPerExecution, ipc.MaxHandOffWithdrawals)
+		return codec.RuntimeConfig{}, RunEnd{Refused: true}, err
 	}
 	return rc, RunEnd{}, nil
 }
@@ -415,7 +497,7 @@ func admitDomain(domainID uint32, d settlement.DomainAt, readErr error) (codec.R
 func (s *Supervisor) runOnce(ctx context.Context, host *workerproc.Host, sl *slot) (end RunEnd, shutdown bool) {
 	w := sl.w
 	st := sl.st
-	limitsOn, uidsOn, _ := host.Enforcement()
+	limitsOn, uidsOn, _, _ := host.Enforcement()
 
 	// d is the domain record proven at the confirmed height for this
 	// start.
@@ -432,8 +514,21 @@ func (s *Supervisor) runOnce(ctx context.Context, host *workerproc.Host, sl *slo
 		return end, false
 	}
 	st.mu.Lock()
-	st.runtimeConfig = rc
+	served := st.maxServedGas
 	st.mu.Unlock()
+
+	base := s.policy
+	dp := base
+	dp.MaxInputGas = max(rc.MaxInputGas, served)
+	dp.CPULimit = w.CPULimit
+	dp = dp.WithDefaults()
+	s.mu.Lock()
+	changed := dp.Liveness != sl.policy.Liveness
+	sl.policy = dp
+	s.mu.Unlock()
+	if changed && dp.Liveness > base.Liveness {
+		log.Printf("supervisor: domain %d liveness deadline is %s: above the default %s because max_input_gas is %d and cpuLimit is %g", w.DomainID, dp.Liveness, base.Liveness, dp.MaxInputGas, dp.CPULimit)
+	}
 
 	bin, ok := s.cfg.WorkerBinaries[d.Record.RuntimeKind]
 	if !ok {
@@ -469,8 +564,10 @@ func (s *Supervisor) runOnce(ctx context.Context, host *workerproc.Host, sl *slo
 		return RunEnd{StartFailed: true}, false
 	}
 
+	started := time.Now()
 	st.mu.Lock()
-	st.lastFrame = time.Now()
+	st.lastFrame = st.clock()
+	st.handling = false
 	st.progressed = false
 	st.mu.Unlock()
 
@@ -487,9 +584,7 @@ func (s *Supervisor) runOnce(ctx context.Context, host *workerproc.Host, sl *slo
 
 	// The write error is ignored: a worker that never gets a usable Config exits during its own
 	// validation, and its exit status classifies the run.
-	wc := s.cfg.workerConfig(w)
-	wc.RuntimeConfig = rc
-	wc.GenesisStateRoot = d.Record.GenesisStateRoot
+	wc := s.startConfig(sl, d.Record.GenesisStateRoot)
 	_ = ipc.WriteMessage(supEnd, wc)
 
 	serveErr := make(chan error, 1)
@@ -498,15 +593,15 @@ func (s *Supervisor) runOnce(ctx context.Context, host *workerproc.Host, sl *slo
 	exitCh := make(chan workerproc.Exit, 1)
 	go func() { exitCh <- p.Wait() }()
 
-	started := time.Now()
 	killReason := ""
+	livenessKill := false
 
 	serveErrCh := serveErr // set to nil once its one value has been received
 	serveArrived := false
 
 	haltCh := st.halt // set to nil once it fires
 
-	liveness := time.NewTimer(s.policy.Liveness)
+	liveness := time.NewTimer(dp.Liveness)
 	defer liveness.Stop()
 
 	var exit workerproc.Exit
@@ -545,18 +640,17 @@ loop:
 			}
 
 		case <-liveness.C:
-			st.mu.Lock()
-			since := time.Since(st.lastFrame)
-			st.mu.Unlock()
-			if since >= s.policy.Liveness {
+			left := livenessLeft(st, dp.Liveness)
+			if left == 0 {
 				if killReason == "" {
 					killReason = "liveness timeout"
+					livenessKill = true
 					_ = p.Signal(syscall.SIGKILL)
 				}
 				// A kill reason from elsewhere already covers this run; do not reset a timer
 				// that has nothing left to wait for.
 			} else if killReason == "" {
-				liveness.Reset(s.policy.Liveness - since)
+				liveness.Reset(left)
 			}
 
 		case exit = <-exitCh:
@@ -564,7 +658,7 @@ loop:
 
 		case <-ctx.Done():
 			_ = p.Signal(syscall.SIGTERM)
-			grace := time.NewTimer(s.policy.StopGrace)
+			grace := time.NewTimer(dp.StopGrace)
 			select {
 			case exit = <-exitCh:
 				grace.Stop()
@@ -614,7 +708,7 @@ loop:
 	sl.lastExit = lastExit
 	s.mu.Unlock()
 
-	return RunEnd{Exit: exit, Ran: time.Since(started), Progressed: progressed, Inconsistent: fault != ""}, shutdown
+	return RunEnd{Exit: exit, Ran: time.Since(started), Progressed: progressed, Inconsistent: fault != "", LivenessKilled: livenessKill && exit.Signal == syscall.SIGKILL}, shutdown
 }
 
 // exitString describes how a worker run ended, for LastExit. A killReason that actually landed
@@ -643,9 +737,61 @@ func onOff(b bool) string {
 	return "off"
 }
 
-// checkWorkerAccess runs the uid-separation checks that must hold before any worker starts: it
-// runs only when the host separates worker uids. Every error wraps ErrConfig and names the
-// offending item.
+// checkIsolation refuses to start workers on a host that does not
+// enforce all of limits, uids and netns, or whose delegated cgroup
+// cannot hold the workers' pids (pids, from Host.CheckPids), unless
+// allow is set. The error wraps ErrConfig and names what is short.
+func checkIsolation(limits, uids, netns bool, reason string, pids error, allow bool) error {
+	if allow {
+		return nil
+	}
+	if !limits || !uids || !netns {
+		return fmt.Errorf("%w: workers would run without full isolation on this host (limits %s, uids %s, netns %s: %s); run the executor as root on Linux with the cgroup v2 memory, cpu and pids controllers delegated and the ability to create network namespaces (CAP_SYS_ADMIN), or set allowUnisolatedWorkers to true", ErrConfig, onOff(limits), onOff(uids), onOff(netns), reason)
+	}
+	if pids != nil {
+		return fmt.Errorf("%w: workers would run without full isolation on this host: %w; raise the cgroup's pids limit (Compose pids_limit, systemd TasksMax) or set allowUnisolatedWorkers to true", ErrConfig, pids)
+	}
+	return nil
+}
+
+// lookupUser and lookupGroup look an id up in the host's account
+// database. They are variables so tests can stand in for it.
+var (
+	lookupUser  = user.LookupId
+	lookupGroup = user.LookupGroupId
+)
+
+// checkWorkerIDsUnused refuses a worker uid that names an account,
+// or a worker gid that names a group, in the host's account
+// database: that account would share the worker's identity and own
+// its storage tree. A lookup that fails for any other reason than an
+// unknown id is refused too, since the id cannot be shown unused.
+func checkWorkerIDsUnused(cfg Config) error {
+	for i, w := range cfg.Workers {
+		id := workerUID(w.DomainID)
+		u, err := lookupUser(strconv.Itoa(id))
+		if err == nil {
+			return fmt.Errorf("%w: workers[%d].domainId %d: worker uid %d is account %q on this host", ErrConfig, i, w.DomainID, id, u.Username)
+		}
+		if !errors.As(err, new(user.UnknownUserIdError)) {
+			return fmt.Errorf("%w: workers[%d].domainId %d: look up worker uid %d: %w", ErrConfig, i, w.DomainID, id, err)
+		}
+		g, err := lookupGroup(strconv.Itoa(id))
+		if err == nil {
+			return fmt.Errorf("%w: workers[%d].domainId %d: worker gid %d is group %q on this host", ErrConfig, i, w.DomainID, id, g.Name)
+		}
+		if !errors.As(err, new(user.UnknownGroupIdError)) {
+			return fmt.Errorf("%w: workers[%d].domainId %d: look up worker gid %d: %w", ErrConfig, i, w.DomainID, id, err)
+		}
+	}
+	return nil
+}
+
+// checkWorkerAccess runs the uid-separation checks that must hold
+// before any worker starts: it runs only when the host separates worker
+// uids. The last check refuses a worker uid or gid that the host's
+// accounts already use (checkWorkerIDsUnused). Every error wraps
+// ErrConfig and names the offending item.
 func checkWorkerAccess(cfg Config) error {
 	for i, w := range cfg.Workers {
 		if w.DomainID > math.MaxInt32-10000 {
@@ -668,7 +814,7 @@ func checkWorkerAccess(cfg Config) error {
 		}
 	}
 
-	return nil
+	return checkWorkerIDsUnused(cfg)
 }
 
 // checkReachable rejects path unless every directory a worker uid must traverse to reach it

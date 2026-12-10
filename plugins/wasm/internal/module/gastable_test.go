@@ -216,6 +216,12 @@ func TestHostAndEffectCosts(t *testing.T) {
 	if got := HostCost(HostStorageRead, 0); got != 200 {
 		t.Errorf("HostCost(HostStorageRead, 0) = %d, want 200", got)
 	}
+	if got := HostCost(HostStorageRead, 32) - HostCost(HostStorageRead, 0); got != codec.StorageReadGasPer32Bytes {
+		t.Errorf("storage_read charge per 32 bytes = %d, want codec.StorageReadGasPer32Bytes %d", got, codec.StorageReadGasPer32Bytes)
+	}
+	if got := WitnessKeyCost(); got != codec.WitnessKeyGas {
+		t.Errorf("WitnessKeyCost() = %d, want codec.WitnessKeyGas %d", got, codec.WitnessKeyGas)
+	}
 	if got := HostCost(HostAbort, 0); got != 1 {
 		t.Errorf("HostCost(HostAbort, 0) = %d, want 1", got)
 	}

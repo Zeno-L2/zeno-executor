@@ -16,7 +16,7 @@ func TestPolicyWithDefaults(t *testing.T) {
 		BackoffMin:     time.Second,
 		BackoffMax:     60 * time.Second,
 		CrashLoopLimit: 5,
-		StableAfter:    10 * time.Minute,
+		StableAfter:    20 * time.Minute,
 		Liveness:       10 * time.Minute,
 		StopGrace:      30 * time.Second,
 	}
@@ -32,6 +32,102 @@ func TestPolicyWithDefaults(t *testing.T) {
 	if got.BackoffMax != want.BackoffMax || got.CrashLoopLimit != want.CrashLoopLimit {
 		t.Fatalf("WithDefaults() changed an unset field: %+v", got)
 	}
+
+	rows := []struct {
+		name         string
+		in           Policy
+		liveness     time.Duration
+		stableAfter  time.Duration
+		bothPositive bool
+	}{
+		{"liveness above StableAfter", Policy{Liveness: 30 * time.Minute}, 30 * time.Minute, 60 * time.Minute, false},
+		{"StableAfter below Liveness", Policy{StableAfter: 5 * time.Minute}, 10 * time.Minute, 20 * time.Minute, false},
+		{"liveness capped", Policy{Liveness: math.MaxInt64}, maxLiveness, 2 * maxLiveness, true},
+		{"phase 1 gas", Policy{MaxInputGas: 100_000_000}, 10 * time.Minute, 20 * time.Minute, false},
+		{"gas above the default", Policy{MaxInputGas: 10_000_000_000}, 1000 * time.Second, 1200 * time.Second, false},
+		{"gas at cpu 0.01", Policy{MaxInputGas: 100_000_000, CPULimit: 0.01}, 1000 * time.Second, 1200 * time.Second, false},
+		{"gas at cpu 0.5", Policy{MaxInputGas: 100_000_000, CPULimit: 0.5}, 10 * time.Minute, 20 * time.Minute, false},
+		{"gas at cpu 2", Policy{MaxInputGas: 100_000_000, CPULimit: 2}, 10 * time.Minute, 20 * time.Minute, false},
+		{"max int64 gas", Policy{MaxInputGas: math.MaxInt64 - 1}, maxLiveness, 2 * maxLiveness, true},
+		{"max int64 gas at cpu 0.01", Policy{MaxInputGas: math.MaxInt64 - 1, CPULimit: 0.01}, maxLiveness, 2 * maxLiveness, true},
+		{"max uint64 gas", Policy{MaxInputGas: math.MaxUint64}, maxLiveness, 2 * maxLiveness, true},
+		{"max uint64 gas at cpu 0.01", Policy{MaxInputGas: math.MaxUint64, CPULimit: 0.01}, maxLiveness, 2 * maxLiveness, true},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			got := r.in.WithDefaults()
+			if got.Liveness != r.liveness || got.StableAfter != r.stableAfter {
+				t.Fatalf("Liveness = %v, StableAfter = %v, want %v and %v", got.Liveness, got.StableAfter, r.liveness, r.stableAfter)
+			}
+			if r.bothPositive && (got.Liveness <= 0 || got.StableAfter <= 0) {
+				t.Fatalf("Liveness = %v, StableAfter = %v, want both positive", got.Liveness, got.StableAfter)
+			}
+			if again := got.WithDefaults(); again != got {
+				t.Fatalf("WithDefaults is not idempotent: %+v then %+v", got, again)
+			}
+		})
+	}
+}
+
+func TestMinLiveness(t *testing.T) {
+	cases := []struct {
+		gas  uint64
+		cpu  float64
+		want time.Duration
+	}{
+		{0, 0.01, 0},
+		{6_000_000_000, 0, 10 * time.Minute},
+		{100_000_000, 0.01, 1000 * time.Second},
+		{100_000_000, 0.5, 20 * time.Second},
+		{100_000_000, 1, 10 * time.Second},
+	}
+	for _, c := range cases {
+		if got := minLiveness(c.gas, c.cpu); got != c.want {
+			t.Errorf("minLiveness(%d, %v) = %v, want %v", c.gas, c.cpu, got, c.want)
+		}
+	}
+}
+
+func TestPolicyNextLivenessKill(t *testing.T) {
+	p := Policy{}
+	d := p.WithDefaults()
+	killed := RunEnd{Exit: workerproc.Exit{Code: -1, Signal: syscall.SIGKILL}, Ran: d.StableAfter + time.Second, LivenessKilled: true}
+
+	t.Run("crash loop after CrashLoopLimit kills", func(t *testing.T) {
+		b := Backoff{}
+		for i := 1; i <= 4; i++ {
+			action, _, next := p.Next(b, killed)
+			if action != ActionRestart || next.Failures != i {
+				t.Fatalf("kill %d: action = %v, Failures = %d, want ActionRestart and %d", i, action, next.Failures, i)
+			}
+			b = next
+		}
+		if action, _, _ := p.Next(b, killed); action != ActionCrashLoop {
+			t.Fatalf("kill 5: action = %v, want ActionCrashLoop", action)
+		}
+	})
+
+	t.Run("without LivenessKilled the long run resets", func(t *testing.T) {
+		end := killed
+		end.LivenessKilled = false
+		b := Backoff{}
+		for i := 0; i < 8; i++ {
+			action, _, next := p.Next(b, end)
+			if action != ActionRestart || next.Failures != 1 {
+				t.Fatalf("run %d: action = %v, Failures = %d, want ActionRestart and 1", i, action, next.Failures)
+			}
+			b = next
+		}
+	})
+
+	t.Run("Progressed still resets", func(t *testing.T) {
+		end := killed
+		end.Progressed = true
+		_, _, next := p.Next(Backoff{Failures: 3}, end)
+		if next.Failures != 1 {
+			t.Fatalf("Failures = %d, want 1", next.Failures)
+		}
+	})
 }
 
 func exitEnd(code int) RunEnd { return RunEnd{Exit: workerproc.Exit{Code: code}} }
@@ -90,7 +186,7 @@ func TestPolicyNextDelayCaps(t *testing.T) {
 // adds; see TestPolicyNextProgressResetThenCounts for a counted exit's
 // result (Failures == 1) after the same reset.
 func TestPolicyNextProgressResets(t *testing.T) {
-	p := Policy{StableAfter: 10 * time.Minute}
+	p := Policy{StableAfter: 10 * time.Minute, Liveness: 5 * time.Minute}
 	b := Backoff{Failures: 3, Delay: 32 * time.Second}
 
 	t.Run("Progressed", func(t *testing.T) {
@@ -129,7 +225,7 @@ func TestPolicyNextProgressResets(t *testing.T) {
 // 1) after a progress reset still adds the counted-failure +1, landing
 // at Failures == 1, not 0.
 func TestPolicyNextProgressResetThenCounts(t *testing.T) {
-	p := Policy{StableAfter: 10 * time.Minute}
+	p := Policy{StableAfter: 10 * time.Minute, Liveness: 5 * time.Minute}
 	b := Backoff{Failures: 3, Delay: 32 * time.Second}
 	end := RunEnd{Exit: workerproc.Exit{Code: 1}, Progressed: true}
 

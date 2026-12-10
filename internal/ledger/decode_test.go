@@ -128,7 +128,7 @@ func TestDecodeAssignedInputVectors(t *testing.T) {
 	inputs := make([]codec.Input, len(leaves))
 	var sends []*nom.AccountBlock
 	for i, leaf := range leaves {
-		in, err := codec.DecodeInput(leaf, codec.Phase1RuntimeConfig)
+		in, err := codec.DecodeInput(leaf, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("leaf %d: decode: %v", i, err)
 		}
@@ -147,14 +147,14 @@ func TestDecodeAssignedInputVectors(t *testing.T) {
 		if !served(in) {
 			continue
 		}
-		got, err := DecodeAssignedInput(1, dm, 100+uint64(i), in.SourceAccountBlockHash, codec.Phase1RuntimeConfig, nil)
+		got, err := DecodeAssignedInput(1, dm, 100+uint64(i), in.SourceAccountBlockHash, codec.Phase1RuntimeConfig(), nil)
 		if err != nil {
 			t.Fatalf("leaf %d: %v", i, err)
 		}
 		if !reflect.DeepEqual(got.Payload, leaves[i]) {
 			t.Fatalf("leaf %d: payload %x, want %x", i, got.Payload, leaves[i])
 		}
-		want := domain.InputContext{
+		want := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(),
 			GlobalInputIndex: 100 + uint64(i),
 			MomentumHeight:   7,
 			MomentumTime:     dm.Momentum.TimestampUnix,
@@ -169,6 +169,8 @@ func TestDecodeAssignedInputVectors(t *testing.T) {
 }
 
 func TestDecodeAssignedInputContext(t *testing.T) {
+	cfg := codec.Phase1RuntimeConfig()
+	cfg.MaxCallPayload = 8193
 	znn := codec.AssetIDFromZTS(types.ZnnTokenStandard)
 	seven := codec.U256{}
 	seven[31] = 7
@@ -186,12 +188,15 @@ func TestDecodeAssignedInputContext(t *testing.T) {
 	}
 	dm := newMomentum(7, types.Hash{}, sends)
 	for i, in := range ins {
-		got, err := DecodeAssignedInput(1, dm, uint64(i), in.SourceAccountBlockHash, codec.Phase1RuntimeConfig, nil)
+		got, err := DecodeAssignedInput(1, dm, uint64(i), in.SourceAccountBlockHash, cfg, nil)
 		if err != nil {
 			t.Fatalf("input %d: %v", i, err)
 		}
 		if got.Ctx.InputKind != wantKind[i] {
 			t.Fatalf("input %d: kind %d, want %d", i, got.Ctx.InputKind, wantKind[i])
+		}
+		if got.Ctx.RuntimeConfig != cfg {
+			t.Fatalf("input %d: RuntimeConfig %+v, want %+v", i, got.Ctx.RuntimeConfig, cfg)
 		}
 		if got.Ctx.UsedPlasma != uint64(21000+i) {
 			t.Fatalf("input %d: UsedPlasma %d, want %d", i, got.Ctx.UsedPlasma, 21000+i)
@@ -220,13 +225,13 @@ func TestDecodeAssignedInputZeroValueCallL2(t *testing.T) {
 		Data:          pack(t, definition.SettlementCallL2MethodName, uint32(1), target, uint64(9), []byte("p")),
 	}
 	dm := newMomentum(3, types.Hash{}, []*nom.AccountBlock{b})
-	got, err := DecodeAssignedInput(1, dm, 0, b.Hash, codec.Phase1RuntimeConfig, nil)
+	got, err := DecodeAssignedInput(1, dm, 0, b.Hash, codec.Phase1RuntimeConfig(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want, err := codec.Input{SourceAccountBlockHash: b.Hash, Args: codec.CallL2Args{
 		TargetContract: target, PlasmaLimit: 9, DepositAsset: codec.AssetID{}, DepositAmount: codec.U256{}, Payload: []byte("p"),
-	}}.Encode(codec.Phase1RuntimeConfig)
+	}}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +291,7 @@ func TestDecodeAssignedInputFaults(t *testing.T) {
 			b := mk(nil)
 			b.Amount = big.NewInt(1)
 			dm := tc.build(b)
-			got, err := DecodeAssignedInput(1, dm, 5, b.Hash, codec.Phase1RuntimeConfig, nil)
+			got, err := DecodeAssignedInput(1, dm, 5, b.Hash, codec.Phase1RuntimeConfig(), nil)
 			if !errors.Is(err, ErrAssignmentFault) {
 				t.Fatalf("err = %v, want ErrAssignmentFault", err)
 			}
@@ -375,7 +380,7 @@ func TestDecodeAssignedInputChunked(t *testing.T) {
 	if len(fx.chunks) != 3 {
 		t.Fatalf("fixture has %d chunks, want 3", len(fx.chunks))
 	}
-	in, err := fx.decode(codec.Phase1RuntimeConfig, fx.f, fx.sources())
+	in, err := fx.decode(codec.Phase1RuntimeConfig(), fx.f, fx.sources())
 	if err != nil {
 		t.Fatalf("DecodeAssignedInput: %v", err)
 	}
@@ -383,7 +388,12 @@ func TestDecodeAssignedInputChunked(t *testing.T) {
 		ChunkedInputRecordKey: definition.ChunkedInputRecordKey{PayloadHash: fx.payloadHash},
 		TargetContract:        fx.target, PlasmaLimit: fx.plasma, TotalSize: uint64(len(payload)),
 	}
-	if want := rec.InputEncoding(fx.f.Hash); !reflect.DeepEqual(in.Payload, want) {
+	var chunkHashes []byte
+	for lo := 0; lo < len(payload); lo += constants.MaxChunkData {
+		h := types.NewHash(payload[lo:min(lo+constants.MaxChunkData, len(payload))])
+		chunkHashes = append(chunkHashes, h[:]...)
+	}
+	if want := rec.InputEncoding(fx.f.Hash, types.NewHash(chunkHashes)); !reflect.DeepEqual(in.Payload, want) {
 		t.Fatalf("Payload = %x, want %x", in.Payload, want)
 	}
 	if !reflect.DeepEqual(in.Ctx.SourceData, payload) {
@@ -411,7 +421,7 @@ func TestDecodeAssignedInputChunkedOneChunk(t *testing.T) {
 	if len(fx.chunks) != 1 {
 		t.Fatalf("fixture has %d chunks, want 1", len(fx.chunks))
 	}
-	in, err := fx.decode(codec.Phase1RuntimeConfig, fx.f, fx.sources())
+	in, err := fx.decode(codec.Phase1RuntimeConfig(), fx.f, fx.sources())
 	if err != nil {
 		t.Fatalf("DecodeAssignedInput: %v", err)
 	}
@@ -535,7 +545,7 @@ func TestDecodeAssignedInputChunkedFaults(t *testing.T) {
 			return src
 		}},
 		{"total size above max_chunked_payload", "exceeds max_chunked_payload", func() *codec.RuntimeConfig {
-			c := codec.Phase1RuntimeConfig
+			c := codec.Phase1RuntimeConfig()
 			c.MaxChunkedPayload = uint32(len(payload) - 1)
 			return &c
 		}(), func(src []*nom.AccountBlock, f *nom.AccountBlock) []*nom.AccountBlock { return src }},
@@ -544,7 +554,7 @@ func TestDecodeAssignedInputChunkedFaults(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			f := cloneBlock(fx.f)
 			src := row.edit(fx.sources(), f)
-			cfg := codec.Phase1RuntimeConfig
+			cfg := codec.Phase1RuntimeConfig()
 			if row.cfg != nil {
 				cfg = *row.cfg
 			}
@@ -575,7 +585,7 @@ func TestDecodeAssignedInputChunkedTotalSizeSizesNoAllocation(t *testing.T) {
 			s := startSend(t, 1, testHash(0x33), 1, hash, total, 1)
 			c := chunkSend(t, 0, 1, hash, 0, data)
 			f := chunkedUserSend(0xC0, pack(t, definition.SettlementChunkedInputFinalizeMethodName, uint32(1), hash), 0)
-			cfg := codec.Phase1RuntimeConfig
+			cfg := codec.Phase1RuntimeConfig()
 			cfg.MaxChunkedPayload = ^uint32(0)
 			dm := newMomentum(9, momHash(8), []*nom.AccountBlock{f})
 

@@ -77,6 +77,7 @@ type bundleRecordRaw struct {
 	InputHex           string   `json:"input_hex"`
 	ExecutionResultHex string   `json:"execution_result_hex"`
 	ObservedKeys       []string `json:"observed_keys"`
+	WitnessForms       []int    `json:"witness_forms"`
 	ChunkDataHex       string   `json:"chunk_data_hex"`
 }
 
@@ -245,13 +246,13 @@ func encodeResultUnchecked(t *testing.T, e ExecutionResult) []byte {
 	w.hash(e.PostStateRoot)
 	w.u32(uint32(len(e.StateDiff)))
 	for _, s := range e.StateDiff {
-		if err := encodeStateDiffEntry(w, s, Phase1RuntimeConfig); err != nil {
+		if err := encodeStateDiffEntry(w, s, Phase1RuntimeConfig()); err != nil {
 			t.Fatalf("encode state diff entry: %v", err)
 		}
 	}
 	w.u32(uint32(len(e.Events)))
 	for _, ev := range e.Events {
-		if err := encodeEventBody(w, ev, Phase1RuntimeConfig); err != nil {
+		if err := encodeEventBody(w, ev, Phase1RuntimeConfig()); err != nil {
 			t.Fatalf("encode event: %v", err)
 		}
 	}
@@ -274,11 +275,11 @@ func testResultAccept(t *testing.T, vec vectorRaw) {
 		t.Fatalf("vector %s: expect field is %q, want accept", vec.ID, vec.Expect)
 	}
 	encoded := mustHexBytes(t, vec.EncodedHex)
-	r, err := DecodeExecutionResult(encoded, Phase1RuntimeConfig)
+	r, err := DecodeExecutionResult(encoded, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	got, err := r.Encode(Phase1RuntimeConfig)
+	got, err := r.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
@@ -309,7 +310,7 @@ func testResultReject(t *testing.T, vec, base vectorRaw) {
 		t.Fatalf("vector %s: expect field is %q, want reject", vec.ID, vec.Expect)
 	}
 	baseBytes := mustHexBytes(t, base.EncodedHex)
-	b, err := DecodeExecutionResult(baseBytes, Phase1RuntimeConfig)
+	b, err := DecodeExecutionResult(baseBytes, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("decode %s: %v", base.ID, err)
 	}
@@ -358,7 +359,7 @@ func testResultReject(t *testing.T, vec, base vectorRaw) {
 		if sentinel == nil {
 			t.Fatalf("%s: unmapped reject_reason %q", rej.Case, rej.RejectReason)
 		}
-		if _, err := DecodeExecutionResult(want, Phase1RuntimeConfig); !errors.Is(err, sentinel) {
+		if _, err := DecodeExecutionResult(want, Phase1RuntimeConfig()); !errors.Is(err, sentinel) {
 			t.Fatalf("%s: got %v, want %v", rej.Case, err, sentinel)
 		}
 	}
@@ -372,11 +373,11 @@ func testResultOutboxAccept(t *testing.T, vec vectorRaw) {
 		t.Fatalf("vector %s: expect field is %q, want accept", vec.ID, vec.Expect)
 	}
 	encoded := mustHexBytes(t, vec.EncodedHex)
-	r, err := DecodeExecutionResult(encoded, Phase1RuntimeConfig)
+	r, err := DecodeExecutionResult(encoded, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	got, err := r.Encode(Phase1RuntimeConfig)
+	got, err := r.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
@@ -414,7 +415,7 @@ func testResultOutboxReject(t *testing.T, vec, base vectorRaw) {
 	if sentinel != ErrLimitExceeded {
 		t.Fatalf("vector %s: reject_reason %q maps to %v, want ErrLimitExceeded", vec.ID, vec.RejectReason, sentinel)
 	}
-	b, err := DecodeExecutionResult(mustHexBytes(t, base.EncodedHex), Phase1RuntimeConfig)
+	b, err := DecodeExecutionResult(mustHexBytes(t, base.EncodedHex), Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("decode %s: %v", base.ID, err)
 	}
@@ -432,7 +433,7 @@ func testResultOutboxReject(t *testing.T, vec, base vectorRaw) {
 	if got := mustHexBytes(t, vec.EncodedHex); !bytes.Equal(got, want) {
 		t.Fatalf("encoded_hex is not %s with one more contract message:\n got  %x\n want %x", base.ID, got, want)
 	}
-	if _, err := DecodeExecutionResult(want, Phase1RuntimeConfig); !errors.Is(err, sentinel) {
+	if _, err := DecodeExecutionResult(want, Phase1RuntimeConfig()); !errors.Is(err, sentinel) {
 		t.Fatalf("got %v, want %v", err, sentinel)
 	}
 }
@@ -473,14 +474,10 @@ var merkleRejectCases = []string{
 	"empty_set_root",
 }
 
-// testMerkleReject checks CV-MERKLE-1: each rejected proof is built
-// from CV-INPUTROOT-1 with exactly its named defect, and
-// VerifyMerkleProof fails with its reject_reason.
-func testMerkleReject(t *testing.T, vec, base vectorRaw) {
+// merkleRejectWant returns the root, element and proof that case c of
+// CV-MERKLE-1 must carry, derived from base, the CV-INPUTROOT-1 vector.
+func merkleRejectWant(t *testing.T, base vectorRaw, c string) (root string, element, proof []byte) {
 	t.Helper()
-	if vec.Expect != "reject" {
-		t.Fatalf("vector %s: expect field is %q, want reject", vec.ID, vec.Expect)
-	}
 	if len(base.Inputs) < 2 || len(base.ProofsHex) < 2 {
 		t.Fatalf("%s: want at least 2 inputs and proofs", base.ID)
 	}
@@ -489,21 +486,56 @@ func testMerkleReject(t *testing.T, vec, base vectorRaw) {
 	p := mustHexBytes(t, base.ProofsHex[0])
 	e1 := mustHexBytes(t, base.Inputs[1].EncodedHex)
 	p1 := mustHexBytes(t, base.ProofsHex[1])
-	root := hashOf(mustHexBytes(t, rootHex))
 
 	withSide2 := func(proof []byte) []byte {
 		out := append([]byte{}, proof...)
 		out[4] = 0x02
 		return out
 	}
-	d := binary.BigEndian.AppendUint32(nil, MaxMerkleProofDepth+1)
-	sibling := fillHash(0x33)
-	for i := 0; i < MaxMerkleProofDepth+1; i++ {
-		d = append(append(d, 0x01), sibling[:]...)
-	}
-	rd := refFold(t, refLeafHash(e), d)
-	leaf := refLeafHash(e)
 
+	root = rootHex
+	switch c {
+	case "side_2":
+		if p[4] != 0x01 {
+			t.Fatalf("%s: step 0 side is %d, want 1 (a right sibling)", c, p[4])
+		}
+		return root, e, withSide2(p)
+	case "side_2_from_left":
+		if p1[4] != 0x00 {
+			t.Fatalf("%s: step 0 side is %d, want 0 (a left sibling)", c, p1[4])
+		}
+		return root, e1, withSide2(p1)
+	case "step_count_above_depth":
+		d := binary.BigEndian.AppendUint32(nil, MaxMerkleProofDepth+1)
+		sibling := fillHash(0x33)
+		for i := 0; i < MaxMerkleProofDepth+1; i++ {
+			d = append(append(d, 0x01), sibling[:]...)
+		}
+		rd := refFold(t, refLeafHash(e), d)
+		return hex.EncodeToString(rd[:]), e, d
+	case "trailing_byte":
+		return root, e, append(append([]byte{}, p...), 0x00)
+	case "leaf_hash_as_element":
+		leaf := refLeafHash(e)
+		if refFold(t, leaf, p) != hashOf(mustHexBytes(t, rootHex)) {
+			t.Fatalf("%s: the leaf hash does not fold to the root over the first proof", c)
+		}
+		return root, leaf[:], p
+	case "empty_set_root":
+		return hex.EncodeToString(make([]byte, 32)), e, p
+	}
+	t.Fatalf("unknown CV-MERKLE-1 case %q", c)
+	return
+}
+
+// testMerkleReject checks CV-MERKLE-1: each rejected proof is built
+// from CV-INPUTROOT-1 with exactly its named defect, and
+// VerifyMerkleProof fails with its reject_reason.
+func testMerkleReject(t *testing.T, vec, base vectorRaw) {
+	t.Helper()
+	if vec.Expect != "reject" {
+		t.Fatalf("vector %s: expect field is %q, want reject", vec.ID, vec.Expect)
+	}
 	if len(vec.Rejected) != len(merkleRejectCases) {
 		t.Fatalf("%s: %d rejected entries, want %d", vec.ID, len(vec.Rejected), len(merkleRejectCases))
 	}
@@ -511,34 +543,7 @@ func testMerkleReject(t *testing.T, vec, base vectorRaw) {
 		if rej.Case != merkleRejectCases[i] {
 			t.Fatalf("rejected[%d]: case %q, want %q", i, rej.Case, merkleRejectCases[i])
 		}
-		var wantRoot string
-		var wantElement, wantProof []byte
-		wantRoot = rootHex
-		switch rej.Case {
-		case "side_2":
-			if p[4] != 0x01 {
-				t.Fatalf("%s: step 0 side is %d, want 1 (a right sibling)", rej.Case, p[4])
-			}
-			wantElement, wantProof = e, withSide2(p)
-		case "side_2_from_left":
-			if p1[4] != 0x00 {
-				t.Fatalf("%s: step 0 side is %d, want 0 (a left sibling)", rej.Case, p1[4])
-			}
-			wantElement, wantProof = e1, withSide2(p1)
-		case "step_count_above_depth":
-			wantRoot = hex.EncodeToString(rd[:])
-			wantElement, wantProof = e, d
-		case "trailing_byte":
-			wantElement, wantProof = e, append(append([]byte{}, p...), 0x00)
-		case "leaf_hash_as_element":
-			if refFold(t, leaf, p) != root {
-				t.Fatalf("%s: the leaf hash does not fold to the root over the first proof", rej.Case)
-			}
-			wantElement, wantProof = leaf[:], p
-		case "empty_set_root":
-			wantRoot = hex.EncodeToString(make([]byte, 32))
-			wantElement, wantProof = e, p
-		}
+		wantRoot, wantElement, wantProof := merkleRejectWant(t, base, rej.Case)
 		if rej.Root != wantRoot {
 			t.Fatalf("%s: root %s, want %s", rej.Case, rej.Root, wantRoot)
 		}
@@ -564,11 +569,11 @@ func testInputRoot(t *testing.T, vec vectorRaw) {
 	elements := make([][]byte, len(vec.Inputs))
 	for i, iv := range vec.Inputs {
 		encoded := mustHexBytes(t, iv.EncodedHex)
-		in, err := DecodeInput(encoded, Phase1RuntimeConfig)
+		in, err := DecodeInput(encoded, Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("input %d (%s): Decode: %v", i, iv.Kind, err)
 		}
-		gotEncoded, err := in.Encode(Phase1RuntimeConfig)
+		gotEncoded, err := in.Encode(Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("input %d (%s): Encode: %v", i, iv.Kind, err)
 		}
@@ -691,7 +696,7 @@ func testBundle(t *testing.T, vec vectorRaw) {
 		t.Fatalf("expected 2 records, got %d", len(vec.Records))
 	}
 
-	rec1ER, err := DecodeExecutionResult(mustHexBytes(t, vec.Records[0].ExecutionResultHex), Phase1RuntimeConfig)
+	rec1ER, err := DecodeExecutionResult(mustHexBytes(t, vec.Records[0].ExecutionResultHex), Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("record 1: DecodeExecutionResult: %v", err)
 	}
@@ -700,17 +705,32 @@ func testBundle(t *testing.T, vec vectorRaw) {
 	}
 
 	bundleBytes := mustHexBytes(t, vec.BundleHex)
-	bundleRecords, err := DecodeBundle(bundleBytes, Phase1RuntimeConfig)
+	bundleRecords, err := DecodeBundle(bundleBytes, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
 	if len(bundleRecords) != 2 {
 		t.Fatalf("expected 2 bundle records, got %d", len(bundleRecords))
 	}
+	for i, r := range vec.Records {
+		got := bundleRecords[i]
+		if got.GlobalInputIndex != r.GlobalInputIndex {
+			t.Fatalf("bundle record %d: global_input_index %d, want %d", i, got.GlobalInputIndex, r.GlobalInputIndex)
+		}
+		if hex.EncodeToString(got.InputData) != r.InputHex {
+			t.Fatalf("bundle record %d: input_hex does not match bundle_hex", i)
+		}
+		if hex.EncodeToString(got.ExecutionResult) != r.ExecutionResultHex {
+			t.Fatalf("bundle record %d: execution_result_hex does not match bundle_hex", i)
+		}
+		if got.ChunkData != nil {
+			t.Fatalf("bundle record %d: ChunkData = %x, want nil", i, got.ChunkData)
+		}
+	}
 
 	// Step 2: for every record-1 observed key, prove against the base leaf set and compare
 	// to the corresponding WitnessEntry.Proof decoded from bundle_hex.
-	checkWitnesses(t, "record 1", vec.Records[0].ObservedKeys, bundleRecords[0].Witnesses,
+	checkWitnesses(t, "record 1", vec.Records[0].ObservedKeys, vec.Records[0].WitnessForms, bundleRecords[0].Witnesses,
 		basePaths, baseValues, rec1ER.PreStateRoot, vec.PreStateLeaves)
 
 	// Step 3: replay record 1's decoded StateDiff onto the base leaf set to produce record
@@ -725,7 +745,7 @@ func testBundle(t *testing.T, vec vectorRaw) {
 		t.Fatalf("record 1 PostStateRoot mismatch: got %x, want %x", rec1ER.PostStateRoot, rec2Root)
 	}
 
-	rec2ER, err := DecodeExecutionResult(mustHexBytes(t, vec.Records[1].ExecutionResultHex), Phase1RuntimeConfig)
+	rec2ER, err := DecodeExecutionResult(mustHexBytes(t, vec.Records[1].ExecutionResultHex), Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("record 2: DecodeExecutionResult: %v", err)
 	}
@@ -735,7 +755,7 @@ func testBundle(t *testing.T, vec vectorRaw) {
 
 	// Step 4: repeat step 2 for record 2 against record 2's derived leaf set.
 	rec2Leaves := leavesMapFromSlices(rec2Paths, rec2Values)
-	checkWitnesses(t, "record 2", vec.Records[1].ObservedKeys, bundleRecords[1].Witnesses,
+	checkWitnesses(t, "record 2", vec.Records[1].ObservedKeys, vec.Records[1].WitnessForms, bundleRecords[1].Witnesses,
 		rec2Paths, rec2Values, rec2ER.PreStateRoot, rec2Leaves)
 
 	// Step 5: replay record 2's StateDiff onto record 2's leaf set and assert the root
@@ -752,7 +772,7 @@ func testBundle(t *testing.T, vec vectorRaw) {
 	// Step 6: DecodeBundle round-trips byte-for-byte, and
 	// crypto.Hash(bundle_hex), recomputed inline, equals
 	// expected_da_hash.
-	rebuilt, err := EncodeBundle(bundleRecords, Phase1RuntimeConfig)
+	rebuilt, err := EncodeBundle(bundleRecords, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("EncodeBundle: %v", err)
 	}
@@ -793,7 +813,7 @@ func testBundle2(t *testing.T, vec vectorRaw) {
 	}
 
 	bundleBytes := mustHexBytes(t, vec.BundleHex)
-	got, err := EncodeBundle(records, Phase1RuntimeConfig)
+	got, err := EncodeBundle(records, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("EncodeBundle: %v", err)
 	}
@@ -801,7 +821,7 @@ func testBundle2(t *testing.T, vec vectorRaw) {
 		t.Fatalf("EncodeBundle mismatch:\n got  %x\n want %x", got, bundleBytes)
 	}
 
-	decoded, err := DecodeBundle(bundleBytes, Phase1RuntimeConfig)
+	decoded, err := DecodeBundle(bundleBytes, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -920,13 +940,18 @@ func replayStateDiff(paths []trie.Path, values [][]byte, diff []StateDiffEntry) 
 // checkWitnesses proves every observed key in order against the given leaf set (the same
 // call Store.Prove makes), asserting the proof matches the corresponding WitnessEntry decoded
 // from the bundle and that presence matches membership in presentLeaves. For an absent key,
-// it additionally asserts VerifyAbsenceByPath accepts the proof against preStateRoot.
-func checkWitnesses(t *testing.T, label string, observedKeys []string, witnesses []WitnessEntry,
+// it additionally asserts VerifyAbsenceByPath accepts the proof against preStateRoot. Each
+// entry's form must equal the record's witness_forms, form 0 exactly for an absent key, and
+// the entry must carry the value (form 1) or the value's length and hash (form 2).
+func checkWitnesses(t *testing.T, label string, observedKeys []string, forms []int, witnesses []WitnessEntry,
 	paths []trie.Path, values [][]byte, preStateRoot types.Hash, presentLeaves map[string]string) {
 	t.Helper()
 
 	if len(observedKeys) != len(witnesses) {
 		t.Fatalf("%s: observed_keys has %d entries, witnesses has %d", label, len(observedKeys), len(witnesses))
+	}
+	if len(forms) != len(witnesses) {
+		t.Fatalf("%s: witness_forms has %d entries, witnesses has %d", label, len(forms), len(witnesses))
 	}
 
 	for i, keyHex := range observedKeys {
@@ -949,12 +974,25 @@ func checkWitnesses(t *testing.T, label string, observedKeys []string, witnesses
 		if present != wantPresent {
 			t.Fatalf("%s: witness %d present = %v, want %v", label, i, present, wantPresent)
 		}
-		if present {
-			if !bytes.Equal(witnesses[i].Value, value) {
-				t.Fatalf("%s: witness %d value mismatch: got %x, want %x", label, i, witnesses[i].Value, value)
+		if int(witnesses[i].Form) != forms[i] {
+			t.Fatalf("%s: witness %d form = %d, want %d", label, i, witnesses[i].Form, forms[i])
+		}
+		w := witnesses[i]
+		switch {
+		case !present:
+			if w.Form != WitnessAbsent || w.Value != nil || w.ValueLen != 0 || w.ValueHash != (types.Hash{}) {
+				t.Fatalf("%s: witness %d is absent but carries form %d, value %x, length %d", label, i, w.Form, w.Value, w.ValueLen)
 			}
-		} else if witnesses[i].Value != nil {
-			t.Fatalf("%s: witness %d value = %x, want nil (absent)", label, i, witnesses[i].Value)
+		case w.Form == WitnessValue:
+			if !bytes.Equal(w.Value, value) || w.Value == nil {
+				t.Fatalf("%s: witness %d value mismatch: got %x, want %x", label, i, w.Value, value)
+			}
+		case w.Form == WitnessLengthAndHash:
+			if w.Value != nil || w.ValueLen != uint32(len(value)) || w.ValueHash != types.NewHash(value) {
+				t.Fatalf("%s: witness %d length and hash mismatch: got %d, %x, value %x", label, i, w.ValueLen, w.ValueHash, w.Value)
+			}
+		default:
+			t.Fatalf("%s: witness %d of a present key has form %d", label, i, w.Form)
 		}
 
 		if !present {

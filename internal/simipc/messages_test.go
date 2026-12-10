@@ -19,9 +19,9 @@ func u256(b byte) codec.U256 { return codec.U256{31: b} }
 
 func gatewayMessages() []Message {
 	return []Message{
-		Config{DomainID: 7, MemoryLimit: 0, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig},
-		Config{DomainID: 7, MemoryLimit: MinMemoryLimit, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig},
-		Config{DomainID: 7, MemoryLimit: MaxMemoryLimit, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig},
+		Config{DomainID: 7, MemoryLimit: 0, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig()},
+		Config{DomainID: 7, MemoryLimit: MinMemoryLimit, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig()},
+		Config{DomainID: 7, MemoryLimit: MaxMemoryLimit, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig()},
 		Simulate{GlobalInputIndex: 5, MomentumHeight: 11, MomentumTime: 22, MomentumHash: types.Hash{4, 5, 6}, L1Sender: types.Address{1, 2, 3}, InputData: []byte{0, 1, 2}},
 		Simulate{InputData: bytes.Repeat([]byte{9}, MaxInputData)},
 		Value{Present: true, Value: make([]byte, constants.MaxRuntimeValueCeiling)},
@@ -117,7 +117,7 @@ func TestSimulateWireLayout(t *testing.T) {
 func TestDecodeRejects(t *testing.T) {
 	name := []byte("net")
 	cfg := func(limit uint64, nameLen uint16, n []byte) []byte {
-		return cat(be32(1), be64(limit), be16(nameLen), n, codec.Phase1RuntimeConfig.Encode())
+		return cat(be32(1), be64(limit), be16(nameLen), n, codec.Phase1RuntimeConfig().Encode())
 	}
 	sim := func(dataLen uint32, data []byte) []byte {
 		return cat(be64(1), be64(2), be64(3), make([]byte, 32), make([]byte, 20), be32(dataLen), data)
@@ -138,11 +138,11 @@ func TestDecodeRejects(t *testing.T) {
 		{"config name too long", true, TypeConfig, cfg(0, MaxNetworkName+1, bytes.Repeat([]byte("a"), MaxNetworkName+1))},
 		{"config without memory limit", true, TypeConfig, cat(be32(1), be16(3), name)},
 		{"config runtimeConfig out of bounds", true, TypeConfig, cat(be32(1), be64(0), be16(3), name, func() []byte {
-			c := codec.Phase1RuntimeConfig
+			c := codec.Phase1RuntimeConfig()
 			c.MaxCallPayload = 0
 			return c.Encode()
 		}())},
-		{"config runtimeConfig short", true, TypeConfig, cat(be32(1), be64(0), be16(3), name, codec.Phase1RuntimeConfig.Encode()[:39])},
+		{"config runtimeConfig short", true, TypeConfig, cat(be32(1), be64(0), be16(3), name, codec.Phase1RuntimeConfig().Encode()[:39])},
 		{"config trailing", true, TypeConfig, append(cfg(0, 3, name), 0)},
 		{"config short name", true, TypeConfig, cfg(0, 4, name)},
 		{"simulate data empty", true, TypeSimulate, sim(0, nil)},
@@ -240,7 +240,7 @@ func TestWrongDirection(t *testing.T) {
 	if _, err := ReadFromGateway(bytes.NewReader(frame(TypeReady, nil))); !errors.Is(err, ErrMalformed) {
 		t.Errorf("gateway reader, 0xC1: %v", err)
 	}
-	if _, err := ReadFromSimulator(bytes.NewReader(frame(TypeConfig, cat(be32(1), be64(0), be16(1), []byte("a"), codec.Phase1RuntimeConfig.Encode())))); !errors.Is(err, ErrMalformed) {
+	if _, err := ReadFromSimulator(bytes.NewReader(frame(TypeConfig, cat(be32(1), be64(0), be16(1), []byte("a"), codec.Phase1RuntimeConfig().Encode())))); !errors.Is(err, ErrMalformed) {
 		t.Errorf("simulator reader, 0x41: %v", err)
 	}
 	if _, err := ReadFromGateway(bytes.NewReader(frame(0x40, nil))); !errors.Is(err, ErrMalformed) {
@@ -250,10 +250,10 @@ func TestWrongDirection(t *testing.T) {
 
 func TestWriteRefuses(t *testing.T) {
 	refused := []Message{
-		Config{NetworkName: "a", MemoryLimit: MinMemoryLimit - 1, RuntimeConfig: codec.Phase1RuntimeConfig},
-		Config{NetworkName: "a", MemoryLimit: MaxMemoryLimit + 1, RuntimeConfig: codec.Phase1RuntimeConfig},
+		Config{NetworkName: "a", MemoryLimit: MinMemoryLimit - 1, RuntimeConfig: codec.Phase1RuntimeConfig()},
+		Config{NetworkName: "a", MemoryLimit: MaxMemoryLimit + 1, RuntimeConfig: codec.Phase1RuntimeConfig()},
 		Config{},
-		Config{NetworkName: strings.Repeat("a", MaxNetworkName+1), RuntimeConfig: codec.Phase1RuntimeConfig},
+		Config{NetworkName: strings.Repeat("a", MaxNetworkName+1), RuntimeConfig: codec.Phase1RuntimeConfig()},
 		Simulate{},
 		Simulate{InputData: make([]byte, MaxInputData+1)},
 		Value{Present: false, Value: []byte{1}},

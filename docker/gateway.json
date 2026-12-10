@@ -1,5 +1,6 @@
 {
   "znndEndpoint": "http://znnd:35997",
+  "allowPlaintextZnndEndpoint": true,
   "networkName": "devnet",
   "confirmationDepth": 10,
   "storagePath": "/var/lib/gateway",
@@ -12,5 +13,5 @@
       "workerBinary": "/usr/local/bin/worker-wasm"
     }
   ],
-  "simulation": { "maxConcurrent": 1 }
+  "simulation": { "maxConcurrent": 1, "allowUnisolated": true }
 }

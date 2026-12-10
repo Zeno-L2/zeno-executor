@@ -96,6 +96,7 @@ type vectorInput struct {
 	PayloadHex     *string `json:"payload_hex,omitempty"`     // kind 0; "" for an empty payload
 	PayloadHash    string  `json:"payload_hash,omitempty"`    // kind 8
 	TotalSize      *uint64 `json:"total_size,omitempty"`      // kind 8
+	ChunksHash     string  `json:"chunks_hash,omitempty"`     // kind 8
 	ContractID     string  `json:"contract_id,omitempty"`     // kind 7
 	Bytes          *uint64 `json:"bytes,omitempty"`           // kind 7; non-zero
 }
@@ -244,7 +245,7 @@ func spineVectors(t *testing.T) []vectorSpec {
 		Purpose: "pure-return success",
 		Shape:   "call",
 		BatchID: 1,
-		Ctx: domain.InputContext{
+		Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(),
 			GlobalInputIndex: 5,
 			MomentumHeight:   1000,
 			MomentumTime:     1700000000,
@@ -287,7 +288,7 @@ func spineVectors(t *testing.T) []vectorSpec {
 		Purpose: "single-write success with an absent-key observation",
 		Shape:   "call",
 		BatchID: 1,
-		Ctx: domain.InputContext{
+		Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(),
 			GlobalInputIndex: 6,
 			MomentumHeight:   1000,
 			MomentumTime:     1700000000,
@@ -326,7 +327,7 @@ func spineVectors(t *testing.T) []vectorSpec {
 		Purpose: "a failed input carrying a deposit",
 		Shape:   "call",
 		BatchID: 7,
-		Ctx: domain.InputContext{
+		Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(),
 			GlobalInputIndex: 9,
 			MomentumHeight:   1001,
 			MomentumTime:     1700000600,
@@ -382,6 +383,7 @@ func inputView(args codec.InputArgs) *vectorInput {
 			PlasmaLimit:    u64p(a.PlasmaLimit),
 			PayloadHash:    hex.EncodeToString(a.PayloadHash[:]),
 			TotalSize:      u64p(a.TotalSize),
+			ChunksHash:     hex.EncodeToString(a.ChunksHash[:]),
 		}
 	case codec.BuyStorageArgs:
 		return &vectorInput{
@@ -429,7 +431,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 	codeHash := CodeHash(spec.Module)
 	instrumentedCodeHash := CodeHash(instrumented)
 
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: cfg})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("%s: New: %v", spec.ID, err)
 	}
@@ -475,6 +477,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 
 	ctx := spec.Ctx
 	ctx.Caps = spec.WithdrawalCaps
+	ctx.RuntimeConfig = cfg
 	in, err := p.DecodeInput(ctx, canonical)
 	if err != nil {
 		t.Fatalf("%s: DecodeInput: %v", spec.ID, err)
@@ -503,7 +506,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 	var out engine.Outcome
 	haveBlob := false
 	if args.PlasmaLimit >= loadCost {
-		out, err = p.engine.Run(engine.HostContext{State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost)
+		out, err = p.engine.Run(engine.HostContext{MaxReturnData: cfg.MaxReturnData, State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost)
 		if err != nil {
 			t.Fatalf("%s: engine.Run: %v", spec.ID, err)
 		}
@@ -682,7 +685,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 func generateUnsupportedVector(t *testing.T, spec vectorSpec, kind uint8, chainID types.Hash) vectorJSON {
 	t.Helper()
 
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("%s: New: %v", spec.ID, err)
 	}
@@ -781,7 +784,7 @@ func generateUnsupportedVector(t *testing.T, spec vectorSpec, kind uint8, chainI
 func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 	t.Helper()
 
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("%s: New: %v", spec.ID, err)
 	}
@@ -878,7 +881,7 @@ func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 	}
 	acc := store.Accessor()
 
-	canonical, err := codec.Input{SourceAccountBlockHash: spec.SourceAccountBlockHash, Args: spec.Args}.Encode(codec.Phase1RuntimeConfig)
+	canonical, err := codec.Input{SourceAccountBlockHash: spec.SourceAccountBlockHash, Args: spec.Args}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("%s: encode canonical input: %v", spec.ID, err)
 	}
@@ -1019,11 +1022,11 @@ func TestEventsBoundFollowsRuntimeConfig(t *testing.T) {
 	spec.SourceAccountBlockHash = sourceHash(spec.ID)
 
 	spec.WantStatus = codec.StatusSuccess
-	if got := generateVector(t, spec, chainID, codec.Phase1RuntimeConfig).Receipt.EventCount; got != 64 {
+	if got := generateVector(t, spec, chainID, codec.Phase1RuntimeConfig()).Receipt.EventCount; got != 64 {
 		t.Fatalf("EventCount under the Phase 1 bound = %d, want 64", got)
 	}
 
-	cfg := codec.Phase1RuntimeConfig
+	cfg := codec.Phase1RuntimeConfig()
 	cfg.MaxEventsPerExecution = codec.MaxEventsPerExecution - 1
 	spec.WantStatus = codec.StatusRuntimeFault
 	if got := generateVector(t, spec, chainID, cfg).Receipt.EventCount; got != 0 {
@@ -1048,7 +1051,7 @@ func TestAbortBoundFollowsRuntimeConfig(t *testing.T) {
 	}
 	spec.SourceAccountBlockHash = sourceHash(spec.ID)
 
-	raised := codec.Phase1RuntimeConfig
+	raised := codec.Phase1RuntimeConfig()
 	raised.MaxReturnData = codec.MaxReturnData + 1
 	longer := spec
 	longer.Module = buildWasmModule(runModuleSpec([]string{"abort"}, 1, []byte{0x00},
@@ -1056,7 +1059,7 @@ func TestAbortBoundFollowsRuntimeConfig(t *testing.T) {
 	longer.WantStatus = codec.StatusRevert
 	generateVector(t, longer, chainID, raised)
 
-	lowered := codec.Phase1RuntimeConfig
+	lowered := codec.Phase1RuntimeConfig()
 	lowered.MaxReturnData = codec.MaxReturnData - 1
 	spec.WantStatus = codec.StatusResultTooLarge
 	generateVector(t, spec, chainID, lowered)
@@ -1081,7 +1084,7 @@ func TestGenerateVectors(t *testing.T) {
 
 	vectors := make([]vectorJSON, 0, len(specs)+len(deploySpecs)+1)
 	for _, spec := range specs {
-		vectors = append(vectors, generateVector(t, spec, chainID, codec.Phase1RuntimeConfig))
+		vectors = append(vectors, generateVector(t, spec, chainID, codec.Phase1RuntimeConfig()))
 	}
 	for _, spec := range deploySpecs {
 		vectors = append(vectors, generateDeployVector(t, spec))
@@ -1181,7 +1184,7 @@ func assertChainedRoots(t *testing.T, vectors []vectorJSON, pairs [][2]string) {
 // module bytes, is what stops a hand-edited gas_used or receipt_hex being laundered through a
 // regeneration. Stdlib SHA-256, not the protocol's SHA3-256: this is a repository integrity
 // check, not a consensus value.
-const vectorFileDigest = "97e75d96efaa2e9e6e13fa3f5d721b2bd9adf6f23306cab53308cde9fce0c6a6"
+const vectorFileDigest = "6c71282e41279f65fb290fa3858f8af42881e7f751a7b4ddcc8fcee17f60c058"
 
 // TestVectorFileDigest fails loudly if the artifact's bytes changed.
 func TestVectorFileDigest(t *testing.T) {

@@ -109,14 +109,14 @@ func TestOpenChainBootReadFailure(t *testing.T) {
 		}
 	})
 
-	t.Run("a snapshot with a record that does not decode boots unpinned and refuses on the first poll", func(t *testing.T) {
+	t.Run("a snapshot with a record that does not decode boots without a runtimeConfig and refuses on the first poll", func(t *testing.T) {
 		storage, exec, s, _ := snapshottedStorage(t)
 		s.mu.Lock()
 		s.record.RuntimeConfig = make([]byte, 39)
 		s.mu.Unlock()
 		c, log := openTestChain(t, storage, exec, s)
 		if _, ok := c.runtimeConfig(); ok {
-			t.Fatal("the chain pinned a runtimeConfig that does not decode")
+			t.Fatal("the chain holds a runtimeConfig that does not decode")
 		}
 		if err := c.Poll(context.Background()); err != nil {
 			t.Fatalf("Poll: %v", err)
@@ -129,7 +129,7 @@ func TestOpenChainBootReadFailure(t *testing.T) {
 
 func TestOpenChainAdoptsChangedRuntimeConfig(t *testing.T) {
 	storage, exec, s, _ := snapshottedStorage(t)
-	raised := codec.Phase1RuntimeConfig
+	raised := codec.Phase1RuntimeConfig()
 	raised.MaxCallPayload += 1024
 	s.mu.Lock()
 	s.record = &definition.DomainRecord{StfSpecHash: types.Hash{0xA9}, RuntimeConfig: raised.Encode()}
@@ -146,7 +146,7 @@ func TestOpenChainAdoptsChangedRuntimeConfig(t *testing.T) {
 		t.Fatalf("Poll: %v", err)
 	}
 	requireTags(t, c.Head(), 4, 2, 2, StatusOK)
-	if log.count("across a runtimeConfig change") != 0 {
+	if log.count("INCONSISTENT") != 0 {
 		t.Fatalf("the restarted chain refused the config it adopted:\n%s", log.dump())
 	}
 }
@@ -263,7 +263,7 @@ func TestRefusedConfigIsolatesDomain(t *testing.T) {
 	sBad.height = 10
 	sBad.record.RuntimeConfig = make([]byte, 39)
 	bad := newIndexedChain(t, dir, sBad)
-	bad.c.pinned = nil
+	bad.c.current = nil
 
 	sGood := newFakeSettlement()
 	sGood.height = 10
@@ -289,10 +289,8 @@ func TestInconsistentChainStopsAdvancing(t *testing.T) {
 	r.c.now = clk.now
 	requireTags(t, doPoll(t, r), 4, 0, -1, StatusOK)
 
-	changed := codec.Phase1RuntimeConfig
-	changed.MaxEventsPerExecution--
 	s.mu.Lock()
-	s.record = &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: changed.Encode()}
+	s.record = &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: make([]byte, 39)}
 	s.mu.Unlock()
 	clk.t = clk.t.Add(recordInterval)
 	doPoll(t, r)
@@ -302,7 +300,7 @@ func TestInconsistentChainStopsAdvancing(t *testing.T) {
 	s.height = 30
 	s.accept(cs[1], 21)
 	s.mu.Lock()
-	s.record = &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig.Encode()}
+	s.record = &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig().Encode()}
 	s.mu.Unlock()
 	clk.t = clk.t.Add(recordInterval)
 	h := doPoll(t, r)
@@ -354,8 +352,8 @@ func TestCrossDomainLookupsSkipUnreadyDomain(t *testing.T) {
 	}
 }
 
-// A deferred domain holds no pin, so zeno_simulate answers -32002 and
-// no simulator starts under another config.
+// A deferred domain holds no runtimeConfig, so zeno_simulate answers
+// -32002 and no simulator starts under another config.
 func TestSimulateDeferredDomain(t *testing.T) {
 	storage, exec, s, _ := snapshottedStorage(t)
 	setRecordErr(s, errors.New("record boom"))

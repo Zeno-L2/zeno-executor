@@ -41,7 +41,7 @@ func recordFor(tb testing.TB, recordIndex, resultIndex uint64, msgs []codec.Outb
 		Version:          codec.ExecutionResultVersion,
 		GlobalInputIndex: resultIndex,
 		Outbox:           msgs,
-	}.Encode(codec.Phase1RuntimeConfig)
+	}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		tb.Fatalf("encode execution result: %v", err)
 	}
@@ -71,7 +71,7 @@ func deliveryMsg(input uint64, outbox uint32) codec.OutboxMessage {
 // over every outbox leaf.
 func bundleAndRoot(tb testing.TB, records []codec.BundleInputRecord, results ...[]codec.OutboxMessage) ([]byte, types.Hash) {
 	tb.Helper()
-	b, err := codec.EncodeBundle(records, codec.Phase1RuntimeConfig)
+	b, err := codec.EncodeBundle(records, codec.Phase1RuntimeConfig())
 	if err != nil {
 		tb.Fatalf("encode bundle: %v", err)
 	}
@@ -90,7 +90,7 @@ func bundleAndRoot(tb testing.TB, records []codec.BundleInputRecord, results ...
 
 func TestWithdrawalsRootsBatch(t *testing.T) {
 	b, effs := rootsBatch(t)
-	ws, err := Withdrawals(b.Bundle, b.Commitment.OutboxRoot, codec.Phase1RuntimeConfig)
+	ws, err := Withdrawals(b.Bundle, b.Commitment.OutboxRoot)
 	if err != nil {
 		t.Fatalf("Withdrawals: %v", err)
 	}
@@ -121,11 +121,11 @@ func TestWithdrawalsNoKindOne(t *testing.T) {
 		bundle []byte
 		root   types.Hash
 	}{"no outbox": {empty, emptyRoot}, "kind 0 only": {only0, only0Root}} {
-		ws, err := Withdrawals(tc.bundle, tc.root, codec.Phase1RuntimeConfig)
+		ws, err := Withdrawals(tc.bundle, tc.root)
 		if err != nil || ws != nil {
 			t.Errorf("%s: got %v, %v; want nil, nil", name, ws, err)
 		}
-		if _, err := Withdrawals(tc.bundle, hashN(0xEE), codec.Phase1RuntimeConfig); err == nil {
+		if _, err := Withdrawals(tc.bundle, hashN(0xEE)); err == nil {
 			t.Errorf("%s: wrong root accepted", name)
 		}
 	}
@@ -141,7 +141,7 @@ func TestWithdrawalsZeroAmountAndRefund(t *testing.T) {
 	msgs := []codec.OutboxMessage{zero, refund, deliveryMsg(0, 2), withdrawalMsg(0, 3)}
 	bundle, root := bundleAndRoot(t, []codec.BundleInputRecord{recordFor(t, 0, 0, msgs)}, msgs)
 
-	ws, err := Withdrawals(bundle, root, codec.Phase1RuntimeConfig)
+	ws, err := Withdrawals(bundle, root)
 	if err != nil {
 		t.Fatalf("Withdrawals: %v", err)
 	}
@@ -165,14 +165,14 @@ func TestWithdrawalsZeroAmountAndRefund(t *testing.T) {
 
 func TestWithdrawalsRootMismatch(t *testing.T) {
 	b, _ := rootsBatch(t)
-	if _, err := Withdrawals(b.Bundle, hashN(0xEE), codec.Phase1RuntimeConfig); err == nil {
+	if _, err := Withdrawals(b.Bundle, hashN(0xEE)); err == nil {
 		t.Fatal("wrong root accepted")
 	}
 }
 
 func TestWithdrawalsTruncatedBundle(t *testing.T) {
 	b, _ := rootsBatch(t)
-	if _, err := Withdrawals(b.Bundle[:len(b.Bundle)-1], b.Commitment.OutboxRoot, codec.Phase1RuntimeConfig); err == nil {
+	if _, err := Withdrawals(b.Bundle[:len(b.Bundle)-1], b.Commitment.OutboxRoot); err == nil {
 		t.Fatal("truncated bundle accepted")
 	}
 }
@@ -185,7 +185,7 @@ func TestWithdrawalsOrderCheck(t *testing.T) {
 		a := []codec.OutboxMessage{withdrawalMsg(idx[0], 0)}
 		c := []codec.OutboxMessage{withdrawalMsg(idx[1], 0)}
 		bundle, root := bundleAndRoot(t, []codec.BundleInputRecord{recordFor(t, 5, idx[0], a), recordFor(t, 6, idx[1], c)}, a, c)
-		if _, err := Withdrawals(bundle, root, codec.Phase1RuntimeConfig); err == nil {
+		if _, err := Withdrawals(bundle, root); err == nil {
 			t.Errorf("%s: out-of-order results accepted", name)
 		}
 	}
@@ -215,7 +215,7 @@ func bigBundle(tb testing.TB) ([]byte, types.Hash) {
 
 func TestWithdrawalsMaximalBatch(t *testing.T) {
 	bundle, root := bigBundle(t)
-	ws, err := Withdrawals(bundle, root, codec.Phase1RuntimeConfig)
+	ws, err := Withdrawals(bundle, root)
 	if err != nil {
 		t.Fatalf("Withdrawals: %v", err)
 	}

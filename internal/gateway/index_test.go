@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -230,7 +231,6 @@ func TestIndexFirstWriterWins(t *testing.T) {
 	x := openTestIndex(t)
 	H, H2, X := hb(0x51), hb(0x52), hb(0xD1)
 	b0 := nb(0, hb(0xA), hb(0x10))
-	b0.cfg = codec.Phase1RuntimeConfig
 	b0.inputs = []batchInput{synthDeploy(t, 1, H, X)}
 	mustAdd(t, x, b0, true)
 	if err := x.finalize(0); err != nil {
@@ -244,7 +244,6 @@ func TestIndexFirstWriterWins(t *testing.T) {
 	}
 
 	b1 := nb(1, hb(0xB), hb(0x11))
-	b1.cfg = codec.Phase1RuntimeConfig
 	b1.inputs = []batchInput{
 		synthDeploy(t, 2, H, X),
 		synthInput(t, 3, H2, 0, codec.StatusSuccess, types.Hash{}, nil),
@@ -459,6 +458,91 @@ func requireManifestsCoverKeys(t *testing.T, x *Index) {
 	}
 }
 
+func TestIndexSenderBindsInputData(t *testing.T) {
+	f := &fakeSenders{}
+	x, err := openIndex(t.TempDir(), 1, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { x.Close() })
+	h := types.Hash{0x11}
+	a, b := []byte("input a"), []byte("input b")
+	cfg := codec.Phase1RuntimeConfig()
+	ctx := context.Background()
+	key := ikey(pfxSender, h[:])
+	stored := func() []byte {
+		t.Helper()
+		v, err := x.db.Get(key, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	bound := func(in []byte) []byte {
+		w := types.NewHash(in)
+		return append(append([]byte(nil), senderOf(h).Bytes()...), w[:]...)
+	}
+	wantCalls := func(n int) {
+		t.Helper()
+		if got := f.callCount(h); got != n {
+			t.Fatalf("sender source calls = %d, want %d", got, n)
+		}
+	}
+
+	if got, err := x.sender(ctx, 1, h, a, cfg, 0); err != nil || got != senderOf(h) {
+		t.Fatalf("sender = %v, %v; want %v", got, err, senderOf(h))
+	}
+	wantCalls(1)
+	if !bytes.Equal(stored(), bound(a)) {
+		t.Fatalf("stored = %x, want %x", stored(), bound(a))
+	}
+
+	if _, err := x.sender(ctx, 1, h, a, cfg, 0); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls(1)
+
+	f.fail = func(types.Hash) error { return fmt.Errorf("mismatch: %w", errNotDomainInput) }
+	if _, err := x.sender(ctx, 1, h, b, cfg, 0); !errors.Is(err, errNotDomainInput) {
+		t.Fatalf("err = %v, want errNotDomainInput", err)
+	}
+	wantCalls(2)
+	if !bytes.Equal(stored(), bound(a)) {
+		t.Fatalf("stored after a refused bind = %x, want %x", stored(), bound(a))
+	}
+
+	f.fail = nil
+	if got, err := x.sender(ctx, 1, h, b, cfg, 0); err != nil || got != senderOf(h) {
+		t.Fatalf("sender = %v, %v; want %v", got, err, senderOf(h))
+	}
+	wantCalls(3)
+	if !bytes.Equal(f.inputOf(h), b) {
+		t.Fatalf("bound input = %x, want %x", f.inputOf(h), b)
+	}
+	if !bytes.Equal(stored(), bound(b)) {
+		t.Fatalf("stored = %x, want %x", stored(), bound(b))
+	}
+
+	if err := x.db.Put(key, senderOf(h).Bytes(), syncWrite); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := x.sender(ctx, 1, h, a, cfg, 0); err != nil || got != senderOf(h) {
+		t.Fatalf("sender over a bare sender = %v, %v; want %v", got, err, senderOf(h))
+	}
+	wantCalls(4)
+	if !bytes.Equal(stored(), bound(a)) {
+		t.Fatalf("stored = %x, want %x", stored(), bound(a))
+	}
+
+	if err := x.db.Put(key, make([]byte, 21), syncWrite); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.sender(ctx, 1, h, a, cfg, 0); !errors.Is(err, errIndexDamaged) {
+		t.Fatalf("err = %v, want errIndexDamaged", err)
+	}
+	wantCalls(4)
+}
+
 func TestIndexBatchKeys(t *testing.T) {
 	dir, cs := buildA(t)
 	s := newFakeSettlement()
@@ -498,6 +582,9 @@ func TestIndexBatchKeys(t *testing.T) {
 		if g == 2 || g == 6 {
 			pos = 1
 		}
+		if !bytes.Equal(r.senders.inputOf(h), in.InputData) {
+			t.Fatalf("the sender source bound input %d to %x, want its record's %x", g, r.senders.inputOf(h), in.InputData)
+		}
 		if in.BatchID != b || in.SendHash != h || in.Sender != senderOf(h) || string(in.Receipt) != string(leaves[pos]) {
 			t.Fatalf("n/%d = batch %d sender %v, want batch %d sender %v and the sidecar leaf", g, in.BatchID, in.Sender, b, senderOf(h))
 		}
@@ -513,7 +600,7 @@ func TestIndexBatchKeys(t *testing.T) {
 		}
 	}
 
-	ev, err := codec.Event{ContractID: hb(0xC0), InputIndex: 1, EventIndex: 0, Data: []byte("evt")}.Encode(codec.Phase1RuntimeConfig)
+	ev, err := codec.Event{ContractID: hb(0xC0), InputIndex: 1, EventIndex: 0, Data: []byte("evt")}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1461,6 +1548,30 @@ func TestIndexBootDiscards(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"schema 2", "the index schema is 2", func(t *testing.T, k *keepSetup) {
+			x, err := openIndex(k.storage, 1, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := x.db.Put([]byte(keyMetaSchema), be64(2), syncWrite); err != nil {
+				t.Fatal(err)
+			}
+			if err := x.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"schema 3", "the index schema is 3", func(t *testing.T, k *keepSetup) {
+			x, err := openIndex(k.storage, 1, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := x.db.Put([]byte(keyMetaSchema), be64(3), syncWrite); err != nil {
+				t.Fatal(err)
+			}
+			if err := x.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"schema damaged", "value is 7 bytes, not 8", func(t *testing.T, k *keepSetup) {
 			x, err := openIndex(k.storage, 1, nil)
 			if err != nil {
@@ -1508,5 +1619,168 @@ func TestIndexBootDiscards(t *testing.T) {
 				t.Fatalf("the rebuilt cache was discarded again:\n%s", again.dump())
 			}
 		})
+	}
+}
+
+func TestIndexSenderValueLengths(t *testing.T) {
+	f := &fakeSenders{}
+	x, err := openIndex(t.TempDir(), 1, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { x.Close() })
+	h := types.Hash{0x12}
+	in := []byte("input")
+	cfg := codec.Phase1RuntimeConfig()
+	key := ikey(pfxSender, h[:])
+	for _, n := range []int{0, 1, 19, 21, 51, 53, 64} {
+		if err := x.db.Put(key, make([]byte, n), syncWrite); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := x.sender(context.Background(), 1, h, in, cfg, 0); !errors.Is(err, errIndexDamaged) {
+			t.Fatalf("a %d-byte value: err = %v, want errIndexDamaged", n, err)
+		}
+	}
+	if got := f.callCount(h); got != 0 {
+		t.Fatalf("sender source calls = %d, want 0 for a damaged value", got)
+	}
+	w := types.NewHash(in)
+	other := types.NewHash([]byte("other"))
+	good := append(append([]byte(nil), senderOf(h).Bytes()...), w[:]...)
+	if err := x.db.Put(key, good, syncWrite); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.sender(context.Background(), 1, h, in, cfg, 0); err != nil || f.callCount(h) != 0 {
+		t.Fatalf("matching value: err = %v, calls = %d, want none", err, f.callCount(h))
+	}
+	bad := append(append([]byte(nil), senderOf(h).Bytes()...), other[:]...)
+	if err := x.db.Put(key, bad, syncWrite); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.sender(context.Background(), 1, h, in, cfg, 0); err != nil || f.callCount(h) != 1 {
+		t.Fatalf("another input's hash: err = %v, calls = %d, want one bind", err, f.callCount(h))
+	}
+}
+
+// A rebuild that stops after the schema-2 cache was discarded keeps
+// what it indexed and resumes, ending at the index a fresh chain makes.
+func TestIndexRebuildResumesAfterStop(t *testing.T) {
+	k := newKeepSetup(t)
+	x, err := openIndex(k.storage, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := x.db.Put([]byte(keyMetaSchema), be64(2), syncWrite); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.Close(); err != nil {
+		t.Fatal(err)
+	}
+	k.s.hidden[3] = true
+	k.s.next = 3
+	b, blog := k.reopen(t)
+	if blog.count("discarding", "the index schema is 2") != 1 {
+		t.Fatalf("boot lines:\n%s", blog.dump())
+	}
+	doPollChain(t, b)
+	closeChain(t, b)
+	k.s.hidden = map[uint64]bool{}
+	k.s.next = 4
+	c, clog := k.reopen(t)
+	if clog.count("discarding") != 0 {
+		t.Fatalf("the partial rebuild was discarded:\n%s", clog.dump())
+	}
+	requireTags(t, doPollChain(t, c), 4, 3, 2, StatusOK)
+	d, _ := openTestChain(t, t.TempDir(), k.exec, k.s)
+	doPollChain(t, d)
+	cd, dd := indexDump(t, c.cfg.Index), indexDump(t, d.cfg.Index)
+	if len(cd) != len(dd) {
+		t.Fatalf("index sizes differ: %d and %d", len(cd), len(dd))
+	}
+	for key, v := range dd {
+		if cd[key] != v {
+			t.Fatalf("index differs from a fresh chain's at key %q", key)
+		}
+	}
+}
+
+// ctxSenders blocks each call until its context ends, then reports it.
+type ctxSenders struct{ ended chan error }
+
+func (c ctxSenders) Sender(ctx context.Context, _ uint32, _ types.Hash, _ []byte, _ codec.RuntimeConfig, _ uint64) (types.Address, error) {
+	<-ctx.Done()
+	c.ended <- ctx.Err()
+	return types.Address{}, ctx.Err()
+}
+
+// A bind that outlives the index's read timeout has its context ended,
+// so it stops reading instead of running on after the index gave up.
+func TestIndexSenderEndsAnAbandonedBind(t *testing.T) {
+	c := ctxSenders{ended: make(chan error, 1)}
+	x, err := openIndex(t.TempDir(), 1, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { x.Close() })
+	x.timeout = 20 * time.Millisecond
+	_, err = x.sender(context.Background(), 1, types.Hash{0x11}, []byte("input"), codec.Phase1RuntimeConfig(), 0)
+	if !errors.Is(err, errNoAnswer) {
+		t.Fatalf("err = %v, want errNoAnswer", err)
+	}
+	select {
+	case got := <-c.ended:
+		if !errors.Is(got, context.DeadlineExceeded) {
+			t.Fatalf("bind context ended with %v, want DeadlineExceeded", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the abandoned bind's context did not end")
+	}
+}
+
+// A poll binds every input at the confirmed height it reads.
+func TestPollBindsInputsAtTheConfirmedHeight(t *testing.T) {
+	dir, cs := buildA(t)
+	s := newFakeSettlement()
+	s.height = 10
+	acceptAt(s, cs, 100, 0, 1)
+	r := newIndexedChain(t, dir, s)
+	requireTags(t, doPoll(t, r), 4, 1, -1, StatusOK)
+	if got := r.senders.lastConfirmed(); got != 10 {
+		t.Fatalf("sender source confirmed height = %d, want 10", got)
+	}
+}
+
+// cfgSenders records the config each send was bound under.
+type cfgSenders struct {
+	mu  sync.Mutex
+	cfg map[types.Hash]codec.RuntimeConfig
+}
+
+func (f *cfgSenders) Sender(_ context.Context, _ uint32, h types.Hash, _ []byte, cfg codec.RuntimeConfig, _ uint64) (types.Address, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cfg[h] = cfg
+	return types.Address{1}, nil
+}
+
+func TestIndexBindsEachInputUnderItsConfig(t *testing.T) {
+	senders := &cfgSenders{cfg: map[types.Hash]codec.RuntimeConfig{}}
+	x, err := openIndex(t.TempDir(), 1, senders)
+	if err != nil {
+		t.Fatalf("openIndex: %v", err)
+	}
+	t.Cleanup(func() { _ = x.Close() })
+	raised := codec.Phase1RuntimeConfig()
+	raised.MaxCallPayload = 8193
+	H1, H2 := hb(0x51), hb(0x52)
+	in1 := synthInput(t, 1, H1, 0, codec.StatusSuccess, types.Hash{}, nil)
+	in1.cfg = codec.Phase1RuntimeConfig()
+	in2 := synthInput(t, 2, H2, 0, codec.StatusSuccess, types.Hash{}, nil)
+	in2.cfg = raised
+	b := nb(0, hb(0xA), hb(0x10))
+	b.inputs = []batchInput{in1, in2}
+	mustAdd(t, x, b, true)
+	if senders.cfg[H1] != codec.Phase1RuntimeConfig() || senders.cfg[H2] != raised {
+		t.Fatalf("senders were bound under %+v, want Phase 1 then raised", senders.cfg)
 	}
 }

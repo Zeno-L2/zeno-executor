@@ -26,7 +26,8 @@ services:
         mode: 0400
     mem_limit: 1536m
     cpus: 2
-    pids_limit: 256
+    # At least 1024 per worker plus 256 for the supervisor.
+    pids_limit: 1536
     stop_grace_period: 45s
 
   # The gateway runs unprivileged as uid 9999. Its simulators run as

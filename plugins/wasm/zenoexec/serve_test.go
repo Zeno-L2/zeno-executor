@@ -3,10 +3,13 @@ package zenoexec
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -18,11 +21,13 @@ import (
 
 const testPort = 8547
 
+var testToken = strings.Repeat("ab", 32)
+
 var testVersion = VersionInfo{Version: "1.2.3", Revision: "abc", Modified: true}
 
 func newTestHandler(t *testing.T) http.Handler {
 	t.Helper()
-	h, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: childCommand(), Port: testPort, Version: testVersion})
+	h, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: childCommand(), Port: testPort, Token: testToken, Version: testVersion})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
@@ -33,6 +38,7 @@ func newTestHandler(t *testing.T) http.Handler {
 func do(h http.Handler, method, path, contentType, origin, host, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Host = host
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -75,7 +81,7 @@ func TestServeOrigins(t *testing.T) {
 }
 
 func TestServeAllowOrigin(t *testing.T) {
-	h, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: childCommand(), Port: testPort, AllowOrigins: []string{"https://console.example"}})
+	h, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: childCommand(), Port: testPort, Token: testToken, AllowOrigins: []string{"https://console.example"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,11 +113,12 @@ func TestServeLimits(t *testing.T) {
 		t.Fatalf("big body: %d", rec.Code)
 	}
 
-	// An unknown length passes the header check, so the slot is taken
-	// and the body reader refuses the body.
+	// An unknown length passes the header check, and the body reader
+	// refuses the body before any slot is taken.
 	req := httptest.NewRequest("POST", "/v1/run", strings.NewReader(big))
 	req.Host = okHost
 	req.ContentLength = -1
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -140,8 +147,12 @@ func TestServePreflightAndVersion(t *testing.T) {
 	h := newTestHandler(t)
 	rec := do(h, "OPTIONS", "/v1/run", "", "http://localhost:5173", okHost, "")
 	if rec.Code != 204 || rec.Header().Get("Access-Control-Allow-Methods") != "POST, OPTIONS" ||
-		rec.Header().Get("Access-Control-Allow-Headers") != "Content-Type" {
+		rec.Header().Get("Access-Control-Allow-Headers") != "Content-Type, Authorization" {
 		t.Fatalf("preflight: %d %v", rec.Code, rec.Header())
+	}
+	rec = do(h, "OPTIONS", "/v1/version", "", "http://localhost:5173", okHost, "")
+	if rec.Code != 204 || rec.Header().Get("Access-Control-Allow-Headers") != "Authorization" {
+		t.Fatalf("version preflight: %d %v", rec.Code, rec.Header())
 	}
 	if rec := do(h, "OPTIONS", "/v1/run", "", "https://example.com", okHost, ""); rec.Code != 403 {
 		t.Fatalf("foreign preflight: %d", rec.Code)
@@ -154,7 +165,7 @@ func TestServePreflightAndVersion(t *testing.T) {
 
 func TestNewHandlerRejectsBadOrigins(t *testing.T) {
 	for _, o := range []string{"ftp://x", "http://localhost:5173/", "http://", "localhost", "http://u@x", "http://x?q=1"} {
-		if _, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: childCommand(), Port: testPort, AllowOrigins: []string{o}}); err == nil {
+		if _, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: childCommand(), Port: testPort, Token: testToken, AllowOrigins: []string{o}}); err == nil {
 			t.Errorf("NewHandler accepted %q", o)
 		}
 	}
@@ -261,7 +272,7 @@ func TestServeGasBudgetIs200M(t *testing.T) {
 }
 
 func TestServeChildCrashGives500(t *testing.T) {
-	h, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: []string{os.Args[0], "__crash"}, Port: testPort})
+	h, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: []string{os.Args[0], "__crash"}, Port: testPort, Token: testToken})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +284,7 @@ func TestServeChildCrashGives500(t *testing.T) {
 }
 
 func TestNewHandlerRequiresChildCommand(t *testing.T) {
-	if _, err := NewHandler(ServeConfig{Network: "testnet", Port: testPort}); err == nil {
+	if _, err := NewHandler(ServeConfig{Network: "testnet", Port: testPort, Token: testToken}); err == nil {
 		t.Fatal("NewHandler accepted an empty ChildCommand")
 	}
 }
@@ -307,7 +318,7 @@ const hangBody = `{"commands":[{"op":"nope"}]}`
 // newHangHandler returns a handler whose session child sleeps until it is killed.
 func newHangHandler(t *testing.T) http.Handler {
 	t.Helper()
-	h, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: []string{os.Args[0], "__hang"}, Port: testPort})
+	h, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: []string{os.Args[0], "__hang"}, Port: testPort, Token: testToken})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
@@ -405,7 +416,7 @@ func TestServeRemovesRequestTempDir(t *testing.T) {
 	}
 	left("after a success")
 
-	crash, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: []string{os.Args[0], "__crash"}, Port: testPort})
+	crash, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: []string{os.Args[0], "__crash"}, Port: testPort, Token: testToken})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,5 +468,139 @@ func TestStopSessionsRemovesRequestTempDir(t *testing.T) {
 	requireChildExited(t, pid)
 	if rec := do(h, "POST", "/v1/run", "application/json", "", okHost, `{"commands":[{"op":"nope"}]}`); rec.Code != 500 {
 		t.Fatalf("after StopSessions: status = %d, want 500", rec.Code)
+	}
+}
+
+// readFlagBody is a request body that records whether it was read.
+type readFlagBody struct{ read *atomic.Bool }
+
+func (b readFlagBody) Read([]byte) (int, error) {
+	b.read.Store(true)
+	return 0, io.EOF
+}
+
+func TestServeRequiresToken(t *testing.T) {
+	h := newTestHandler(t)
+	wrong := "Bearer " + strings.Repeat("cd", 32)
+	good := "Bearer " + testToken
+	headers := map[string][]string{
+		"none":       nil,
+		"wrong":      {wrong},
+		"bare token": {testToken},
+		"lower case": {"bearer " + testToken},
+		"two":        {good, good},
+	}
+	requests := []struct {
+		name, method, path string
+	}{
+		{"run", "POST", "/v1/run"},
+		{"version", "GET", "/v1/version"},
+	}
+	for _, rq := range requests {
+		for hn, vals := range headers {
+			t.Run(rq.name+"/"+hn, func(t *testing.T) {
+				var read atomic.Bool
+				req := httptest.NewRequest(rq.method, rq.path, readFlagBody{&read})
+				req.Host = okHost
+				req.Header.Set("Content-Type", "application/json")
+				for _, v := range vals {
+					req.Header.Add("Authorization", v)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != 401 {
+					t.Fatalf("status = %d, want 401", rec.Code)
+				}
+				if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+					t.Fatalf("WWW-Authenticate = %q, want Bearer", got)
+				}
+				if read.Load() {
+					t.Fatal("the body was read before the token check")
+				}
+				if len(sem) != 0 {
+					t.Fatalf("len(sem) = %d, want 0", len(sem))
+				}
+			})
+		}
+	}
+	for _, path := range []string{"/v1/run", "/v1/version"} {
+		req := httptest.NewRequest("OPTIONS", path, nil)
+		req.Host = okHost
+		req.Header.Set("Origin", "http://localhost:5173")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 204 {
+			t.Fatalf("OPTIONS %s without a token: %d, want 204", path, rec.Code)
+		}
+	}
+	req := httptest.NewRequest("POST", "/v1/run", strings.NewReader(`{"commands":[]}`))
+	req.Host = okHost
+	req.Header.Set("Origin", "http://localhost:5173")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 401 || rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:5173" {
+		t.Fatalf("unauthenticated cross-origin run: %d %v", rec.Code, rec.Header())
+	}
+}
+
+// stallBody blocks every Read until release closes, then fails.
+type stallBody struct {
+	once    *sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b stallBody) Read([]byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestServeSlotAfterBody(t *testing.T) {
+	h := newTestHandler(t)
+	release := make(chan struct{})
+	codes := make(chan int, cap(sem))
+	var started []chan struct{}
+	for i := 0; i < cap(sem); i++ {
+		st := make(chan struct{})
+		started = append(started, st)
+		body := stallBody{once: &sync.Once{}, started: st, release: release}
+		go func() {
+			req := httptest.NewRequest("POST", "/v1/run", body)
+			req.Host = okHost
+			req.ContentLength = -1
+			req.Header.Set("Authorization", "Bearer "+testToken)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			codes <- rec.Code
+		}()
+	}
+	for _, st := range started {
+		select {
+		case <-st:
+		case <-time.After(10 * time.Second):
+			close(release)
+			t.Fatal("a stalled request never started reading its body")
+		}
+	}
+	rec := do(h, "POST", "/v1/run", "application/json", "", okHost, `{"commands":[{"op":"nope"}]}`)
+	if rec.Code != 200 {
+		close(release)
+		t.Fatalf("request while %d bodies are arriving: %d, want 200", cap(sem), rec.Code)
+	}
+	close(release)
+	for i := 0; i < cap(sem); i++ {
+		if code := <-codes; code != 400 {
+			t.Fatalf("stalled request: %d, want 400", code)
+		}
+	}
+	waitSlotsFree(t, 5*time.Second)
+}
+
+func TestNewHandlerRequiresToken(t *testing.T) {
+	if _, err := NewHandler(ServeConfig{Network: "testnet", ChildCommand: childCommand(), Port: testPort}); err == nil {
+		t.Fatal("NewHandler accepted an empty Token")
 	}
 }

@@ -15,4 +15,5 @@ flags:
   --network       run, serve: the network name that selects the chain id (default testnet)
   --listen        serve: the loopback address to listen on, host 127.0.0.1 or ::1 (default 127.0.0.1:8547)
   --allow-origin  serve: an extra allowed CORS origin, scheme://host[:port]; repeatable
+serve prints {"listen":<address>,"token":<token>}; every request but a preflight must send "Authorization: Bearer <token>"
 `

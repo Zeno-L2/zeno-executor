@@ -15,7 +15,7 @@ go test ./...
 
 GitHub CI runs as non-root. Its Linux leg runs the key probe's `portable` and `linux` subtests (`TestWorkerCannotReachKey/{FILE,ENV}/{portable,linux}` in `cmd/executor/main_test.go`); the root-only tests (uid separation, cgroup limits, and the probe's `uid separated` subtests) skip there and run instead in the Docker test environment (`docker compose -f docker/compose.test.yml run --build --rm test`, which runs as root). The macOS leg runs the `portable` subtests too; its `linux` and `uid separated` subtests skip there with a named reason, since the `/proc` and ptrace attempts they exercise are Linux-only.
 
-The worker file-mode test across uids (`TestModesUnderUIDSeparation` in `internal/recovery`) is root-only too and runs in the same Docker test environment. So do the gateway's storage-path tests that change an owner (`TestSecureLeaf`, `TestPrepareStorageAncestors`, `TestPrepareStorageSymlinkComponents`, `TestPrepareStorageRefusesForeignLeaf`, `TestOpenFinalRefusesForeignOwner`, `TestOpenFinalRefusesForeignLeaf`).
+The worker file-mode test across uids (`TestModesUnderUIDSeparation` in `internal/recovery`) is root-only too and runs in the same Docker test environment, as does `TestLinuxWorkerHasNoNetwork` in `internal/workerproc`. So do the gateway's storage-path tests that change an owner (`TestSecureLeaf`, `TestPrepareStorageAncestors`, `TestPrepareStorageSymlinkComponents`, `TestPrepareStorageRefusesForeignLeaf`, `TestOpenFinalRefusesForeignOwner`, `TestOpenFinalRefusesForeignLeaf`). `TestLinuxConfigureRequestsANetworkNamespace` and `TestLoadSignerTurnsNonDumpableBeforeReadingTheKey` run on any Linux, so GitHub CI's Linux leg runs them.
 
 ## Dependency on go-zenon
 

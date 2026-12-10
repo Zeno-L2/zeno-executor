@@ -339,7 +339,7 @@ func simPlugin(t *testing.T, modules map[types.Hash][]byte, calls *int) *Plugin 
 		*calls++
 		m, ok := modules[h]
 		return m, ok, nil
-	}, RuntimeConfig: codec.Phase1RuntimeConfig})
+	}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -415,7 +415,7 @@ func TestSimulateModePlugin(t *testing.T) {
 	t.Run("fetch error", func(t *testing.T) {
 		p, err := New(Config{NetworkName: "testnet", FetchModule: func(types.Hash) ([]byte, bool, error) {
 			return nil, false, errors.New("boom")
-		}, RuntimeConfig: codec.Phase1RuntimeConfig})
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -461,7 +461,7 @@ func TestSimulateModeEviction(t *testing.T) {
 			return b.raw, true, nil
 		}
 		return nil, false, nil
-	}, RuntimeConfig: codec.Phase1RuntimeConfig})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +489,7 @@ func TestSimulateModeRefusals(t *testing.T) {
 	// A kind-8 DEPLOY decodes, and its Apply reaches the assembled-module
 	// put, which a simulate-mode store refuses.
 	raw := buildModule(nil, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, 1)
-	deploy := chunkedDeployer(domain.InputContext{L1Sender: types.Address{1}}, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: raw})
+	deploy := chunkedDeployer(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: types.Address{1}}, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: raw})
 	in, err := p.DecodeInput(deploy.Ctx, encodeInput(t, deploy.Args))
 	if err != nil {
 		t.Fatalf("kind 8 DecodeInput: %v", err)
@@ -498,7 +498,7 @@ func TestSimulateModeRefusals(t *testing.T) {
 		t.Errorf("kind 8 DEPLOY Apply: %v", err)
 	}
 
-	if _, err := New(Config{NetworkName: "testnet", FetchModule: noFetch, CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+	if _, err := New(Config{NetworkName: "testnet", FetchModule: noFetch, CodeStorePath: t.TempDir()}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
 		t.Errorf("New with FetchModule and CodeStorePath: %v, want an error containing %q", err, "mutually exclusive")
 	}
 }

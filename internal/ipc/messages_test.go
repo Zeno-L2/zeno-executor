@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -69,6 +70,22 @@ func withdrawalMessage(input uint64, outbox uint32) []byte {
 	return enc
 }
 
+// burnMessage returns the encoding of a kind 2 outbox message for the
+// given indexes. It panics on an encode error, as withdrawalMessage
+// does.
+func burnMessage(input uint64, outbox uint32) []byte {
+	enc, err := codec.OutboxMessage{
+		SourceContract: types.Hash{0x04},
+		InputIndex:     input,
+		OutboxIndex:    outbox,
+		Target:         codec.L1Burn{Asset: codec.AssetIDFromZTS(types.ZnnTokenStandard), Amount: codec.U256{31: 9}},
+	}.Encode()
+	if err != nil {
+		panic(err)
+	}
+	return enc
+}
+
 // withdrawalFixture returns a kind 1 message and its one-step proof
 // from a two-leaf tree.
 func withdrawalFixture() (msg, proof []byte) {
@@ -92,7 +109,6 @@ func validTable() []msgCase {
 	wMsg, wProof := withdrawalFixture()
 	return []msgCase{
 		{"config", Supervisor, WorkerConfig{
-			RuntimeConfig:     codec.Phase1RuntimeConfig,
 			DomainID:          7,
 			ExecutorAddress:   types.Address{0x42},
 			STFSpecHash:       types.Hash{0xAA},
@@ -101,6 +117,8 @@ func validTable() []msgCase {
 			StoragePath:       "/data",
 			MaxPendingBatches: 8,
 			GenesisStateRoot:  types.Hash{0x5A},
+			RollbackReorg:     []types.Hash{{0x01}, {0x02}},
+			PillarName:        "dev1",
 		}},
 		{"frontier", Supervisor, Frontier{Height: 12}},
 		{"momentum", Supervisor, testMomentum()},
@@ -129,8 +147,63 @@ func validTable() []msgCase {
 		{"accepted", Supervisor, Accepted{NextBatchID: 9, Entries: []*definition.BatchEntry{acceptedEntry(6, 0), acceptedEntry(7, 100)}}},
 		{"acceptedEmpty", Supervisor, Accepted{NextBatchID: 9}},
 		{"withdrawal", Worker, Withdrawal{BatchID: 3, Message: wMsg, Proof: wProof}},
+		{"burn", Worker, Withdrawal{BatchID: 3, Message: burnMessage(3, 0), Proof: wProof}},
 		{"withdrawalsEnd", Worker, WithdrawalsEnd{BatchID: 3}},
+		{"progress", Worker, Progress{InputIndex: 9}},
+		{"runtimeConfigRequest", Worker, RuntimeConfigRequest{Height: 9, Hash: types.Hash{0x0A}, PreviousHash: types.Hash{0x0B}}},
+		{"runtimeConfigs", Supervisor, RuntimeConfigs{Before: codec.Phase1RuntimeConfig(), After: raisedRuntimeConfig()}},
+		{"runtimeConfigsNoBefore", Supervisor, RuntimeConfigs{After: codec.Phase1RuntimeConfig()}},
 	}
+}
+
+// raisedRuntimeConfig is Phase 1 with a higher max_call_payload.
+func raisedRuntimeConfig() codec.RuntimeConfig {
+	rc := codec.Phase1RuntimeConfig()
+	rc.MaxCallPayload = 8193
+	return rc
+}
+
+func TestRuntimeConfigFramesReject(t *testing.T) {
+	bad := codec.Phase1RuntimeConfig()
+	bad.MaxCallPayload = 0
+	good := codec.Phase1RuntimeConfig()
+
+	t.Run("encode", func(t *testing.T) {
+		for name, m := range map[string]Message{
+			"request height 0": RuntimeConfigRequest{},
+			"after refused":    RuntimeConfigs{After: bad},
+			"before refused":   RuntimeConfigs{Before: bad, After: good},
+		} {
+			if _, err := Encode(m); err == nil {
+				t.Errorf("%s: Encode succeeded, want an error", name)
+			}
+		}
+	})
+
+	t.Run("decode", func(t *testing.T) {
+		w := &pwriter{}
+		w.u64(0)
+		w.raw(make([]byte, 64))
+		frames := map[string]struct {
+			typ     Type
+			side    Side
+			payload []byte
+		}{
+			"request height 0": {TypeRuntimeConfigRequest, Worker, w.buf},
+			"presence byte 2":  {TypeRuntimeConfigs, Supervisor, append(append([]byte{2}, good.Encode()...), good.Encode()...)},
+			"after refused":    {TypeRuntimeConfigs, Supervisor, append([]byte{0}, bad.Encode()...)},
+			"before refused":   {TypeRuntimeConfigs, Supervisor, append(append([]byte{1}, bad.Encode()...), good.Encode()...)},
+		}
+		for name, f := range frames {
+			frame, err := assembleFrame(f.typ, f.payload, MaxFrame)
+			if err != nil {
+				t.Fatalf("%s: assembleFrame: %v", name, err)
+			}
+			if _, err := ReadMessage(bytes.NewReader(frame), f.side); !errors.Is(err, ErrMalformed) {
+				t.Errorf("%s: err = %v, want ErrMalformed", name, err)
+			}
+		}
+	})
 }
 
 func TestRoundTrip(t *testing.T) {
@@ -191,7 +264,6 @@ func TestStr16Overrun(t *testing.T) {
 	// Config with short strings, so a tampered length header for one field cannot be masked by
 	// another field's own limit check tripping first.
 	cfg := WorkerConfig{
-		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          1,
 		ExecutorAddress:   types.Address{0x01},
 		STFSpecHash:       types.Hash{0x02},
@@ -252,7 +324,6 @@ func TestStr16Overrun(t *testing.T) {
 
 func TestOverLimitStrings(t *testing.T) {
 	base := WorkerConfig{
-		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          1,
 		ExecutorAddress:   types.Address{0x01},
 		STFSpecHash:       types.Hash{0x02},
@@ -302,13 +373,39 @@ func handEncodeConfig(t *testing.T, c WorkerConfig) []byte {
 	w.str16(c.NetworkName)
 	w.str16(c.StoragePath)
 	w.u64(c.MaxPendingBatches)
-	w.raw(c.RuntimeConfig.Encode())
 	w.raw(c.GenesisStateRoot[:])
+	w.u8(uint8(len(c.RollbackReorg)))
+	for _, h := range c.RollbackReorg {
+		w.raw(h[:])
+	}
 	frame, err := assembleFrame(TypeConfig, w.buf, MaxFrame)
 	if err != nil {
 		t.Fatalf("assembleFrame: %v", err)
 	}
 	return frame
+}
+
+func TestConfigRollbackReorgLimit(t *testing.T) {
+	cfg := WorkerConfig{DomainID: 1, ConfirmationDepth: 1, MaxPendingBatches: 1}
+	for i := 0; i < MaxRollbackHashes; i++ {
+		cfg.RollbackReorg = append(cfg.RollbackReorg, types.Hash{byte(i), 1})
+	}
+	enc, err := Encode(cfg)
+	if err != nil {
+		t.Fatalf("Encode at the limit: %v", err)
+	}
+	m, err := ReadMessage(bytes.NewReader(enc), Supervisor)
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+	if got := m.(WorkerConfig); !reflect.DeepEqual(got.RollbackReorg, cfg.RollbackReorg) {
+		t.Fatalf("decoded %d hashes, want %d identical ones", len(got.RollbackReorg), len(cfg.RollbackReorg))
+	}
+
+	cfg.RollbackReorg = append(cfg.RollbackReorg, types.Hash{0xFF})
+	if _, err := Encode(cfg); err == nil {
+		t.Fatalf("Encode accepted %d hashes", len(cfg.RollbackReorg))
+	}
 }
 
 func handEncodeSourceError(t *testing.T, s SourceError) []byte {
@@ -325,7 +422,6 @@ func handEncodeSourceError(t *testing.T, s SourceError) []byte {
 
 func TestConfigStringsAtLimitRoundTrip(t *testing.T) {
 	cfg := WorkerConfig{
-		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          1,
 		ExecutorAddress:   types.Address{0x01},
 		STFSpecHash:       types.Hash{0x02},
@@ -343,9 +439,78 @@ func TestConfigStringsAtLimitRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadMessage: %v", err)
 	}
-	if got := m.(WorkerConfig); got != cfg {
+	if got := m.(WorkerConfig); !reflect.DeepEqual(got, cfg) {
 		t.Fatalf("decoded config differs from the encoded one: got %+v", got)
 	}
+}
+
+func TestPillarNameLimit(t *testing.T) {
+	at := strings.Repeat("p", constants.PillarNameLengthMax)
+	over := at + "p"
+	cfg := WorkerConfig{DomainID: 1, PillarName: at}
+	entry := func(name string) Accepted {
+		e := acceptedEntry(1, 0)
+		e.ExecutorPillar = name
+		return Accepted{NextBatchID: 2, Entries: []*definition.BatchEntry{e}}
+	}
+
+	t.Run("at the limit round trips", func(t *testing.T) {
+		if got := readAs(t, cfg, Supervisor).(WorkerConfig); got.PillarName != at {
+			t.Fatalf("PillarName = %q, want %q", got.PillarName, at)
+		}
+		if got := readAs(t, entry(at), Supervisor).(Accepted); got.Entries[0].ExecutorPillar != at {
+			t.Fatalf("ExecutorPillar = %q, want %q", got.Entries[0].ExecutorPillar, at)
+		}
+	})
+	t.Run("encode refuses a longer name", func(t *testing.T) {
+		long := cfg
+		long.PillarName = over
+		if _, err := Encode(long); err == nil {
+			t.Fatal("Encode accepted a 41-byte PillarName")
+		}
+		if _, err := Encode(entry(over)); err == nil {
+			t.Fatal("Encode accepted a 41-byte ExecutorPillar")
+		}
+	})
+	t.Run("decode refuses a longer name", func(t *testing.T) {
+		for _, c := range []struct {
+			typ     Type
+			payload []byte
+		}{
+			{TypeConfig, patchTrailingName(t, Message(cfg), over)},
+			{TypeAccepted, patchTrailingName(t, entry(at), over)},
+		} {
+			frame, err := assembleFrame(c.typ, c.payload, MaxFrame)
+			if err != nil {
+				t.Fatalf("assembleFrame: %v", err)
+			}
+			if _, err := ReadMessage(bytes.NewReader(frame), Supervisor); !errors.Is(err, ErrMalformed) {
+				t.Fatalf("type %#x: err = %v, want ErrMalformed", byte(c.typ), err)
+			}
+		}
+	})
+}
+
+// patchTrailingName returns m's payload with its final str16 (a 40-byte
+// name) replaced by name.
+func patchTrailingName(t *testing.T, m Message, name string) []byte {
+	t.Helper()
+	var payload []byte
+	var err error
+	switch v := m.(type) {
+	case WorkerConfig:
+		payload, err = encodeConfig(v)
+	case Accepted:
+		payload, err = encodeAccepted(v)
+	}
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	w := &pwriter{}
+	w.raw(payload[:len(payload)-2-constants.PillarNameLengthMax])
+	w.u16(uint16(len(name)))
+	w.raw([]byte(name))
+	return w.buf
 }
 
 func TestUnknownTypes(t *testing.T) {
@@ -657,31 +822,6 @@ func TestEncodeMomentumOverMaxFrame(t *testing.T) {
 	}
 }
 
-func TestConfigRuntimeConfig(t *testing.T) {
-	cfg := WorkerConfig{DomainID: 1, NetworkName: "N", StoragePath: "S", RuntimeConfig: codec.Phase1RuntimeConfig}
-	cfg.RuntimeConfig.MaxCallPayload--
-
-	enc, err := Encode(cfg)
-	if err != nil {
-		t.Fatalf("Encode: %v", err)
-	}
-	m, err := ReadMessage(bytes.NewReader(enc), Supervisor)
-	if err != nil {
-		t.Fatalf("ReadMessage: %v", err)
-	}
-	if got := m.(WorkerConfig).RuntimeConfig; got != cfg.RuntimeConfig {
-		t.Fatalf("RuntimeConfig = %+v, want %+v", got, cfg.RuntimeConfig)
-	}
-
-	// A frame carrying a value DecodeRuntimeConfig rejects is malformed.
-	cfg.RuntimeConfig = codec.Phase1RuntimeConfig
-	cfg.RuntimeConfig.MaxCallPayload = 0
-	frame := handEncodeConfig(t, cfg)
-	if _, err := ReadMessage(bytes.NewReader(frame), Supervisor); !errors.Is(err, ErrMalformed) {
-		t.Fatalf("ReadMessage: err = %v, want ErrMalformed", err)
-	}
-}
-
 func TestDomainDir(t *testing.T) {
 	c := WorkerConfig{StoragePath: "/s", DomainID: 7}
 	if got, want := c.DomainDir(), "/s/7"; got != want {
@@ -789,7 +929,7 @@ func TestCursorRequestRejectsPayload(t *testing.T) {
 }
 
 func TestConfigCarriesMaxPendingBatches(t *testing.T) {
-	enc, err := Encode(WorkerConfig{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, NetworkName: "N", StoragePath: "S", MaxPendingBatches: 64})
+	enc, err := Encode(WorkerConfig{DomainID: 1, NetworkName: "N", StoragePath: "S", MaxPendingBatches: 64})
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
@@ -817,6 +957,7 @@ func acceptedEntry(id uint64, summaryLen int) *definition.BatchEntry {
 		DaMode:          1,
 		FeeTotal:        big.NewInt(int64(300 + id)),
 		ProofData:       []byte{},
+		ExecutorPillar:  fmt.Sprintf("pillar%d", id),
 	}
 	e.BatchId = id
 	if summaryLen > 0 {
@@ -874,7 +1015,10 @@ func TestAcceptedRoundTripCarriesEveryField(t *testing.T) {
 		if !bytes.Equal(e.AssetFlowSummary, w.AssetFlowSummary) || !bytes.Equal(e.ProofData, w.ProofData) {
 			t.Fatalf("entry %d byte fields differ: summary %x proof %x", i, e.AssetFlowSummary, e.ProofData)
 		}
-		if e.DomainId != 0 || e.ExecutorPillar != "" || e.SubmittedAtHeight != 0 || e.FinalizeAtHeight != 0 || e.State != 0 {
+		if e.ExecutorPillar != w.ExecutorPillar {
+			t.Fatalf("entry %d ExecutorPillar = %q, want %q", i, e.ExecutorPillar, w.ExecutorPillar)
+		}
+		if e.DomainId != 0 || e.SubmittedAtHeight != 0 || e.FinalizeAtHeight != 0 || e.State != 0 {
 			t.Fatalf("entry %d carries a field outside the wire format: %+v", i, e)
 		}
 	}
@@ -1058,6 +1202,17 @@ func TestWithdrawalRejects(t *testing.T) {
 	if len(kind0) != withdrawalMessageLen {
 		t.Fatalf("kind 0 fixture is %d bytes, want %d", len(kind0), withdrawalMessageLen)
 	}
+	kind0Burn, err := codec.OutboxMessage{
+		SourceContract: types.Hash{0x04},
+		Target:         codec.L2Delivery{TargetContract: types.Hash{0x09}},
+		Payload:        make([]byte, 32),
+	}.Encode()
+	if err != nil {
+		t.Fatalf("encode kind 0 message: %v", err)
+	}
+	if len(kind0Burn) != burnMessageLen {
+		t.Fatalf("kind 0 fixture is %d bytes, want %d", len(kind0Burn), burnMessageLen)
+	}
 	undecodable := append([]byte{}, msg...)
 	undecodable[44] = 7 // the kind byte
 
@@ -1067,8 +1222,9 @@ func TestWithdrawalRejects(t *testing.T) {
 		proof []byte
 	}{
 		{"kind 0 message", kind0, proofOf(0, 0)},
+		{"kind 0 message of a burn's length", kind0Burn, proofOf(0, 0)},
 		{"undecodable message", undecodable, proofOf(0, 0)},
-		{"proof count 33", msg, proofOf(33, 0)},
+		{"proof count MaxMerkleProofDepth + 1", msg, proofOf(codec.MaxMerkleProofDepth+1, 0)},
 		{"proof length", msg, append(append([]byte{}, proof...), 0)},
 		{"proof side 2", msg, proofOf(1, 2)},
 	}
@@ -1087,22 +1243,42 @@ func TestWithdrawalRejects(t *testing.T) {
 
 func TestWithdrawalProofBounds(t *testing.T) {
 	msg, _ := withdrawalFixture()
-	for _, count := range []uint32{0, 32} {
+	for _, count := range []uint32{0, codec.MaxMerkleProofDepth} {
 		frame, err := Encode(Withdrawal{BatchID: 1, Message: msg, Proof: proofOf(count, 1)})
 		if err != nil {
 			t.Fatalf("count %d: Encode: %v", count, err)
 		}
-		if count == 32 {
-			if got := len(frame) - 4; got != 1202 {
-				t.Fatalf("count 32: length field = %d, want 1202", got)
+		if count == codec.MaxMerkleProofDepth {
+			if got := len(frame) - 4; got != 872 {
+				t.Fatalf("count MaxMerkleProofDepth: length field = %d, want 872", got)
 			}
-			if len(frame) != 1206 {
-				t.Fatalf("count 32: frame = %d bytes, want 1206", len(frame))
+			if len(frame) != 876 {
+				t.Fatalf("count MaxMerkleProofDepth: frame = %d bytes, want 876", len(frame))
 			}
 		}
 		if _, err := ReadMessage(bytes.NewReader(frame), Worker); err != nil {
 			t.Fatalf("count %d: ReadMessage: %v", count, err)
 		}
+	}
+}
+
+func TestBurnProofBounds(t *testing.T) {
+	msg := burnMessage(3, 0)
+	if len(msg) != burnMessageLen {
+		t.Fatalf("burn message is %d bytes, want %d", len(msg), burnMessageLen)
+	}
+	frame, err := Encode(Withdrawal{BatchID: 1, Message: msg, Proof: proofOf(codec.MaxMerkleProofDepth, 1)})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if got := len(frame) - 4; got != 852 {
+		t.Fatalf("length field = %d, want 852", got)
+	}
+	if len(frame) != 856 {
+		t.Fatalf("frame = %d bytes, want 856", len(frame))
+	}
+	if _, err := ReadMessage(bytes.NewReader(frame), Worker); err != nil {
+		t.Fatalf("ReadMessage: %v", err)
 	}
 }
 
@@ -1122,5 +1298,27 @@ func TestAcceptedFullReplyCarriesFullWidthFeeTotals(t *testing.T) {
 		if e.FeeTotal == nil || e.FeeTotal.Cmp(full) != 0 {
 			t.Fatalf("entry %d FeeTotal = %v, want %v", i, e.FeeTotal, full)
 		}
+	}
+}
+
+// TestWithdrawalProofStepLimit pins the step limit at 22 on both the
+// encoder and the reader: 22 steps pass, 23 are malformed.
+func TestWithdrawalProofStepLimit(t *testing.T) {
+	msg, _ := withdrawalFixture()
+	if err := CheckProof(proofOf(22, 1)); err != nil {
+		t.Fatalf("CheckProof 22 steps: %v", err)
+	}
+	if err := CheckProof(proofOf(23, 1)); err == nil {
+		t.Fatal("CheckProof accepted 23 steps")
+	}
+	if _, err := Encode(Withdrawal{BatchID: 1, Message: msg, Proof: proofOf(22, 1)}); err != nil {
+		t.Fatalf("Encode 22 steps: %v", err)
+	}
+	if _, err := Encode(Withdrawal{BatchID: 1, Message: msg, Proof: proofOf(23, 1)}); err == nil {
+		t.Fatal("Encode accepted 23 steps")
+	}
+	frame := handEncodeWithdrawal(t, 1, msg, proofOf(23, 1))
+	if _, err := ReadMessage(bytes.NewReader(frame), Worker); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("ReadMessage 23 steps: err = %v, want ErrMalformed", err)
 	}
 }

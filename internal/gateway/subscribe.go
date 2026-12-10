@@ -130,8 +130,7 @@ func (s *Server) subscribe(params []json.RawMessage, b *budget) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		cfg, err := c.limits()
-		if err != nil {
+		if _, err := c.limits(); err != nil {
 			return nil, err
 		}
 		sub.kind, sub.domainID = subEvents, c.cfg.DomainID
@@ -143,7 +142,7 @@ func (s *Server) subscribe(params []json.RawMessage, b *budget) (any, error) {
 			sub.contract = &h
 		}
 		if given(f.Topics) {
-			if sub.topics, err = topicsParam(f.Topics, int(cfg.MaxTopicsPerEvent)); err != nil {
+			if sub.topics, err = topicsParam(f.Topics, int(codec.WidestRuntimeConfig().MaxTopicsPerEvent)); err != nil {
 				return nil, err
 			}
 		}
@@ -355,8 +354,7 @@ func eventsConcerns(sub *subscription, k batchEventKind) bool {
 // countEvents sets counts[i] to the number of the batch ev names whose
 // events match subs[i]'s filter.
 func (s *Server) countEvents(c *Chain, ev batchEvent, subs []*subscription, counts []int) error {
-	cfg, err := c.limits()
-	if err != nil {
+	if _, err := c.limits(); err != nil {
 		return err
 	}
 	v, err := c.indexView()
@@ -364,7 +362,7 @@ func (s *Server) countEvents(c *Chain, ev batchEvent, subs []*subscription, coun
 		return err
 	}
 	defer v.Release()
-	events, err := batchEvents(v, ev.want, cfg)
+	events, err := batchEvents(v, ev.want)
 	if err != nil {
 		return err
 	}
@@ -379,10 +377,10 @@ func (s *Server) countEvents(c *Chain, ev batchEvent, subs []*subscription, coun
 }
 
 // batchEvents returns the events of the batch want names from v.
-func batchEvents(v *indexView, want expect, cfg codec.RuntimeConfig) ([]eventJSON, error) {
+func batchEvents(v *indexView, want expect) ([]eventJSON, error) {
 	var out []eventJSON
-	stop, _, err := v.scanDesc([]byte(pfxEvent), want.firstInputSeq, want.lastInputSeq, nil, batchEventsCap(cfg)+1, func(suffix, value []byte) (bool, error) {
-		e, err := eventOf(value, cfg)
+	stop, _, err := v.scanDesc([]byte(pfxEvent), want.firstInputSeq, want.lastInputSeq, nil, batchEventsCap(codec.WidestRuntimeConfig())+1, func(suffix, value []byte) (bool, error) {
+		e, err := eventOf(value)
 		if err != nil {
 			return false, damaged(ikey(pfxEvent, suffix), err)
 		}

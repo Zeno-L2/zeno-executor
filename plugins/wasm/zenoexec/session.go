@@ -66,8 +66,8 @@ func NewSession(network string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := codec.Phase1RuntimeConfig
-	p, err := wasm.New(wasm.Config{NetworkName: network, CodeStorePath: dir, RuntimeConfig: cfg})
+	cfg := codec.Phase1RuntimeConfig()
+	p, err := wasm.New(wasm.Config{NetworkName: network, CodeStorePath: dir})
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
@@ -110,7 +110,7 @@ func (s *Session) apply(args codec.InputArgs, sender types.Address, sourceData [
 	if err != nil {
 		return domain.Effects{}, &execError{"bad_command", err.Error()}
 	}
-	ctx := domain.InputContext{GlobalInputIndex: s.index, L1Sender: sender, SourceData: sourceData, Caps: s.caps}
+	ctx := domain.InputContext{GlobalInputIndex: s.index, L1Sender: sender, SourceData: sourceData, Caps: s.caps, RuntimeConfig: s.cfg}
 	s.index++
 	in, err := s.p.DecodeInput(ctx, payload)
 	if err != nil {
@@ -144,7 +144,7 @@ func (s *Session) apply(args codec.InputArgs, sender types.Address, sourceData [
 // sender.
 func (s *Session) deployer(call codec.DeployerCall, sender types.Address) (domain.Effects, *execError) {
 	payload := call.Encode()
-	return s.apply(codec.ChunkedInputFinalizeArgs{TargetContract: codec.WasmDeployer, PayloadHash: sha3(payload), TotalSize: uint64(len(payload))}, sender, payload)
+	return s.apply(codec.ChunkedInputFinalizeArgs{TargetContract: codec.WasmDeployer, PayloadHash: sha3(payload), TotalSize: uint64(len(payload)), ChunksHash: codec.PayloadChunksHash(payload)}, sender, payload)
 }
 
 // Exec runs one command line and returns its result value.

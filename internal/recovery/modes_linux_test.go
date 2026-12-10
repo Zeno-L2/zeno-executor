@@ -92,7 +92,7 @@ func TestModesUnderUIDSeparation(t *testing.T) {
 		t.Skip("uid separation needs root")
 	}
 	h := workerproc.NewHost()
-	if _, uids, reason := h.Enforcement(); !uids {
+	if _, uids, _, reason := h.Enforcement(); !uids {
 		t.Skipf("uid separation off: %s", reason)
 	}
 
