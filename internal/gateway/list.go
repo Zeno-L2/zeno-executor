@@ -493,10 +493,8 @@ func (s *Server) getInputs(params []json.RawMessage, b *budget) (any, error) {
 	default:
 		prefix = []byte(pfxInput)
 	}
-	// readerOf is nil until the record is read, and the record is stored
-	// only once the config is pinned.
+	// readerOf is nil until the record is read.
 	rd := s.readerOf(l.c)
-	cfg, _ := l.c.runtimeConfig()
 	return listPage(v, b, l, r, prefix, lo, hi, inputCursor, func(suffix, value []byte) (any, error) {
 		g, err := suffixIndex(prefix, suffix, inputCursor)
 		if err != nil {
@@ -529,7 +527,7 @@ func (s *Server) getInputs(params []json.RawMessage, b *budget) (any, error) {
 			Sender:           in.Sender,
 			InputKind:        in.InputData[0],
 			Receipt:          receiptSummary{rc.Status.String(), rc.ContractID, rc.GasUsed, rc.AbortCode},
-			Input:            describe(rd, cfg, in.InputData),
+			Input:            describe(rd, in.InputData),
 		}, nil
 	})
 }
@@ -544,8 +542,7 @@ func (s *Server) getEvents(params []json.RawMessage, b *budget) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := l.c.limits()
-	if err != nil {
+	if _, err := l.c.limits(); err != nil {
 		return nil, err
 	}
 	var contract *types.Hash
@@ -558,7 +555,7 @@ func (s *Server) getEvents(params []json.RawMessage, b *budget) (any, error) {
 	}
 	var topics []*types.Hash
 	if given(f.Topics) {
-		if topics, err = topicsParam(f.Topics, int(cfg.MaxTopicsPerEvent)); err != nil {
+		if topics, err = topicsParam(f.Topics, int(codec.WidestRuntimeConfig().MaxTopicsPerEvent)); err != nil {
 			return nil, err
 		}
 	}
@@ -592,7 +589,7 @@ func (s *Server) getEvents(params []json.RawMessage, b *budget) (any, error) {
 			}
 			b.scanBytes -= len(enc)
 		}
-		ev, err := eventOf(enc, cfg)
+		ev, err := eventOf(enc)
 		if err != nil {
 			return nil, damaged(key, err)
 		}

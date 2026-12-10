@@ -14,7 +14,7 @@ import (
 
 func newTestPlugin(t *testing.T) *Plugin {
 	t.Helper()
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -30,58 +30,53 @@ func TestGenesisRootIsZero(t *testing.T) {
 }
 
 func TestNewRejectsEmptyNetworkName(t *testing.T) {
-	if _, err := New(Config{NetworkName: "", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig}); err == nil {
+	if _, err := New(Config{NetworkName: "", CodeStorePath: t.TempDir()}); err == nil {
 		t.Fatal("New: got nil error for empty NetworkName, want an error")
 	}
 }
 
 func TestNewRejectsUnusableStorePath(t *testing.T) {
-	_, err := New(Config{NetworkName: "testnet", CodeStorePath: "", RuntimeConfig: codec.Phase1RuntimeConfig})
+	_, err := New(Config{NetworkName: "testnet", CodeStorePath: ""})
 	if err == nil || !strings.Contains(err.Error(), "code store: path is required") {
 		t.Fatalf("New error = %v, want one containing %q", err, "code store: path is required")
 	}
 }
 
-func TestNewRejectsZeroRuntimeConfig(t *testing.T) {
-	_, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
-	if err == nil || !strings.Contains(err.Error(), "RuntimeConfig is required") {
-		t.Fatalf("New error = %v, want one containing %q", err, "RuntimeConfig is required")
-	}
-}
+func TestDecodeInputChecksMaxStateValueSize(t *testing.T) {
+	p := newTestPlugin(t)
+	payload := encodeInput(t, codec.CallL2Args{Payload: []byte{1}})
+	cfg := codec.Phase1RuntimeConfig()
 
-func TestNewChecksMaxStateValueSize(t *testing.T) {
-	cfg := codec.Phase1RuntimeConfig
+	_, err := p.DecodeInput(domain.InputContext{}, payload)
+	if err == nil || !strings.Contains(err.Error(), "max_state_value_size 0 is below 32") {
+		t.Fatalf("DecodeInput with a zero config = %v, want one containing %q", err, "max_state_value_size 0 is below 32")
+	}
+
 	cfg.MaxStateValueSize = 31
-	_, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: cfg})
-	if err == nil || !strings.Contains(err.Error(), "MaxStateValueSize 31 is below 32") {
-		t.Fatalf("New error with 31 = %v, want one containing %q", err, "MaxStateValueSize 31 is below 32")
+	_, err = p.DecodeInput(domain.InputContext{RuntimeConfig: cfg}, payload)
+	if err == nil || !strings.Contains(err.Error(), "max_state_value_size 31 is below 32") {
+		t.Fatalf("DecodeInput with 31 = %v, want one containing %q", err, "max_state_value_size 31 is below 32")
 	}
 
 	cfg.MaxStateValueSize = 32
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: cfg})
-	if err != nil {
-		t.Fatalf("New with 32: %v", err)
+	if _, err := p.DecodeInput(domain.InputContext{RuntimeConfig: cfg}, payload); err != nil {
+		t.Fatalf("DecodeInput with 32: %v", err)
 	}
-	_ = p.Close()
 }
 
 func TestDecodeInputFollowsRuntimeConfig(t *testing.T) {
-	cfg := codec.Phase1RuntimeConfig
+	cfg := codec.Phase1RuntimeConfig()
 	cfg.MaxCallPayload = 8193
 	payload, err := codec.Input{Args: codec.CallL2Args{Payload: make([]byte, 8193)}}.Encode(cfg)
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: cfg})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = p.Close() })
-	if _, err := p.DecodeInput(domain.InputContext{}, payload); err != nil {
+	p := newTestPlugin(t)
+	if _, err := p.DecodeInput(domain.InputContext{RuntimeConfig: cfg}, payload); err != nil {
 		t.Fatalf("DecodeInput under the raised bound: %v", err)
 	}
-	if _, err := newTestPlugin(t).DecodeInput(domain.InputContext{}, payload); err == nil {
+	if _, err := p.DecodeInput(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, payload); err == nil {
 		t.Fatal("DecodeInput under the Phase 1 bound: got nil error, want one")
 	}
 }
@@ -90,7 +85,7 @@ func TestDecodeInputFollowsRuntimeConfig(t *testing.T) {
 // for args.
 func encodeInput(t *testing.T, args codec.InputArgs) []byte {
 	t.Helper()
-	b, err := codec.Input{SourceAccountBlockHash: types.Hash{}, Args: args}.Encode(codec.Phase1RuntimeConfig)
+	b, err := codec.Input{SourceAccountBlockHash: types.Hash{}, Args: args}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("encode input: %v", err)
 	}
@@ -108,10 +103,10 @@ func TestDecodeInputAcceptsDefinedKinds(t *testing.T) {
 		args codec.InputArgs
 		ctx  domain.InputContext
 	}{
-		{"CallL2", codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1000}, domain.InputContext{}},
-		{"Deposit", codec.DepositArgs{TargetContract: types.Hash{1}, PlasmaLimit: 1000}, domain.InputContext{}},
-		{"BuyStorage", codec.BuyStorageArgs{ContractID: types.Hash{8}, Bytes: 4096}, domain.InputContext{}},
-		{"ChunkedInputFinalize", codec.ChunkedInputFinalizeArgs{TargetContract: types.Hash{1}, PlasmaLimit: 1000, PayloadHash: payloadHash, TotalSize: uint64(len(payloadData))}, domain.InputContext{SourceData: payloadData}},
+		{"CallL2", codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1000}, domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}},
+		{"Deposit", codec.DepositArgs{TargetContract: types.Hash{1}, PlasmaLimit: 1000}, domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}},
+		{"BuyStorage", codec.BuyStorageArgs{ContractID: types.Hash{8}, Bytes: 4096}, domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}},
+		{"ChunkedInputFinalize", codec.ChunkedInputFinalizeArgs{TargetContract: types.Hash{1}, PlasmaLimit: 1000, PayloadHash: payloadHash, TotalSize: uint64(len(payloadData))}, domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), SourceData: payloadData}},
 	}
 
 	for _, tc := range cases {
@@ -144,7 +139,7 @@ func TestDecodeInputUnsupportedKindNoError(t *testing.T) {
 	for _, kind := range []byte{2, 3, 4, 5, 6, 9} {
 		prefix := append([]byte{kind}, make([]byte, 32)...)
 		for _, payload := range [][]byte{prefix, append(append([]byte{}, prefix...), make([]byte, 52)...)} {
-			got, err := p.DecodeInput(domain.InputContext{}, payload)
+			got, err := p.DecodeInput(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, payload)
 			if err != nil {
 				t.Fatalf("kind %d, %d bytes: DecodeInput: got error %v, want nil (unsupported kind is a value, not a halt)", kind, len(payload), err)
 			}
@@ -166,7 +161,7 @@ func TestApplyRetiredKindsUnsupported(t *testing.T) {
 		prefix := append([]byte{kind}, make([]byte, 32)...)
 		for _, payload := range [][]byte{prefix, append(append([]byte{}, prefix...), make([]byte, 52)...)} {
 			state := &mapState{}
-			in, err := p.DecodeInput(domain.InputContext{GlobalInputIndex: 3, L1Sender: types.Address{1}}, payload)
+			in, err := p.DecodeInput(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 3, L1Sender: types.Address{1}}, payload)
 			if err != nil {
 				t.Fatalf("kind %d, %d bytes: DecodeInput: %v", kind, len(payload), err)
 			}
@@ -194,10 +189,10 @@ func TestApplyRetiredKindsUnsupported(t *testing.T) {
 func TestDecodeInputChunkedFinalizeRequiresSourceData(t *testing.T) {
 	p := newTestPlugin(t)
 	payload := encodeInput(t, codec.ChunkedInputFinalizeArgs{TargetContract: types.Hash{1}, PlasmaLimit: 1000, PayloadHash: types.Hash{2}, TotalSize: 4096})
-	if _, err := p.DecodeInput(domain.InputContext{}, payload); err == nil || !strings.Contains(err.Error(), "requires non-empty SourceData") {
+	if _, err := p.DecodeInput(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, payload); err == nil || !strings.Contains(err.Error(), "requires non-empty SourceData") {
 		t.Fatalf("DecodeInput without SourceData: got %v, want a requires non-empty SourceData error", err)
 	}
-	got, err := p.DecodeInput(domain.InputContext{SourceData: make([]byte, 4096)}, payload)
+	got, err := p.DecodeInput(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), SourceData: make([]byte, 4096)}, payload)
 	if err != nil {
 		t.Fatalf("DecodeInput: %v", err)
 	}
@@ -213,13 +208,13 @@ func TestDecodeInputChunkedFinalizeRequiresSourceData(t *testing.T) {
 func TestDecodeInputHaltsOnMalformedEncoding(t *testing.T) {
 	p := newTestPlugin(t)
 
-	if _, err := p.DecodeInput(domain.InputContext{}, []byte{}); err == nil {
+	if _, err := p.DecodeInput(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, []byte{}); err == nil {
 		t.Fatal("DecodeInput: got nil error for a truncated payload, want a halt error")
 	}
 
 	// A kind-7 input whose bytes is zero is not a canonical encoding.
 	zeroBytes := append([]byte{7}, make([]byte, 32+32+8)...)
-	if _, err := p.DecodeInput(domain.InputContext{}, zeroBytes); err == nil {
+	if _, err := p.DecodeInput(domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, zeroBytes); err == nil {
 		t.Fatal("DecodeInput: got nil error for a BuyStorage input with bytes = 0, want a halt error")
 	}
 }
@@ -229,7 +224,7 @@ func TestDecodeInputHaltsOnUnexpectedSourceData(t *testing.T) {
 
 	args := codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1000}
 	payload := encodeInput(t, args)
-	ctx := domain.InputContext{SourceData: []byte("not allowed on kind 0")}
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), SourceData: []byte("not allowed on kind 0")}
 
 	if _, err := p.DecodeInput(ctx, payload); err == nil {
 		t.Fatal("DecodeInput: got nil error for SourceData on a non-kind-8 input, want a halt error")
@@ -237,7 +232,7 @@ func TestDecodeInputHaltsOnUnexpectedSourceData(t *testing.T) {
 }
 
 func TestChainIDMatchesFormulaAndIsPerNetwork(t *testing.T) {
-	p1, err := New(Config{NetworkName: "mainnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	p1, err := New(Config{NetworkName: "mainnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -247,7 +242,7 @@ func TestChainIDMatchesFormulaAndIsPerNetwork(t *testing.T) {
 		t.Fatalf("chainID = %x, want %x", p1.chainID, want)
 	}
 
-	p2, err := New(Config{NetworkName: "mainnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	p2, err := New(Config{NetworkName: "mainnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -256,7 +251,7 @@ func TestChainIDMatchesFormulaAndIsPerNetwork(t *testing.T) {
 		t.Fatalf("chainID is not deterministic across constructions for the same network: %x != %x", p1.chainID, p2.chainID)
 	}
 
-	p3, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	p3, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -298,7 +293,7 @@ func TestApplyRejectsForeignInputType(t *testing.T) {
 }
 
 func TestPluginClose(t *testing.T) {
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -1,11 +1,15 @@
 package recovery
 
 import (
-	"encoding/hex"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/zenon-network/go-zenon/chain/nom"
@@ -17,14 +21,17 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 )
 
-// MaxConfirmationDepth is the largest ConfirmationDepth this package accepts. The recorded
-// momentum window holds ConfirmationDepth+1 entries and the continuity check reads that whole
-// height range in one DetailedMomentumsByHeight call, which upstream serves up to 1024 momenta
-// (rpcMaxCountSize, internal/ledger/follower.go:18). The five entry points that take a Config —
-// Boot, Commit, Rollback, Reconcile and ForkParent — each validate it against this bound, so the
-// guarantee does not depend on the caller being runtime. The file readers and writers
-// (ReadCursor, ListBatchRecords, ReadMomentumWindow, PruneAbove, NewLayout, NewBundleStore) take
-// no Config and have no depth to check.
+// MaxConfirmationDepth is the largest ConfirmationDepth this package
+// accepts. The recorded momentum window holds ConfirmationDepth+1
+// entries and the continuity check reads that whole height range in
+// one DetailedMomentumsByHeight call, which upstream serves up to 1024
+// momenta (rpcMaxCountSize, internal/ledger/follower.go:18). The five
+// entry points that take a Config (Boot, Commit, Rollback, Reconcile
+// and ForkParent) each validate it against this bound, so the
+// guarantee does not depend on the caller being runtime. The file
+// readers and writers (ReadCursor, ReadMomentumWindow, PruneAbove,
+// NewLayout, NewBundleStore) take no Config and have no depth to
+// check.
 const MaxConfirmationDepth = 1023
 
 // ErrHalted marks a consistency fault: the executor stops and stays
@@ -42,6 +49,11 @@ var ErrSourceUnavailable = errors.New("recovery: source unavailable")
 
 // ErrBundleMissing reports that no bundle is stored for a DAHash.
 var ErrBundleMissing = errors.New("recovery: bundle missing")
+
+// ErrBundleRead reports that the file system failed to read or stat a
+// stored bundle. It is not a consistency fault: Boot and Reconcile
+// return it unhalted, and a restart reads the bundle again.
+var ErrBundleRead = errors.New("recovery: bundle read failed")
 
 // Anchor is the most recent FINALIZED batch for a domain: the state
 // root it committed and the last globalInputIndex it consumed.
@@ -106,13 +118,42 @@ type Config struct {
 	DomainID          uint32
 	ExecutorID        string
 	STFSpecHash       types.Hash
-	RuntimeConfig     codec.RuntimeConfig // the domain's runtimeConfig; pinned in meta.json
 	ConfirmationDepth uint64
 	Domain            domain.Domain
 	Momenta           ledger.MomentumSource
 	Anchors           AnchorSource
 	Bundles           *BundleStore
 	Retry             RetryPolicy
+	// RollbackReorg holds the operator's -rollback-reorg hashes for
+	// this domain. Boot rolls back to the fork parent only when the
+	// cursor's MomentumHash is one of them and the node no longer holds
+	// the cursor's momentum. Boot logs each other hash once and ignores
+	// it.
+	RollbackReorg []types.Hash
+	// OnProgress, when set, is called while Commit writes a snapshot,
+	// while Boot or a rollback loads one or removes the batch records
+	// above its position, while Boot lists its directories, and while
+	// Boot reads the batch records, checks their bundles and deletes
+	// those of finalized batches. A snapshot write or load calls it
+	// after each step of the snapshot's encoding, and once more when a
+	// load completes, with the snapshot header's InputSeq. A listing,
+	// the removal above a position, the record read, the bundle check
+	// and the deletion call it after each step of entries they list,
+	// read, check or remove. Boot's stale-file sweep and its removal of
+	// records above the cursor pass the cursor's LastInputSeq, or 0
+	// with no cursor; a rollback's removal passes the restored
+	// position's; every later step passes the LastInputSeq of the
+	// position Boot resumes from. Nothing calls it from a timer.
+	OnProgress func(inputSeq uint64)
+}
+
+// progress returns a function that calls c.OnProgress(inputSeq), or
+// nil when c.OnProgress is nil.
+func (c Config) progress(inputSeq uint64) func() {
+	if c.OnProgress == nil {
+		return nil
+	}
+	return func() { c.OnProgress(inputSeq) }
 }
 
 const (
@@ -150,38 +191,97 @@ type Ready struct {
 	Position Position
 	Fresh    bool
 	// Anchor is the finalized anchor this boot read; HaveAnchor is false when no batch for the
-	// domain has ever been finalized. The loop keeps both for the life of the run, since a
-	// rollback has to be reconciled against the same anchor.
+	// domain has ever been finalized. The loop keeps both for the life
+	// of the run, to check its re-derived root at the anchor's index.
 	Anchor     Anchor
 	HaveAnchor bool
 	// VerifyAnchor is set when Anchor lies ahead of Position: the loop must compare its
 	// re-derived root against Anchor.PostStateRoot at exactly Anchor.LastInputSeq before going
 	// past it.
 	VerifyAnchor bool
+	// Unfinalized holds the batch records above Anchor, or every record
+	// when HaveAnchor is false, ascending by BatchID: the records Boot
+	// read in its one pass over batches/. Pass it to Unfinalized.
+	Unfinalized []BatchRecord
+	// Recut is set when boot found recut.json: a commit that replaced
+	// batch records and that the run has not reported yet. RecutFrom
+	// is the lowest batch id that commit replaced.
+	Recut     bool
+	RecutFrom uint64
+	// FirstRecord is the lowest id among the batch records below the
+	// position's NextBatchID that boot keeps, valid when HaveRecords
+	// is set.
+	FirstRecord uint64
+	HaveRecords bool
 }
 
 func halted(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrHalted, fmt.Sprintf(format, args...))
 }
 
-// asHalt makes err wrap ErrHalted unless it already does, or unless it wraps
-// ErrSourceUnavailable, which it returns unchanged: a source that stayed unavailable through its
-// retry budget is not a consistency fault.
+// asHalt makes err wrap ErrHalted unless it already does, or unless
+// it wraps ErrSourceUnavailable or ErrBundleRead, which it returns
+// unchanged: neither is a consistency fault.
 func asHalt(err error) error {
-	if err == nil || errors.Is(err, ErrHalted) || errors.Is(err, ErrSourceUnavailable) {
+	if err == nil || errors.Is(err, ErrHalted) || errors.Is(err, ErrSourceUnavailable) || errors.Is(err, ErrBundleRead) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrHalted, err)
 }
 
+// tmpPrefix starts the name of the temporary file writeFileAtomic
+// and state.SaveSnapshot write before their rename.
+const tmpPrefix = ".tmp-"
+
+// removeStaleTemps removes every regular file whose name starts with
+// tmpPrefix from the domain directory and from its snapshots,
+// bundles, receipts, batches and momentum_hashes directories: the
+// temporary files a write cut short by a crash leaves behind. Boot
+// calls it while the worker holds the domain lock, so no write of
+// this domain is in progress. It lists each directory listStep entries
+// at a time, calling progress, when non-nil, after each read, and
+// removes the files it found once that directory's listing ends. A
+// directory it cannot list or a file it cannot remove is logged and
+// left: a stale temporary file costs disk only.
+func removeStaleTemps(l Layout, progress func()) {
+	for _, dir := range []string{l.Root, l.Snapshots, l.Bundles, l.Receipts, l.Batches, filepath.Dir(l.Momenta)} {
+		var stale []string
+		err := walkDir(dir, progress, func(e os.DirEntry) {
+			if strings.HasPrefix(e.Name(), tmpPrefix) && e.Type().IsRegular() {
+				stale = append(stale, e.Name())
+			}
+		})
+		if err != nil {
+			log.Printf("recovery: list %s for stale temporary files: %v", dir, err)
+			continue
+		}
+		for _, name := range stale {
+			path := filepath.Join(dir, name)
+			if err := os.Remove(path); err != nil {
+				log.Printf("recovery: remove stale temporary file %s: %v", path, err)
+			}
+		}
+	}
+}
+
 func enter(state string) { log.Printf("recovery: %s", state) }
 
-// Boot runs BOOT → LOAD_SNAPSHOT → FIND_RECOVERY_ANCHOR → RECONCILE_FINALIZED_ROOT →
-// REPLAY_POST_ANCHOR's local preconditions and returns the position to resume from. Every
-// consistency fault — a substituted or unloadable snapshot, an anchor-root mismatch, a missing
-// bundle for an un-finalized batch, a reorg deeper than the recorded window — returns an error
-// wrapping ErrHalted. A source still unavailable through its retry budget returns an error
-// wrapping ErrSourceUnavailable instead.
+// Boot runs BOOT → LOAD_SNAPSHOT → FIND_RECOVERY_ANCHOR →
+// RECONCILE_FINALIZED_ROOT → REPLAY_POST_ANCHOR's local preconditions
+// and returns the position to resume from. It lists its directories by
+// name in steps that call OnProgress. It reads every batch record once,
+// in one pass that calls OnProgress, and returns the records above the
+// anchor in Ready.Unfinalized. It first finishes a commit that
+// recut.json records. Once Reconcile has checked an anchor at or below
+// the position, it deletes the record of every batch whose range ends
+// below the anchor's input. Every consistency fault (a substituted or
+// unloadable snapshot, an anchor-root mismatch, a missing bundle for an
+// un-finalized batch, a reorg that replaced the cursor's momentum
+// unless RollbackReorg names the cursor's hash, or a reorg below the
+// recorded window) returns an error wrapping ErrHalted. A source still
+// unavailable through its retry budget returns an error wrapping
+// ErrSourceUnavailable instead. A bundle the file system fails to read
+// or stat returns an error wrapping ErrBundleRead instead.
 func Boot(cfg Config) (Ready, error) {
 	if err := cfg.validate(needDomain | needMomenta | needAnchors | needBundles); err != nil {
 		return Ready{}, err
@@ -201,8 +301,19 @@ func boot(cfg Config) (Ready, error) {
 	var rdy Ready
 
 	enter("BOOT")
-	if err := OpenMeta(cfg.Layout, Meta{DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID, RuntimeConfig: hex.EncodeToString(cfg.RuntimeConfig.Encode())}); err != nil {
+	if err := OpenMeta(cfg.Layout, Meta{DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID}); err != nil {
 		return rdy, err
+	}
+
+	var j recutJournal
+	recut, err := readJSON(cfg.Layout.Recut, maxRecutSize, &j)
+	if err != nil {
+		return rdy, err
+	}
+	if recut {
+		if err := finishRecut(cfg, j); err != nil {
+			return rdy, err
+		}
 	}
 
 	enter("LOAD_SNAPSHOT")
@@ -210,8 +321,16 @@ func boot(cfg Config) (Ready, error) {
 	if err != nil {
 		return rdy, err
 	}
+	removeStaleTemps(cfg.Layout, cfg.progress(pos.LastInputSeq))
+	for _, h := range cfg.RollbackReorg {
+		if !found || h != pos.MomentumHash {
+			log.Printf("recovery: domain %d: -rollback-reorg %d:%s does not name the cursor's momentum; ignored", cfg.DomainID, cfg.DomainID, h)
+		} else {
+			log.Printf("recovery: domain %d: -rollback-reorg %d:%s names the cursor's momentum at height %d; it rolls the domain back whenever the node no longer holds that momentum; remove it once the domain has committed past it", cfg.DomainID, cfg.DomainID, h, pos.MomentumHeight)
+		}
+	}
 	if !found {
-		if err := PruneAbove(cfg.Layout, Position{}); err != nil {
+		if err := PruneAbove(cfg.Layout, Position{}, cfg.progress(0)); err != nil {
 			return rdy, err
 		}
 		store, err := openGenesis(cfg)
@@ -223,26 +342,51 @@ func boot(cfg Config) (Ready, error) {
 		if err := validatePosition(pos); err != nil {
 			return rdy, halted("cursor is malformed: %v", err)
 		}
-		if err := PruneAbove(cfg.Layout, pos); err != nil {
+		if err := PruneAbove(cfg.Layout, pos, cfg.progress(pos.LastInputSeq)); err != nil {
 			return rdy, err
 		}
-		height, ok, err := ForkParent(cfg, pos)
+		height, ok, node, err := ForkParent(cfg, pos)
 		if err != nil {
 			return rdy, err
 		}
-		if !ok {
-			return rdy, halted("reorg deeper than every momentum height this executor still has a record of (window ends at height %d)", pos.MomentumHeight)
-		}
-		if height == pos.MomentumHeight {
+		switch {
+		case !ok:
+			return rdy, halted("reorg deeper than confirmationDepth %d: domain %d: the node's momentum at the cursor's height %d is %s, not the committed %s; the fork is below every momentum height this executor still has a record of: check the node; if the chain did reorg, "+resyncRemedy,
+				cfg.ConfirmationDepth, cfg.DomainID, pos.MomentumHeight, node, pos.MomentumHash, cfg.Layout.Root)
+		case height == pos.MomentumHeight:
 			store, err := loadSnapshot(cfg, pos)
 			if err != nil {
 				return rdy, err
 			}
 			rdy = Ready{Store: store, Position: pos}
-		} else {
+		case !slices.Contains(cfg.RollbackReorg, pos.MomentumHash):
+			return rdy, halted("reorg deeper than confirmationDepth %d: domain %d: the node's momentum at the cursor's height %d is %s, not the committed %s; the fork parent is height %d: check the node; if the chain did reorg, restart the executor with -rollback-reorg %d:%s",
+				cfg.ConfirmationDepth, cfg.DomainID, pos.MomentumHeight, node, pos.MomentumHash, height, cfg.DomainID, pos.MomentumHash)
+		default:
 			enter("ROLLBACK")
 			rdy, err = Rollback(cfg, height)
 			if err != nil {
+				return rdy, err
+			}
+		}
+	}
+
+	// The mark vouches only for records a verified prune removed. A
+	// boot below it rebuilds records the mark would otherwise cover.
+	if rdy.Fresh {
+		if err := os.Remove(cfg.Layout.Pruned); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return rdy, err
+		}
+		if err := syncDir(cfg.Layout.Root); err != nil {
+			return rdy, err
+		}
+	} else {
+		below, ok, err := readPruneMark(cfg.Layout)
+		if err != nil {
+			return rdy, err
+		}
+		if ok && below > rdy.Position.LastInputSeq+1 {
+			if err := writeJSON(cfg.Layout.Pruned, pruneMark{BelowInputSeq: rdy.Position.LastInputSeq + 1}, privateFileMode); err != nil {
 				return rdy, err
 			}
 		}
@@ -261,18 +405,65 @@ func boot(cfg Config) (Ready, error) {
 	}
 	rdy.Anchor, rdy.HaveAnchor = anchor, haveAnchor
 
+	prunable := haveAnchor && !rdy.Fresh && anchor.LastInputSeq <= rdy.Position.LastInputSeq
+	beforeBatchScan()
+	scan, err := scanBatches(cfg.Layout, anchor, haveAnchor, prunable, rdy.Position.NextBatchID, cfg.progress(rdy.Position.LastInputSeq))
+	if err != nil {
+		return rdy, err
+	}
+	afterBatchScan()
+
 	enter("RECONCILE_FINALIZED_ROOT")
-	verify, err := Reconcile(cfg, anchor, haveAnchor, rdy.Position, rdy.Fresh)
+	verify, err := reconcile(cfg, anchor, haveAnchor, rdy.Position, rdy.Fresh, &scan)
 	if err != nil {
 		return rdy, err
 	}
 	rdy.VerifyAnchor = verify
-
-	enter("REPLAY_POST_ANCHOR")
-	if err := checkBundles(cfg, anchor, haveAnchor); err != nil {
+	if err := prune(cfg.Layout, anchor, scan.below, cfg.progress(rdy.Position.LastInputSeq)); err != nil {
 		return rdy, err
 	}
+
+	enter("REPLAY_POST_ANCHOR")
+	if err := checkBundles(cfg, scan.above, cfg.progress(rdy.Position.LastInputSeq)); err != nil {
+		return rdy, err
+	}
+	rdy.Unfinalized = scan.above
+	rdy.FirstRecord, rdy.HaveRecords = scan.firstRecord, scan.haveRecords
+	rdy.Recut, rdy.RecutFrom = recut, j.From
 	return rdy, nil
+}
+
+// finishRecut completes the commit j describes when the cursor on disk
+// is the one it replaced or the one it wrote, and leaves the tree as it
+// is otherwise: any other cursor, or none, means a later rollback, and
+// the commit is already finished or undone.
+func finishRecut(cfg Config, j recutJournal) error {
+	if err := validatePosition(j.Position); err != nil {
+		return halted("%s is malformed: %v: "+resyncRemedy, filepath.Base(cfg.Layout.Recut), err, cfg.Layout.Root)
+	}
+	cur, found, err := ReadCursor(cfg.Layout)
+	if err != nil {
+		return err
+	}
+	if !found || (cur != j.Prev && cur != j.Position) {
+		log.Printf("recovery: domain %d: recut.json names neither the cursor nor the one it replaced; the tree is left as it is", cfg.DomainID)
+		return nil
+	}
+	log.Printf("recovery: domain %d: finishing the commit recut.json records", cfg.DomainID)
+	for _, rec := range j.Records {
+		if err := writeJSON(batchPath(cfg.Layout, rec.BatchID), rec, readFileMode); err != nil {
+			return fmt.Errorf("recovery: write batch record %d: %w", rec.BatchID, err)
+		}
+	}
+	if j.Window != nil {
+		if err := writeMomentumWindow(cfg.Layout, j.Window); err != nil {
+			return err
+		}
+	}
+	if err := writeJSON(cfg.Layout.Cursor, j.Position, privateFileMode); err != nil {
+		return fmt.Errorf("recovery: write cursor: %w", err)
+	}
+	return dropRenumbered(cfg.Layout, j.From, j.Position)
 }
 
 // openGenesis returns an empty store seeded with Domain.Genesis().
@@ -327,7 +518,7 @@ func loadSnapshot(cfg Config, pos Position) (*state.Store, error) {
 			wrongTag++
 			continue
 		}
-		store, err := state.OpenSnapshot(cfg.Layout.Snapshots, info.Name, cfg.STFSpecHash)
+		store, _, err := state.OpenSnapshotHeader(cfg.Layout.Snapshots, info.Name, cfg.STFSpecHash, cfg.progress(info.Header.InputSeq))
 		if err != nil {
 			unloadable++
 			continue
@@ -370,34 +561,32 @@ func withSourceRetry(p RetryPolicy, what string, fn func() error) error {
 	}
 }
 
-// checkBundles is AWAIT_DA: every batch record above the anchor must have its bundle stored.
-func checkBundles(cfg Config, anchor Anchor, haveAnchor bool) error {
-	records, err := ListBatchRecords(cfg.Layout)
-	if err != nil {
-		return err
-	}
+// checkBundles is AWAIT_DA: every record in records, the batch records
+// above the anchor, must have its bundle stored. It calls progress,
+// when non-nil, after each pruneStep records it checks. A stat failure
+// wraps ErrBundleRead and is not a halt.
+func checkBundles(cfg Config, records []BatchRecord, progress func()) error {
 	p := cfg.Retry.WithDefaults()
-	for _, rec := range records {
-		if haveAnchor && rec.LastInputSeq <= anchor.LastInputSeq {
-			continue
-		}
+	for i, rec := range records {
 		present, err := cfg.Bundles.Has(rec.DAHash)
 		if err != nil {
 			return err
 		}
-		if present {
-			continue
-		}
-		enter("AWAIT_DA")
-		for attempt := 0; !present && attempt < p.AwaitDAAttempts; attempt++ {
-			time.Sleep(p.AwaitDAInterval)
-			if present, err = cfg.Bundles.Has(rec.DAHash); err != nil {
-				return err
+		if !present {
+			enter("AWAIT_DA")
+			for attempt := 0; !present && attempt < p.AwaitDAAttempts; attempt++ {
+				time.Sleep(p.AwaitDAInterval)
+				if present, err = cfg.Bundles.Has(rec.DAHash); err != nil {
+					return err
+				}
+			}
+			if !present {
+				return halted("AWAIT_DA: bundle %s of batch %d (inputs %d-%d) is missing after %d re-checks",
+					rec.DAHash, rec.BatchID, rec.FirstInputSeq, rec.LastInputSeq, p.AwaitDAAttempts)
 			}
 		}
-		if !present {
-			return halted("AWAIT_DA: bundle %s of batch %d (inputs %d-%d) is missing after %d re-checks",
-				rec.DAHash, rec.BatchID, rec.FirstInputSeq, rec.LastInputSeq, p.AwaitDAAttempts)
+		if progress != nil && (i+1)%pruneStep == 0 {
+			progress()
 		}
 	}
 	return nil
@@ -407,18 +596,12 @@ func checkBundles(cfg Config, anchor Anchor, haveAnchor bool) error {
 // the domain directory.
 const resyncRemedy = "stop the executor, remove %s and re-sync"
 
-// Unfinalized returns the stored commitment of every batch record above the
-// anchor, ascending by batchId.
-func Unfinalized(l Layout, anchor Anchor, haveAnchor bool) ([]codec.BatchCommitment, error) {
-	records, err := ListBatchRecords(l)
-	if err != nil {
-		return nil, err
-	}
+// Unfinalized returns the stored commitment of each record in records,
+// in order. records is Ready.Unfinalized. Its halts name l's domain
+// directory in the re-sync remedy.
+func Unfinalized(l Layout, records []BatchRecord) ([]codec.BatchCommitment, error) {
 	var out []codec.BatchCommitment
 	for _, rec := range records {
-		if haveAnchor && rec.LastInputSeq <= anchor.LastInputSeq {
-			continue
-		}
 		if len(rec.Commitment) == 0 {
 			return nil, halted("batch record %d has no stored commitment: "+resyncRemedy, rec.BatchID, l.Root)
 		}
@@ -435,16 +618,33 @@ func Unfinalized(l Layout, anchor Anchor, haveAnchor bool) ([]codec.BatchCommitm
 	return out, nil
 }
 
-// Reconcile runs RECONCILE_FINALIZED_ROOT for one position and reports whether the caller must
-// still verify the anchor's root against re-derived state. It branches on fresh before any
-// sequence comparison: a fresh Position is the zero Position, and globalInputIndex starts at 0,
-// so its LastInputSeq is indistinguishable by value from a committed position that consumed
-// exactly index 0. When the anchor lies below the position it verifies against the local
-// BatchRecord whose input range contains the anchor's index, through that record's stored
-// bundle. Boot calls it once; the loop calls it again after every rollback, against the
-// rolled-back position, which re-arms verification when the rollback landed below the anchor and
-// halts when the re-derived stream disagrees with the finalized one at the anchor's index.
+// Reconcile runs RECONCILE_FINALIZED_ROOT for one position and reports
+// whether the caller must still verify the anchor's root against
+// re-derived state. It branches on fresh before any sequence
+// comparison: a fresh Position is the zero Position, and
+// globalInputIndex starts at 0, so its LastInputSeq is
+// indistinguishable by value from a committed position that consumed
+// exactly index 0. When the anchor lies below the position it
+// verifies against the local BatchRecord whose input range contains
+// the anchor's index, through that record's stored bundle. When no
+// local record contains the anchor's input and that input is below
+// pruned.json's mark, it accepts the anchor without a root check: a
+// prune under a verified anchor deleted the records that end below the
+// mark. Boot calls it once, against the rolled-back position after an
+// operator rollback, which re-arms verification when the rollback
+// landed below the anchor and halts when the re-derived stream
+// disagrees with the finalized one at the anchor's index. A bundle the
+// file system fails to read or stat returns an error wrapping
+// ErrBundleRead instead.
 func Reconcile(cfg Config, anchor Anchor, haveAnchor bool, pos Position, fresh bool) (verify bool, err error) {
+	return reconcile(cfg, anchor, haveAnchor, pos, fresh, nil)
+}
+
+// reconcile is Reconcile. scan, when non-nil, is boot's pass over
+// batches/, and reconcile takes the anchor's record from it rather than
+// reading batches/ again. Its own pass collects no records above the
+// anchor.
+func reconcile(cfg Config, anchor Anchor, haveAnchor bool, pos Position, fresh bool, scan *batchScan) (verify bool, err error) {
 	if err := cfg.validate(needBundles); err != nil {
 		return false, err
 	}
@@ -461,31 +661,41 @@ func Reconcile(cfg Config, anchor Anchor, haveAnchor bool, pos Position, fresh b
 		}
 		return false, nil
 	}
-	return false, asHalt(verifyAgainstRecord(cfg, anchor))
+	if scan == nil {
+		s, err := scanBatches(cfg.Layout, anchor, true, false, 0, nil)
+		if err != nil {
+			return false, asHalt(err)
+		}
+		scan = &s
+	}
+	return false, asHalt(verifyAgainstRecord(cfg, anchor, scan.holder))
 }
 
-// verifyAgainstRecord checks the anchor against the local batch record whose input range
-// contains the anchor's index, through that record's stored bundle.
-func verifyAgainstRecord(cfg Config, anchor Anchor) error {
-	records, err := ListBatchRecords(cfg.Layout)
-	if err != nil {
-		return err
-	}
-	var rec *BatchRecord
-	for i := range records {
-		if records[i].FirstInputSeq <= anchor.LastInputSeq && anchor.LastInputSeq <= records[i].LastInputSeq {
-			rec = &records[i]
-			break
-		}
-	}
+// verifyAgainstRecord checks the anchor against rec, the local batch
+// record whose input range contains the anchor's index, or nil, through
+// that record's stored bundle. With no record, it accepts an anchor
+// whose input is below pruned.json's mark and halts otherwise.
+func verifyAgainstRecord(cfg Config, anchor Anchor, rec *BatchRecord) error {
 	if rec == nil {
+		below, ok, err := readPruneMark(cfg.Layout)
+		if err != nil {
+			return err
+		}
+		if ok && anchor.LastInputSeq < below {
+			log.Printf("recovery: domain %d: no local batch record contains the finalized anchor's input %d, which is below input %d, under which a verified anchor pruned the batch records; the anchor is accepted without a root check", cfg.DomainID, anchor.LastInputSeq, below)
+			return nil
+		}
 		return halted("no local batch record contains the finalized anchor's input %d", anchor.LastInputSeq)
 	}
 	bundle, err := cfg.Bundles.Get(rec.DAHash)
+	if errors.Is(err, ErrBundleRead) {
+		return fmt.Errorf("recovery: bundle of batch %d covering finalized input %d: %w", rec.BatchID, anchor.LastInputSeq, err)
+	}
 	if err != nil {
 		return halted("bundle of batch %d covering finalized input %d: %v", rec.BatchID, anchor.LastInputSeq, err)
 	}
-	inputs, err := codec.DecodeBundle(bundle, cfg.RuntimeConfig)
+	widest := codec.WidestRuntimeConfig()
+	inputs, err := codec.DecodeBundle(bundle, widest)
 	if err != nil {
 		return halted("bundle of batch %d does not decode: %v", rec.BatchID, err)
 	}
@@ -493,7 +703,7 @@ func verifyAgainstRecord(cfg Config, anchor Anchor) error {
 		if in.GlobalInputIndex != anchor.LastInputSeq {
 			continue
 		}
-		result, err := codec.DecodeExecutionResult(in.ExecutionResult, cfg.RuntimeConfig)
+		result, err := codec.DecodeExecutionResult(in.ExecutionResult, widest)
 		if err != nil {
 			return halted("execution result at input %d does not decode: %v", in.GlobalInputIndex, err)
 		}
@@ -522,7 +732,9 @@ func anchoredWindow(l Layout, pos Position) ([]MomentumRef, error) {
 // ForkParent returns the highest height of pos's momentum window whose hash the source still
 // agrees with. height == pos.MomentumHeight means the chain still extends what was consumed; a
 // lower height is the fork parent to roll back to; ok == false is a fork below every height this
-// executor still has a record of, which is a halt at both call sites.
+// executor still has a record of, which Boot refuses with a halt. node
+// is the source's hash at pos.MomentumHeight, the window's top; Boot
+// prints it when it halts.
 //
 // The window it compares is anchored on pos, not taken from the file alone: the recorded window
 // when its last entry is exactly {pos.MomentumHeight, pos.MomentumHash}, and the single entry
@@ -530,22 +742,21 @@ func anchoredWindow(l Layout, pos Position) ([]MomentumRef, error) {
 // commit interrupted before its cursor rename leaves once the next boot's PruneAbove has cut its
 // window back to the cursor's height, and defensively any window that does not end at the
 // cursor. pos must be a committed position; pos.MomentumHeight == 0 is a caller bug and returns
-// an error, since a fresh position has consumed nothing and its caller rolls back to genesis
-// without searching.
+// an error.
 //
 // A source whose frontier is below the window's top height, or whose ranged read does not reach
 // it, is unavailable rather than forked: ForkParent retries under the policy and then returns an
 // error wrapping ErrSourceUnavailable that names the lag, never a fork.
-func ForkParent(cfg Config, pos Position) (height uint64, ok bool, err error) {
+func ForkParent(cfg Config, pos Position) (height uint64, ok bool, node types.Hash, err error) {
 	if err := cfg.validate(needMomenta); err != nil {
-		return 0, false, err
+		return 0, false, types.Hash{}, err
 	}
 	if pos.MomentumHeight == 0 {
-		return 0, false, errors.New("recovery: ForkParent needs a committed position, got momentum height 0")
+		return 0, false, types.Hash{}, errors.New("recovery: ForkParent needs a committed position, got momentum height 0")
 	}
 	window, err := anchoredWindow(cfg.Layout, pos)
 	if err != nil {
-		return 0, false, err
+		return 0, false, types.Hash{}, err
 	}
 	top := window[len(window)-1].Height
 
@@ -573,15 +784,15 @@ func ForkParent(cfg Config, pos Position) (height uint64, ok bool, err error) {
 		return nil
 	})
 	if err != nil {
-		return 0, false, err
+		return 0, false, types.Hash{}, err
 	}
 
 	for i := len(window) - 1; i >= 0; i-- {
 		if byHeight[window[i].Height] == window[i].Hash {
-			return window[i].Height, true, nil
+			return window[i].Height, true, byHeight[pos.MomentumHeight], nil
 		}
 	}
-	return 0, false, nil
+	return 0, false, byHeight[pos.MomentumHeight], nil
 }
 
 func momentumHashes(moms []*nom.DetailedMomentum) map[uint64]types.Hash {
@@ -594,18 +805,40 @@ func momentumHashes(moms []*nom.DetailedMomentum) map[uint64]types.Hash {
 	return out
 }
 
-// Rollback restores the executor to the newest committed position at or below forkParent —
-// genesis when no snapshot qualifies, in which case it removes the cursor rather than writing
-// one — rewriting the cursor, deleting every artifact above it, and leaving the momentum window
-// anchored on that cursor: the prune's survivors when their last entry is already
-// {Position.MomentumHeight, Position.MomentumHash}, and that single entry written over them
-// otherwise. All of that happens before the store is opened. forkParent may be 0, which selects
-// genesis: that is how a caller with a fresh position asks to restart from genesis after a reorg.
-// forkParent equal to a committed position's own height is ordinary rather than a call the caller
-// should skip — it is how the loop reloads a store it discarded on a reorg above the cursor — and
-// it retracts nothing. The returned Ready carries Store, Position and Fresh only: it has no
-// anchor knowledge, so the caller runs Reconcile against the returned position, then builds a
-// fresh Follower and Driver there and re-derives forward.
+// beforeRollbackCursor runs in Rollback just before the cursor write
+// or removal. Tests set it to stop Rollback at that point.
+var beforeRollbackCursor = func() {}
+
+// afterRollbackListing runs in Rollback between the snapshot listing
+// and the open of the chosen file. Tests set it to change the file in
+// that window.
+var afterRollbackListing = func() {}
+
+// beforeBatchScan runs in boot just before its one pass over
+// batches/. Tests set it to change batches/ after PruneAbove.
+var beforeBatchScan = func() {}
+
+// afterBatchScan runs in boot just after its one pass over batches/.
+// Tests set it to change batches/ after the pass.
+var afterBatchScan = func() {}
+
+// Rollback restores the executor to the newest committed position at or
+// below forkParent — genesis when no snapshot qualifies, in which case
+// it removes the cursor rather than writing one — rewriting the cursor,
+// deleting every artifact above it, and leaving the momentum window
+// anchored on that cursor: the prune's survivors when their last entry
+// is already {Position.MomentumHeight, Position.MomentumHash}, and that
+// single entry written over them otherwise. Rollback opens the target's
+// store before it writes anything, and the cursor write (the removal,
+// for genesis) is its first write: a failure or crash before it leaves
+// the tree unchanged. The prune and window step follow it, and the next
+// boot's PruneAbove and anchoredWindow finish them when a crash cuts
+// them short. A forkParent below every snapshot selects genesis. A
+// forkParent equal to the cursor's own height retracts nothing: it
+// reloads the cursor's snapshot. The returned Ready carries Store,
+// Position and Fresh only: it has no anchor knowledge, so the caller
+// runs Reconcile against the returned position, then builds a fresh
+// Follower and Driver there and re-derives forward.
 //
 // The window step keeps the prune's survivors only when they end at the new cursor's pair. Every
 // survivor is then at or below forkParent, whose hash the source just confirmed, so the
@@ -637,40 +870,77 @@ func Rollback(cfg Config, forkParent uint64) (Ready, error) {
 
 	if chosen == nil {
 		enter("ROLLBACK to genesis")
-		if err := os.Remove(cfg.Layout.Cursor); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return Ready{}, fmt.Errorf("recovery: remove cursor: %w", err)
-		}
-		if err := PruneAbove(cfg.Layout, Position{}); err != nil {
-			return Ready{}, err
-		}
 		store, err := openGenesis(cfg)
 		if err != nil {
+			return Ready{}, err
+		}
+		beforeRollbackCursor()
+		if err := os.Remove(cfg.Layout.Cursor); err != nil && !errors.Is(err, os.ErrNotExist) {
+			store.Close()
+			return Ready{}, fmt.Errorf("recovery: remove cursor: %w", err)
+		}
+		// The cursor's removal is made durable before PruneAbove
+		// deletes any snapshot, so a power loss cannot keep a cursor
+		// whose snapshot is gone.
+		if err := syncDir(filepath.Dir(cfg.Layout.Cursor)); err != nil {
+			store.Close()
+			return Ready{}, fmt.Errorf("recovery: sync the cursor's directory: %w", err)
+		}
+		if err := PruneAbove(cfg.Layout, Position{}, cfg.progress(0)); err != nil {
+			store.Close()
 			return Ready{}, err
 		}
 		return Ready{Store: store, Fresh: true}, nil
 	}
 
-	pos := chosen.pos
+	afterRollbackListing()
+	// The cursor is written from the header of the bytes OpenSnapshot
+	// verified against the file's name, and only when that header is
+	// the listed one that drove the selection, so the store, the
+	// cursor and the chosen height come from one file.
+	store, hdr, err := state.OpenSnapshotHeader(cfg.Layout.Snapshots, chosen.info.Name, cfg.STFSpecHash, cfg.progress(chosen.info.Header.InputSeq))
+	if err != nil {
+		return Ready{}, halted("rollback snapshot %s at momentum height %d could not be loaded: %v", chosen.info.Name, chosen.pos.MomentumHeight, err)
+	}
+	var pos Position
+	if err := json.Unmarshal(hdr.Meta, &pos); err != nil {
+		store.Close()
+		return Ready{}, halted("rollback snapshot %s at momentum height %d could not be loaded: its position does not decode: %v", chosen.info.Name, chosen.pos.MomentumHeight, err)
+	}
+	if !bytes.Equal(hdr.Meta, chosen.info.Header.Meta) {
+		store.Close()
+		return Ready{}, halted("rollback snapshot %s changed between listing and opening: its header is not the listed one", chosen.info.Name)
+	}
 	enter(fmt.Sprintf("ROLLBACK to momentum height %d", pos.MomentumHeight))
+	root, err := store.Root()
+	if err != nil {
+		store.Close()
+		return Ready{}, halted("rollback snapshot %s at momentum height %d could not be loaded: %v", chosen.info.Name, pos.MomentumHeight, err)
+	}
+	if root != pos.PostStateRoot {
+		store.Close()
+		return Ready{}, halted("rollback snapshot %s at momentum height %d is rooted differently from its header's postStateRoot %s", chosen.info.Name, pos.MomentumHeight, pos.PostStateRoot)
+	}
+	beforeRollbackCursor()
 	if err := writeJSON(cfg.Layout.Cursor, pos, privateFileMode); err != nil {
+		store.Close()
 		return Ready{}, fmt.Errorf("recovery: write cursor: %w", err)
 	}
-	if err := PruneAbove(cfg.Layout, pos); err != nil {
+	if err := PruneAbove(cfg.Layout, pos, cfg.progress(pos.LastInputSeq)); err != nil {
+		store.Close()
 		return Ready{}, err
 	}
 	survivors, err := ReadMomentumWindow(cfg.Layout)
 	if err != nil {
+		store.Close()
 		return Ready{}, err
 	}
 	self := MomentumRef{Height: pos.MomentumHeight, Hash: pos.MomentumHash}
 	if n := len(survivors); n == 0 || survivors[n-1] != self {
 		if err := writeMomentumWindow(cfg.Layout, []MomentumRef{self}); err != nil {
+			store.Close()
 			return Ready{}, err
 		}
-	}
-	store, err := loadSnapshot(cfg, pos)
-	if err != nil {
-		return Ready{}, err
 	}
 	return Ready{Store: store, Position: pos}, nil
 }

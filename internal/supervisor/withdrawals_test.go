@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 )
 
 // --- shared helpers ---
@@ -54,6 +57,16 @@ func l1msg(input uint64, outbox uint32, asset codec.AssetID, amount uint64, src 
 	}
 }
 
+// burnmsg is a kind 2 outbox message.
+func burnmsg(input uint64, outbox uint32, asset codec.AssetID, amount uint64, src types.Hash) codec.OutboxMessage {
+	return codec.OutboxMessage{
+		SourceContract: src,
+		InputIndex:     input,
+		OutboxIndex:    outbox,
+		Target:         codec.L1Burn{Asset: asset, Amount: u256Of(amount)},
+	}
+}
+
 // kind0msg is a kind 0 outbox message.
 func kind0msg(input uint64, outbox uint32) codec.OutboxMessage {
 	return codec.OutboxMessage{
@@ -68,9 +81,9 @@ func kind0msg(input uint64, outbox uint32) codec.OutboxMessage {
 // withdrawalBatch encodes msgs as the batch's leaves, in the given
 // order, which must be ascending by (InputIndex, OutboxIndex). It sets
 // c.OutboxRoot to the leaves' root and c.AssetFlowSummary to the
-// per-asset debit sums of the kind 1 messages, ascending by asset with
-// zero sums left out. It returns one Withdrawal per kind 1 message,
-// carrying its proof.
+// per-asset debit sums of the kind 1 and kind 2 messages, ascending by
+// asset with zero sums left out. It returns one Withdrawal per kind 1
+// or kind 2 message, carrying its proof.
 func withdrawalBatch(t *testing.T, c *codec.BatchCommitment, msgs []codec.OutboxMessage) []ipc.Withdrawal {
 	t.Helper()
 	leaves := make([][]byte, len(msgs))
@@ -87,14 +100,20 @@ func withdrawalBatch(t *testing.T, c *codec.BatchCommitment, msgs []codec.Outbox
 	sums := map[codec.AssetID]*big.Int{}
 	var out []ipc.Withdrawal
 	for i, m := range msgs {
-		l1, ok := m.Target.(codec.L1Withdrawal)
-		if !ok {
+		var asset codec.AssetID
+		var amount codec.U256
+		switch t := m.Target.(type) {
+		case codec.L1Withdrawal:
+			asset, amount = t.Asset, t.Amount
+		case codec.L1Burn:
+			asset, amount = t.Asset, t.Amount
+		default:
 			continue
 		}
-		if sums[l1.Asset] == nil {
-			sums[l1.Asset] = new(big.Int)
+		if sums[asset] == nil {
+			sums[asset] = new(big.Int)
 		}
-		sums[l1.Asset].Add(sums[l1.Asset], new(big.Int).SetBytes(l1.Amount[:]))
+		sums[asset].Add(sums[asset], new(big.Int).SetBytes(amount[:]))
 		out = append(out, ipc.Withdrawal{BatchID: c.BatchID, Message: leaves[i], Proof: proofs[i]})
 	}
 	assets := make([]codec.AssetID, 0, len(sums))
@@ -478,5 +497,169 @@ func TestCheckTotals(t *testing.T) {
 				t.Fatalf("checkTotals = %v, want error %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestWithdrawalStoreReadsRegularFilesOnly(t *testing.T) {
+	good := sampleBatch(t, 1, 7)
+	goodBytes, err := json.Marshal(storedFile{Version: withdrawalStoreVersion, StoredBatch: good})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := func(t *testing.T) (dir, file string) {
+		dir = filepath.Join(t.TempDir(), "withdrawals")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return dir, filepath.Join(dir, "7.json")
+	}
+	padded := func(n int) []byte {
+		return append(append([]byte{}, goodBytes...), bytes.Repeat([]byte(" "), n-len(goodBytes))...)
+	}
+
+	t.Run("symlink", func(t *testing.T) {
+		dir, file := fresh(t)
+		elsewhere := filepath.Join(t.TempDir(), "elsewhere.json")
+		if err := os.WriteFile(elsewhere, goodBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(elsewhere, file); err != nil {
+			t.Fatal(err)
+		}
+		_, err := openWithdrawalStore(dir, 1)
+		if err == nil || !strings.Contains(err.Error(), file) || !strings.Contains(err.Error(), "damaged") {
+			t.Fatalf("openWithdrawalStore = %v, want a damaged-file error naming %s", err, file)
+		}
+	})
+	t.Run("fifo", func(t *testing.T) {
+		dir, file := fresh(t)
+		if err := syscall.Mkfifo(file, 0o600); err != nil {
+			t.Skipf("no FIFO: %v", err)
+		}
+		errc := make(chan error, 1)
+		go func() {
+			_, err := openWithdrawalStore(dir, 1)
+			errc <- err
+		}()
+		select {
+		case err := <-errc:
+			if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Fatalf("openWithdrawalStore = %v, want not a regular file", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("openWithdrawalStore did not return within 10s")
+		}
+	})
+	t.Run("size", func(t *testing.T) {
+		dir, file := fresh(t)
+		if err := os.WriteFile(file, padded(maxWithdrawalFileSize+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openWithdrawalStore(dir, 1); !errors.Is(err, recovery.ErrTooLarge) {
+			t.Fatalf("openWithdrawalStore of a file one byte over the cap = %v, want ErrTooLarge", err)
+		}
+		if err := os.WriteFile(file, padded(maxWithdrawalFileSize), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := openWithdrawalStore(dir, 1)
+		if err != nil {
+			t.Fatalf("openWithdrawalStore of a file at the cap: %v", err)
+		}
+		if n := len(mustBatch(t, s, 7).Withdrawals); n != 3 {
+			t.Fatalf("withdrawals = %d, want 3", n)
+		}
+	})
+	t.Run("after open", func(t *testing.T) {
+		dir, file := fresh(t)
+		if err := os.WriteFile(file, goodBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := openWithdrawalStore(dir, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copyPath := filepath.Join(t.TempDir(), "copy.json")
+		if err := os.WriteFile(copyPath, goodBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(copyPath, file); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Batch(7); err == nil || !strings.Contains(err.Error(), "damaged") {
+			t.Fatalf("Batch(7) through a symlink = %v, want a damaged-file error", err)
+		}
+	})
+}
+
+func TestWithdrawalStoreKeepsBurns(t *testing.T) {
+	src := types.Hash{0x01}
+	c := codec.BatchCommitment{BatchID: 7}
+	ws := withdrawalBatch(t, &c, []codec.OutboxMessage{
+		l1msg(1, 0, assetN(1), 5, src),
+		burnmsg(1, 1, assetN(1), 4, src),
+	})
+	stored := make([]StoredWithdrawal, len(ws))
+	for i, w := range ws {
+		stored[i] = StoredWithdrawal{Message: w.Message, Proof: w.Proof}
+	}
+	dir := filepath.Join(t.TempDir(), "withdrawals")
+	s, err := openWithdrawalStore(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(StoredBatch{DomainID: 1, BatchID: 7, Withdrawals: stored}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	again, err := openWithdrawalStore(dir, 1)
+	if err != nil {
+		t.Fatalf("openWithdrawalStore: %v", err)
+	}
+	got := mustBatch(t, again, 7)
+	if len(got.Withdrawals) != 2 {
+		t.Fatalf("withdrawals = %d, want 2", len(got.Withdrawals))
+	}
+	for i := range stored {
+		if !bytes.Equal(got.Withdrawals[i].Message, stored[i].Message) {
+			t.Fatalf("withdrawal %d differs after a reopen", i)
+		}
+	}
+}
+
+func TestWithdrawalStoreReadsTheLargestBatch(t *testing.T) {
+	proof := make([]byte, 4+33*codec.MaxMerkleProofDepth)
+	binary.BigEndian.PutUint32(proof, codec.MaxMerkleProofDepth)
+	ws := make([]StoredWithdrawal, ipc.MaxHandOffWithdrawals)
+	for i := range ws {
+		m := l1msg(uint64(i/256)+1, uint32(i%256), assetN(1), 1, types.Hash{0x01})
+		b, err := m.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws[i] = StoredWithdrawal{Message: b, Proof: proof}
+	}
+	dir := filepath.Join(t.TempDir(), "withdrawals")
+	s, err := openWithdrawalStore(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(StoredBatch{DomainID: 1, BatchID: 7, Withdrawals: ws}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "7.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() <= 16<<20 || fi.Size() > maxWithdrawalFileSize {
+		t.Fatalf("largest file = %d bytes, want above 16 MiB and at most %d", fi.Size(), maxWithdrawalFileSize)
+	}
+	again, err := openWithdrawalStore(dir, 1)
+	if err != nil {
+		t.Fatalf("openWithdrawalStore: %v", err)
+	}
+	if got := mustBatch(t, again, 7); len(got.Withdrawals) != ipc.MaxHandOffWithdrawals {
+		t.Fatalf("withdrawals = %d, want %d", len(got.Withdrawals), ipc.MaxHandOffWithdrawals)
 	}
 }

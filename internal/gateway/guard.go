@@ -27,18 +27,23 @@ var euid = os.Geteuid
 // PrepareStorage creates storagePath if it is missing and returns its
 // symlink-free form, the only path the gateway may use afterwards.
 // Before it creates anything it refuses a storagePath that is itself a
-// symlink and any symlink component not owned by root or the effective
-// uid, see checkSymlinks. It then resolves the path and walks the
-// resolved path from the root with Lstat, see checkAncestors. That
-// walk is authoritative: the resolved path holds no symlink, and each
-// component is owned by root or the effective uid and not writable by
-// anyone else, so once it passes only a trusted owner can change the
-// path. The storage directory itself must be owned by the effective
-// uid, and it is set to mode 0700.
+// symlink and any symlink component that is owned by neither root nor
+// the effective uid or sits in a directory that another user owns or
+// can write without the sticky bit, see checkSymlinks. It then
+// resolves the path and walks the resolved path from the root with
+// Lstat, see checkAncestors. That walk is authoritative: the resolved
+// path holds no symlink, and each component is owned by root or the
+// effective uid and not writable by anyone else, so once it passes
+// only a trusted owner can change the path. The resolved path must
+// also equal the path checkSymlinks walked, so a link created after
+// that walk, in a directory its creator can write, is refused rather
+// than adopted. The storage directory itself must be owned by the
+// effective uid, and it is set to mode 0700.
 func PrepareStorage(storagePath string) (string, error) {
 	storagePath = filepath.Clean(storagePath)
 	uid := euid()
-	if err := checkSymlinks(storagePath, uid); err != nil {
+	walked, err := checkSymlinks(storagePath, uid)
+	if err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(storagePath, 0o700); err != nil {
@@ -51,6 +56,9 @@ func PrepareStorage(storagePath string) (string, error) {
 	}
 	if err := checkAncestors(resolved, uid); err != nil {
 		return "", err
+	}
+	if resolved != walked {
+		return "", fmt.Errorf("gateway: storagePath %s resolves to %s, not the %s that was checked", storagePath, resolved, walked)
 	}
 	// The storage directory is opened and chmodded after its
 	// ancestors, so the chmod runs only on a path whose every parent
@@ -97,27 +105,33 @@ func secureLeaf(path string, uid int) error {
 // checkSymlinks walks path component by component with Lstat from the
 // root and follows each symlink it meets to its target, so chained
 // links are checked too. It refuses a symlink owned by neither root
-// nor uid, because its owner can repoint it, and refuses path itself
-// being a symlink. Components that do not exist end the walk.
-func checkSymlinks(path string, uid int) error {
+// nor uid, because its owner can repoint it, and a symlink in a
+// directory checkAncestors refuses, because a user who can write that
+// directory can replace the link. It refuses path itself being a
+// symlink. Components that do not exist end the walk. It returns the
+// path the walk ended on, which holds no symlink.
+func checkSymlinks(path string, uid int) (string, error) {
 	path = filepath.Clean(path)
 	for hops := 0; hops < 255; hops++ {
 		link, target, ok, err := firstSymlink(path)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if !ok {
-			return nil
+			return path, nil
 		}
 		if link == path {
-			return fmt.Errorf("gateway: %s is a symlink", path)
+			return "", fmt.Errorf("gateway: %s is a symlink", path)
 		}
 		fi, err := os.Lstat(link)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != 0 && int(st.Uid) != uid {
-			return fmt.Errorf("gateway: symlink %s is owned by uid %d, not root or uid %d", link, st.Uid, uid)
+			return "", fmt.Errorf("gateway: symlink %s is owned by uid %d, not root or uid %d", link, st.Uid, uid)
+		}
+		if err := checkAncestors(link, uid); err != nil {
+			return "", err
 		}
 		rest := path[len(link):]
 		if !filepath.IsAbs(target) {
@@ -125,7 +139,7 @@ func checkSymlinks(path string, uid int) error {
 		}
 		path = filepath.Join(target, rest)
 	}
-	return fmt.Errorf("gateway: too many symlinks in %s", path)
+	return "", fmt.Errorf("gateway: too many symlinks in %s", path)
 }
 
 // firstSymlink returns the first component of path, from the root,

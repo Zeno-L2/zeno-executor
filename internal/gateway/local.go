@@ -13,10 +13,12 @@ import (
 // directories, so a read never trusts a file's size.
 const (
 	// maxBundleBytes is a memory ceiling on one bundle read, not a
-	// protocol bound: no rule bounds the bytes of a bundle, and a
-	// witness is recorded for every distinct key an input reads. A
-	// bundle above the ceiling is never loaded, so the domain stalls
-	// at SYNCING with the size error.
+	// protocol bound. A bundle holds at most 64 records, each bounded
+	// by what its input can pay for, and this executor closes a batch
+	// before its check bytes pass batch.MaxBatchCheckBytes, which is
+	// below this ceiling. A larger bundle comes from another builder or
+	// from one input under a larger runtimeConfig. It is never loaded,
+	// so the domain stalls at SYNCING with the size error.
 	maxBundleBytes = 1 << 30
 	// maxSidecarSize is the receipt sidecar of the most records a
 	// batch holds: a 4-byte count and, per receipt, a 4-byte length

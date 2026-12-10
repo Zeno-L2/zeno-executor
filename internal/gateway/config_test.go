@@ -364,6 +364,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	if _, has := sim["uid"]; has {
 		t.Fatal("simulation sets uid")
 	}
+	if sim["allowUnisolated"] != true {
+		t.Fatalf("simulation.allowUnisolated = %v, want true", sim["allowUnisolated"])
+	}
 
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -385,7 +388,7 @@ func TestExampleConfigLoads(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if cfg.Simulation.MaxConcurrent != 1 || cfg.Simulation.UID != nil ||
-		cfg.Simulation.Enabled == nil || !*cfg.Simulation.Enabled {
+		cfg.Simulation.Enabled == nil || !*cfg.Simulation.Enabled || !cfg.Simulation.AllowUnisolated {
 		t.Fatalf("simulation = %+v", cfg.Simulation)
 	}
 	if cfg.NetworkName != "devnet" {
@@ -393,5 +396,151 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 	if len(cfg.Domains) != 1 || cfg.Domains[0].DomainID != 1 || cfg.Domains[0].Source != "LOCAL" {
 		t.Fatalf("domains = %+v", cfg.Domains)
+	}
+}
+
+func TestLoadConfigPlaintextEndpoint(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw, exec := filepath.Join(tmp, "gw"), filepath.Join(tmp, "exec")
+	if err := os.MkdirAll(exec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	domains := `[{"domainId":1,"source":"LOCAL","executorStoragePath":"` + exec + `"}]`
+	load := func(endpoint, field string) (Config, error) {
+		body := cfgJSON(endpoint, "test", 2, gw, domains)
+		if field != "" {
+			body = strings.Replace(body, `{"znndEndpoint"`, `{`+field+`,"znndEndpoint"`, 1)
+		}
+		return LoadConfig(writeCfg(t, body))
+	}
+
+	for _, ep := range []string{"http://127.0.0.1:35997", "http://127.0.0.2:35997", "http://[::1]:35997", "http://[::ffff:127.0.0.1]:35997", "https://znnd.example:35997", "https://localhost:35997", "HTTPS://znnd.example:35997"} {
+		cfg, err := load(ep, "")
+		if err != nil {
+			t.Fatalf("%s without the field: %v", ep, err)
+		}
+		if cfg.AllowPlaintextZnndEndpoint {
+			t.Errorf("%s: AllowPlaintextZnndEndpoint = true, want false", ep)
+		}
+	}
+
+	refused := []string{
+		"http://znnd:35997", "http://localhost:35997", "http://10.0.0.5:35997", "http://0.0.0.0:35997",
+		"http://localhost.example:35997", "http://user:s3cret@znnd:35997/rpc?key=k",
+		"HTTP://znnd:35997", "HTTP://localhost:35997", "http://[::]:35997", "http://[::ffff:10.0.0.1]:35997",
+	}
+	for _, field := range []string{"", `"allowPlaintextZnndEndpoint":false`} {
+		for _, ep := range refused {
+			_, err := load(ep, field)
+			if !errors.Is(err, ErrConfig) {
+				t.Fatalf("%s with field %q: err = %v, want ErrConfig", ep, field, err)
+			}
+			for _, want := range []string{"allowPlaintextZnndEndpoint", "http://127.0.0.1:<port>"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s: err = %q, want %q", ep, err, want)
+				}
+			}
+			for _, leak := range []string{"s3cret", "key=k"} {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("%s: err = %q leaks %q", ep, err, leak)
+				}
+			}
+		}
+	}
+
+	for _, ep := range refused {
+		cfg, err := load(ep, `"allowPlaintextZnndEndpoint":true`)
+		if err != nil {
+			t.Fatalf("%s with the field true: %v", ep, err)
+		}
+		if !cfg.AllowPlaintextZnndEndpoint {
+			t.Errorf("%s: AllowPlaintextZnndEndpoint = false, want true", ep)
+		}
+	}
+}
+
+func TestLoadConfigRefusesOptInsOnMainnet(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw, exec := filepath.Join(tmp, "gw"), filepath.Join(tmp, "exec")
+	if err := os.MkdirAll(exec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	domains := `[{"domainId":1,"source":"LOCAL","executorStoragePath":"` + exec + `"}]`
+	load := func(network, field string, value bool) (Config, error) {
+		body := cfgJSON("http://127.0.0.1:35997", network, 2, gw, domains)
+		switch field {
+		case "allowPlaintextZnndEndpoint":
+			body = strings.Replace(body, `{"znndEndpoint"`, `{"allowPlaintextZnndEndpoint":`+strconv.FormatBool(value)+`,"znndEndpoint"`, 1)
+		case "simulation.allowUnisolated":
+			body = strings.Replace(body, `"simulation":{"enabled":false}`, `"simulation":{"enabled":false,"allowUnisolated":`+strconv.FormatBool(value)+`}`, 1)
+		}
+		return LoadConfig(writeCfg(t, body))
+	}
+	rows := []struct {
+		network, field string
+		value          bool
+		refused        bool
+	}{
+		{"mainnet", "allowPlaintextZnndEndpoint", true, true},
+		{"mainnet", "simulation.allowUnisolated", true, true},
+		{"mainnet", "allowPlaintextZnndEndpoint", false, false},
+		{"mainnet", "simulation.allowUnisolated", false, false},
+		{"test", "allowPlaintextZnndEndpoint", true, false},
+		{"test", "simulation.allowUnisolated", true, false},
+		{"Mainnet", "allowPlaintextZnndEndpoint", true, false},
+		{"Mainnet", "simulation.allowUnisolated", true, false},
+	}
+	for _, r := range rows {
+		_, err := load(r.network, r.field, r.value)
+		if !r.refused {
+			if err != nil {
+				t.Errorf("%s %s=%v: %v, want it to load", r.network, r.field, r.value, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), r.field) || !strings.Contains(err.Error(), `"mainnet"`) {
+			t.Errorf("%s %s=%v: err = %v, want an ErrConfig naming the field and mainnet", r.network, r.field, r.value, err)
+		}
+	}
+}
+
+func TestConfigCheckNodeChain(t *testing.T) {
+	for _, r := range []struct {
+		network string
+		chain   uint64
+		refused bool
+	}{
+		{"test", 1, true}, {"Mainnet", 1, true}, {"devnet", 1, true},
+		{"mainnet", 3, true}, {"mainnet", 0, true},
+		{"mainnet", 1, false}, {"test", 3, false}, {"test", 0, false},
+	} {
+		t.Run(fmt.Sprintf("%s on chain %d", r.network, r.chain), func(t *testing.T) {
+			cfg := Config{NetworkName: r.network}
+			if r.network == "test" && r.chain == 1 {
+				cfg.AllowPlaintextZnndEndpoint = true
+				cfg.Simulation.AllowUnisolated = true
+			}
+			err := cfg.CheckNodeChain(r.chain)
+			if !r.refused {
+				if err != nil {
+					t.Fatalf("CheckNodeChain = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrConfig) {
+				t.Fatalf("CheckNodeChain = %v, want ErrConfig", err)
+			}
+			for _, want := range []string{strconv.Quote(r.network), fmt.Sprintf("chain %d", r.chain), "or set networkName"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("CheckNodeChain = %q, want it to contain %q", err, want)
+				}
+			}
+		})
 	}
 }

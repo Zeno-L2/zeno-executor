@@ -54,13 +54,12 @@ type FixtureProof struct {
 // where Settlement received two accepted sends and one rejected send, all confirmed in
 // SendHeight.
 type AssignmentFixture struct {
-	PreStateRootEmptyHeight      uint64            `json:"preStateRootEmptyHeight"`
-	PreStateRootSettlementHeight uint64            `json:"preStateRootSettlementHeight"`
-	SendHeight                   uint64            `json:"sendHeight"`
-	ReceiveHeight                uint64            `json:"receiveHeight"`
-	EmptyHeight                  uint64            `json:"emptyHeight"`
-	RejectedSendHash             types.Hash        `json:"rejectedSendHash"`
-	Entries                      []AssignmentEntry `json:"entries"`
+	PreStateRootEmptyHeight uint64            `json:"preStateRootEmptyHeight"`
+	SendHeight              uint64            `json:"sendHeight"`
+	ReceiveHeight           uint64            `json:"receiveHeight"`
+	EmptyHeight             uint64            `json:"emptyHeight"`
+	RejectedSendHash        types.Hash        `json:"rejectedSendHash"`
+	Entries                 []AssignmentEntry `json:"entries"`
 }
 
 // AssignmentEntry has the same leading field names, types and order as ledger.AssignmentEntry.

@@ -21,10 +21,12 @@ import (
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/internal/gateway"
 	"github.com/Zeno-L2/zeno-executor/internal/lease"
+	"github.com/Zeno-L2/zeno-executor/internal/znnd"
 )
 
 func TestExitStatus(t *testing.T) {
@@ -164,11 +166,8 @@ func TestRunUsesResolvedStoragePath(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	waitForNode = func(context.Context, string, func() error, func(string, ...any)) bool { return true }
-	t.Cleanup(func() {
-		afterPrepare = func() {}
-		waitForNode = gateway.WaitForNode
-	})
+	stubNode(t)
+	t.Cleanup(func() { afterPrepare = func() {} })
 
 	res := make(chan int, 1)
 	go func() { res <- run([]string{"-config", writeConfig(t, configured, nil)}) }()
@@ -213,8 +212,7 @@ func TestRunClosesIndexes(t *testing.T) {
 	}
 	storage := filepath.Join(tree, "gw")
 	indexDir := filepath.Join(storage, "1", "index")
-	waitForNode = func(context.Context, string, func() error, func(string, ...any)) bool { return true }
-	t.Cleanup(func() { waitForNode = gateway.WaitForNode })
+	stubNode(t)
 
 	res := make(chan int, 1)
 	go func() { res <- run([]string{"-config", writeConfig(t, storage, nil)}) }()
@@ -249,11 +247,79 @@ func TestRunClosesIndexes(t *testing.T) {
 	_ = db.Close()
 }
 
-// stubNode makes run boot its domains without a znnd node.
+// stubNode makes run boot its domains without a znnd node, on a chain
+// other than mainnet's.
 func stubNode(t *testing.T) {
 	t.Helper()
 	waitForNode = func(context.Context, string, func() error, func(string, ...any)) bool { return true }
-	t.Cleanup(func() { waitForNode = gateway.WaitForNode })
+	nodeFrontier = func(*znnd.Client) (*nom.Momentum, error) {
+		return &nom.Momentum{ChainIdentifier: 3}, nil
+	}
+	t.Cleanup(func() {
+		waitForNode = gateway.WaitForNode
+		nodeFrontier = (*znnd.Client).FrontierMomentum
+	})
+}
+
+func TestRunChecksTheNodeChain(t *testing.T) {
+	runWith := func(t *testing.T, frontier func(*znnd.Client) (*nom.Momentum, error), extra map[string]any, want int, onWait ...func(context.Context)) {
+		t.Helper()
+		tree, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		storage := filepath.Join(tree, "gw")
+		stubNode(t)
+		nodeFrontier = frontier
+		for _, f := range onWait {
+			waitForNode = func(ctx context.Context, _ string, _ func() error, _ func(string, ...any)) bool {
+				f(ctx)
+				return true
+			}
+		}
+
+		res := make(chan int, 1)
+		go func() { res <- run([]string{"-config", writeConfig(t, storage, extra)}) }()
+		select {
+		case got := <-res:
+			if got != want {
+				t.Fatalf("run = %d, want %d", got, want)
+			}
+		case <-time.After(10 * time.Second):
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+			t.Fatal("run did not return")
+		}
+		if _, err := os.Stat(filepath.Join(storage, "1")); err == nil {
+			t.Fatal("run opened the domain's storage")
+		}
+	}
+	chain1 := func(*znnd.Client) (*nom.Momentum, error) {
+		return &nom.Momentum{ChainIdentifier: 1}, nil
+	}
+
+	t.Run("chain 1 with an opt-in", func(t *testing.T) {
+		runWith(t, chain1, map[string]any{"simulation": map[string]any{"enabled": false, "allowUnisolated": true}}, 78)
+	})
+	t.Run("chain 1 with a plaintext opt-in", func(t *testing.T) {
+		runWith(t, chain1, map[string]any{"allowPlaintextZnndEndpoint": true}, 78)
+	})
+	t.Run("read fails", func(t *testing.T) {
+		runWith(t, func(*znnd.Client) (*nom.Momentum, error) { return nil, errors.New("connection refused") }, nil, 1)
+	})
+	t.Run("read fails after a signal", func(t *testing.T) {
+		// run's context is only visible to waitForNode, so the wait
+		// stub captures it and the read stub blocks until the signal
+		// has cancelled it.
+		var runCtx context.Context
+		runWith(t, func(*znnd.Client) (*nom.Momentum, error) {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+			select {
+			case <-runCtx.Done():
+			case <-time.After(5 * time.Second):
+			}
+			return nil, errors.New("connection refused")
+		}, nil, 0, func(ctx context.Context) { runCtx = ctx })
+	})
 }
 
 // requireIndexReopens requires the domain 1 index under storage to
@@ -515,7 +581,7 @@ func TestRunStartsSimulators(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	cfg := writeConfig(t, storage, map[string]any{
-		"simulation": map[string]any{"enabled": true, "maxConcurrent": 1},
+		"simulation": map[string]any{"enabled": true, "maxConcurrent": 1, "allowUnisolated": true},
 		"domains": []map[string]any{
 			{"domainId": 1, "source": "LOCAL", "executorStoragePath": filepath.Join(tree, "exec"), "workerBinary": bin},
 		},

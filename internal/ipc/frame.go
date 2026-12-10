@@ -1,17 +1,28 @@
 // Package ipc is the private channel between the supervisor and one domain worker: a stream of
 // frames, u32 length ‖ u8 type ‖ payload, big-endian, where length counts the type byte and payload.
 //
-// Session rules. The worker sends one request and reads its whole reply before it sends anything
-// else. It sends Committed, Retract, Recovered, Withdrawal and
-// WithdrawalsEnd frames only between requests, and none gets a reply.
-// At boot and after every rollback it sends one Retract, then zero or
-// more Recovered frames, each followed by its hand-off, strictly
-// ascending by batchId and each below that Retract's FromBatchID,
-// before any Committed. The supervisor treats any other order of these
-// frames as malformed. A Retract discards every batchId at or above
-// FromBatchID. A Committed or Recovered for a batchId the supervisor
-// holds must equal the held commitment unless a Retract discarded it
-// first.
+// Session rules. The worker sends one request and reads its whole reply
+// before it sends anything else. It sends Committed, Retract,
+// Recovered, Withdrawal, WithdrawalsEnd and Progress frames only
+// between requests, and none gets a reply. It sends one Progress after
+// each input it executes, one after each step of a snapshot write or
+// load, one after each step of boot's listing of its directories and
+// batch records, removal of records above its position, checks of their
+// bundles and deletion of finalized ones, and one after each stored
+// batch a re-cut reads, never inside a hand-off. At boot and after
+// every rollback it sends one Retract, then zero or more Recovered
+// frames, each followed by its hand-off, strictly ascending by batchId
+// and each below that Retract's FromBatchID, before any Committed. The
+// supervisor treats any other order of these frames as malformed. After
+// a commit that replaces batches the supervisor may hold, the worker
+// sends one Retract whose FromBatchID is the lowest replaced batchId,
+// then that commit's Committed frames. When boot finishes such a commit
+// before the worker reported it, the boot Retract is from that batchId
+// if it is lower than the cursor's, and the records at or above it
+// follow the Recovered frames as Committed frames. A Retract discards
+// every batchId at or above FromBatchID. A Committed or Recovered for a
+// batchId the supervisor holds must equal the held commitment unless a
+// Retract discarded it first.
 //   - FrontierRequest is answered by Frontier or by SourceError.
 //   - MomentaRequest is answered by (Momentum* RangeEnd) or by SourceError. SourceError is valid only
 //     as the first reply frame, so the supervisor must validate and encode a whole range before it
@@ -22,6 +33,8 @@
 //     ordinal NextOrdinal+i.
 //   - CapRequest is answered by Cap or by SourceError. Cap carries one amount per requested
 //     asset, in request order.
+//   - RuntimeConfigRequest is answered by RuntimeConfigs or by
+//     SourceError.
 //   - CursorRequest is answered by Cursor or by SourceError.
 //   - AcceptedRequest is answered by Accepted or by SourceError. Accepted carries at most
 //     MaxAcceptedEntries entries, for consecutive batchIds from FromBatchID, each below its
@@ -31,12 +44,13 @@
 //
 // Hand-off. After each Committed or Recovered for batch B, the worker
 // sends B's hand-off before any other frame: one Withdrawal per kind 1
-// outbox message of B, each with BatchID B, then WithdrawalsEnd{B}.
+// or kind 2 outbox message of B, each with BatchID B, then
+// WithdrawalsEnd{B}.
 //   - B's Withdrawal frames are strictly ascending by the message's
 //     (inputIndex, outboxIndex): each frame's pair is greater than the
 //     previous frame's, so no message is sent twice.
-//   - A batch with no kind 1 message sends WithdrawalsEnd{B} alone.
-//     Kind 0 messages are never sent.
+//   - A batch with neither sends WithdrawalsEnd{B} alone. Kind 0
+//     messages are never sent.
 //   - A hand-off carries at most MaxHandOffWithdrawals Withdrawal
 //     frames, and each Proof places its Message under B's OutboxRoot.
 //   - The worker sends the full hand-off after every Committed and

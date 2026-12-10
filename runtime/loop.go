@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"math/big"
+	"slices"
 	"time"
 
 	"github.com/zenon-network/go-zenon/common/types"
@@ -73,8 +76,23 @@ func (s *commitBoundary) Next() (ledger.Input, bool, error) {
 	return in, ok, err
 }
 
-// loop is the execution loop's state. pos and fresh mirror the last durable position: they come
-// from Ready at boot, from every successful Commit, and from every Rollback's Ready.
+// built is a batch the loop built: its commitment and the fee of each
+// of its inputs whose fee is not zero, by input index.
+type built struct {
+	c    codec.BatchCommitment
+	fees map[uint64]codec.U256
+}
+
+// errFollowSource marks an error from reading Settlement's accepted
+// entries or nextBatchId in follow or recut that is not a halt: the run
+// retries it as a source outage.
+var errFollowSource = errors.New("runtime: accepted-entry read")
+
+// loop is the execution loop's state. pos mirrors the last durable
+// position: it comes from Ready at boot and from every successful
+// Commit. After a re-cut that replaced committed batches, its
+// NextBatchID is the first pending id, below the durable cursor's,
+// until the next commit.
 type loop struct {
 	cfg      Config
 	rcfg     recovery.Config
@@ -97,10 +115,22 @@ type loop struct {
 	accepted []*definition.BatchEntry
 	recheck  bool
 
-	pos   recovery.Position
-	fresh bool
-	// pending holds the commitments of batches built since the last commit.
-	pending []codec.BatchCommitment
+	pos recovery.Position
+	// pending holds the batches built since the last commit.
+	pending []built
+
+	// checked is the lowest id among this executor's own batches that
+	// the run has not matched against Settlement's accepted entry.
+	checked uint64
+	// heightRead is the consumed momentum height at which follow last
+	// read nextBatchId. idle is set when the last pass built no batch.
+	heightRead uint64
+	idle       bool
+	// retract is set while a re-cut has replaced committed batches and
+	// the commit that writes the replacement is not yet reported.
+	// retractFrom is the lowest batch id it replaced.
+	retract     bool
+	retractFrom uint64
 
 	anchor     recovery.Anchor
 	haveAnchor bool
@@ -130,9 +160,11 @@ func sleep(ctx context.Context, d time.Duration) bool {
 func (l *loop) build(rdy recovery.Ready) error {
 	startHeight, startOrdinal := uint64(1), uint64(0)
 	var trail ledger.InputTrail
+	var startHash types.Hash
 	if !rdy.Fresh {
 		startHeight, startOrdinal = rdy.Position.MomentumHeight+1, rdy.Position.NextOrdinal
 		trail = rdy.Position.Trail
+		startHash = rdy.Position.MomentumHash
 	}
 	follower, err := ledger.New(ledger.Config{
 		DomainID:          l.cfg.DomainID,
@@ -140,32 +172,33 @@ func (l *loop) build(rdy recovery.Ready) error {
 		StartHeight:       startHeight,
 		StartOrdinal:      startOrdinal,
 		StartTrail:        trail,
+		StartHash:         startHash,
 		MaxBufferedInputs: commitInputInterval,
 		Source:            l.cfg.Momenta,
 		Assignments:       l.cfg.Assignments,
 		Caps:              l.cfg.Caps,
-		RuntimeConfig:     l.cfg.RuntimeConfig,
+		Configs:           l.cfg.Configs,
 	})
 	if err != nil {
 		return err
 	}
 	boundary := &commitBoundary{follower: follower}
 	driver, err := batch.New(batch.Config{
-		DomainID:      l.cfg.DomainID,
-		ExecutorID:    l.executor,
-		Domain:        l.dom,
-		Store:         rdy.Store,
-		Inputs:        boundary,
-		Bundles:       l.bundles,
-		Receipts:      l.receipts,
-		FirstBatchID:  rdy.Position.NextBatchID,
-		RuntimeConfig: l.cfg.RuntimeConfig,
+		DomainID:     l.cfg.DomainID,
+		ExecutorID:   l.executor,
+		Domain:       l.dom,
+		Store:        rdy.Store,
+		Inputs:       boundary,
+		Bundles:      l.bundles,
+		Receipts:     l.receipts,
+		FirstBatchID: rdy.Position.NextBatchID,
+		OnApplied:    l.cfg.OnProgress,
 	})
 	if err != nil {
 		return err
 	}
 	l.store, l.follower, l.driver, l.boundary = rdy.Store, follower, driver, boundary
-	l.pos, l.fresh = rdy.Position, rdy.Fresh
+	l.pos = rdy.Position
 	l.pending = nil
 	l.accepted, l.recheck = nil, true
 	return nil
@@ -179,7 +212,12 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 	}
 	defer func() { l.store.Close() }()
 
-	if err := l.reportRecovered(); err != nil {
+	l.checked = l.pos.NextBatchID
+	if rdy.HaveRecords {
+		l.checked = rdy.FirstRecord
+	}
+
+	if err := l.reportRecovered(rdy); err != nil {
 		return err
 	}
 
@@ -220,6 +258,20 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 			}
 		}
 
+		if err := l.follow(); err != nil {
+			if !errors.Is(err, errFollowSource) {
+				return err
+			}
+			sourceFailures++
+			if sourceFailures >= policy.SourceAttempts {
+				return fmt.Errorf("%w: accepted-entry source failed %d times in a row: %w", recovery.ErrSourceUnavailable, sourceFailures, err)
+			}
+			if !sleep(ctx, policy.SourceInterval) {
+				return nil
+			}
+			continue
+		}
+
 		id := l.pos.NextBatchID + uint64(len(l.pending))
 		e, err := l.acceptedFor(id)
 		if errors.Is(err, recovery.ErrHalted) {
@@ -251,11 +303,7 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 		var reorg *ledger.ReorgError
 		switch {
 		case errors.As(err, &reorg):
-			if err := l.reorg(); err != nil {
-				return err
-			}
-			sourceFailures = 0
-			continue
+			return halt(fmt.Errorf("reorg deeper than confirmationDepth %d: domain %d: %w; %s: restart the executor: it resumes from the committed cursor, and its boot halts naming the -rollback-reorg entry to use if the reorg also replaced the cursor's momentum", l.cfg.ConfirmationDepth, l.cfg.DomainID, reorg, l.cursorText()))
 		// An assignment halt also matches ledger.ErrSourceRead, so this case precedes that one.
 		case errors.Is(err, recovery.ErrHalted):
 			return err
@@ -274,6 +322,13 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 			continue
 		case errors.Is(err, batch.ErrMisaligned):
 			return l.misaligned(id, err)
+		// A bundle or receipt store failure is transient, as a
+		// recovery.Commit failure is: the driver applied inputs it now
+		// discards, so the run ends unhalted and a restart re-derives
+		// them from the last commit. One that recurs ends in the
+		// supervisor's crash-loop halt.
+		case errors.Is(err, batch.ErrStore):
+			return err
 		case err != nil:
 			return halt(err)
 		}
@@ -286,19 +341,21 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 				}
 				l.accepted = l.accepted[1:]
 				l.recheck = true
+				l.checked = id + 1
 			}
 			if l.verify {
 				if err := l.checkAnchor(b); err != nil {
 					return err
 				}
 			}
-			l.pending = append(l.pending, b.Commitment)
+			l.pending = append(l.pending, built{c: b.Commitment, fees: b.Fees})
 		}
 
 		if err := l.commitStep(); err != nil {
 			return err
 		}
 
+		l.idle = !ok
 		if !ok && !sleep(ctx, pollInterval) {
 			return nil
 		}
@@ -332,14 +389,19 @@ func (l *loop) acceptedFor(id uint64) (*definition.BatchEntry, error) {
 	return nil, nil
 }
 
-// withdrawals rebuilds c's L1 withdrawals from c's stored bundle. Every
-// failure halts: the bundle is this worker's own, boot checked it is
+// withdrawals rebuilds c's L1 withdrawals and burns from c's stored
+// bundle. A bundle the file system fails to read is transient: the
+// error wraps recovery.ErrBundleRead, unhalted, and a restart reads it
+// again. Every other failure halts: boot checked the bundle is
 // present, and Get checks it hashes to c.DAHash.
 func (l *loop) withdrawals(c codec.BatchCommitment) ([]batch.Withdrawal, error) {
 	bundle, err := l.bundles.Get(c.DAHash)
+	if errors.Is(err, recovery.ErrBundleRead) {
+		return nil, fmt.Errorf("batch %d withdrawals: %w", c.BatchID, err)
+	}
 	if err == nil {
 		var ws []batch.Withdrawal
-		if ws, err = batch.Withdrawals(bundle, c.OutboxRoot, l.cfg.RuntimeConfig); err == nil {
+		if ws, err = batch.Withdrawals(bundle, c.OutboxRoot); err == nil {
 			return ws, nil
 		}
 	}
@@ -370,7 +432,7 @@ func (l *loop) commitStep() error {
 	if len(l.pending) == 0 {
 		return nil
 	}
-	last := l.pending[len(l.pending)-1]
+	last := l.pending[len(l.pending)-1].c
 	cp, ok := l.follower.Checkpoint()
 	if !ok {
 		return nil
@@ -394,21 +456,14 @@ func (l *loop) commitStep() error {
 		window[i] = recovery.MomentumRef{Height: m.Height, Hash: m.Hash}
 	}
 	records := make([]recovery.BatchRecord, len(l.pending))
-	for i, c := range l.pending {
-		enc, err := c.Encode()
+	committed := make([]codec.BatchCommitment, len(l.pending))
+	for i, b := range l.pending {
+		rec, err := batchRecord(b)
 		if err != nil {
-			return halt(fmt.Errorf("encode commitment of batch %d: %w", c.BatchID, err))
+			return halt(fmt.Errorf("encode commitment of batch %d: %w", b.c.BatchID, err))
 		}
-		records[i] = recovery.BatchRecord{
-			BatchID:       c.BatchID,
-			Status:        recovery.StatusBuilt,
-			FirstInputSeq: c.FirstInputSeq,
-			LastInputSeq:  c.LastInputSeq,
-			PreStateRoot:  c.PreStateRoot,
-			PostStateRoot: c.PostStateRoot,
-			DAHash:        c.DAHash,
-			Commitment:    enc,
-		}
+		records[i] = rec
+		committed[i] = b.c
 	}
 	// Every recovery.Commit failure is transient. That covers its write failures and its
 	// pre-write checks (config, malformed position, window contiguity, window end against the
@@ -418,14 +473,50 @@ func (l *loop) commitStep() error {
 	if err := recovery.Commit(l.rcfg, l.store, pos, records, window); err != nil {
 		return err
 	}
-	committed := l.pending
-	l.pos, l.fresh, l.pending = pos, false, nil
+	l.pos, l.pending = pos, nil
+	if l.retract && l.cfg.OnRecover != nil {
+		if err := l.cfg.OnRecover(l.retractFrom, nil, l.withdrawals); err != nil {
+			return fmt.Errorf("runtime: report replaced batches: %w", err)
+		}
+	}
 	if l.cfg.OnCommit != nil {
 		if err := l.cfg.OnCommit(committed, l.withdrawals); err != nil {
 			return fmt.Errorf("runtime: report committed batches: %w", err)
 		}
 	}
+	if l.retract {
+		if err := recovery.ClearRecut(l.rcfg.Layout); err != nil {
+			return fmt.Errorf("runtime: %w", err)
+		}
+		l.retract = false
+	}
 	return nil
+}
+
+// batchRecord is the stored record of b: its commitment's fields and
+// the fee of each input whose fee is not zero, ascending by input
+// index.
+func batchRecord(b built) (recovery.BatchRecord, error) {
+	c := b.c
+	enc, err := c.Encode()
+	if err != nil {
+		return recovery.BatchRecord{}, err
+	}
+	rec := recovery.BatchRecord{
+		BatchID:       c.BatchID,
+		Status:        recovery.StatusBuilt,
+		FirstInputSeq: c.FirstInputSeq,
+		LastInputSeq:  c.LastInputSeq,
+		PreStateRoot:  c.PreStateRoot,
+		PostStateRoot: c.PostStateRoot,
+		DAHash:        c.DAHash,
+		Commitment:    enc,
+	}
+	for _, index := range slices.Sorted(maps.Keys(b.fees)) {
+		f := b.fees[index]
+		rec.InputFees = append(rec.InputFees, recovery.InputFee{InputSeq: index, Fee: new(big.Int).SetBytes(f[:])})
+	}
+	return rec, nil
 }
 
 // checkAnchor compares the finalized anchor's root against the root this run derived at the
@@ -443,7 +534,8 @@ func (l *loop) checkAnchor(b batch.Batch) error {
 		// canonical stream itself.
 		return halt(fmt.Errorf("finalized anchor's input %d is not in the derived stream (next batch starts at %d)", seq, b.Commitment.FirstInputSeq))
 	}
-	inputs, err := codec.DecodeBundle(b.Bundle, l.cfg.RuntimeConfig)
+	cfg := codec.WidestRuntimeConfig()
+	inputs, err := codec.DecodeBundle(b.Bundle, cfg)
 	if err != nil {
 		return halt(fmt.Errorf("decode bundle of batch %d: %w", b.Commitment.BatchID, err))
 	}
@@ -451,7 +543,7 @@ func (l *loop) checkAnchor(b batch.Batch) error {
 		if in.GlobalInputIndex != seq {
 			continue
 		}
-		result, err := codec.DecodeExecutionResult(in.ExecutionResult, l.cfg.RuntimeConfig)
+		result, err := codec.DecodeExecutionResult(in.ExecutionResult, cfg)
 		if err != nil {
 			return halt(fmt.Errorf("decode execution result at input %d: %w", seq, err))
 		}
@@ -464,70 +556,397 @@ func (l *loop) checkAnchor(b batch.Batch) error {
 	return halt(fmt.Errorf("batch %d has no record at the finalized anchor's input %d", b.Commitment.BatchID, seq))
 }
 
-// reorg handles a *ledger.ReorgError: it drops the uncommitted records, the driver and the
-// store, rolls back to the fork parent of the committed position — or to genesis when nothing
-// has been committed — re-runs Reconcile against the rolled-back position, and rebuilds.
-//
-// The ForkParent search usually returns the committed position's own height, because the
-// follower's own last consumed height is above the last commit whenever any momentum has been
-// consumed since. The rollback there retracts nothing: it reloads the store this method just
-// discarded, from the cursor's own snapshot, and leaves the recorded window as it stands.
-//
-// The follower built afterwards starts at the rolled-back Position, so its next expected
-// ordinal rolls back with the cursor.
-func (l *loop) reorg() error {
-	log.Printf("runtime: reorg detected at committed momentum height %d, rolling back", l.pos.MomentumHeight)
-	l.pending = nil
-	l.store.Close()
-
-	var (
-		rdy recovery.Ready
-		err error
-	)
-	if l.fresh {
-		rdy, err = recovery.Rollback(l.rcfg, 0)
-	} else {
-		height, ok, ferr := recovery.ForkParent(l.rcfg, l.pos)
-		if ferr != nil {
-			if errors.Is(ferr, recovery.ErrSourceUnavailable) {
-				return ferr
-			}
-			return halt(ferr)
-		}
-		if !ok {
-			return halt(fmt.Errorf("reorg below every momentum height this executor has a record of (committed height %d)", l.pos.MomentumHeight))
-		}
-		rdy, err = recovery.Rollback(l.rcfg, height)
+// cursorText names the committed cursor for a halt message.
+func (l *loop) cursorText() string {
+	if l.pos.MomentumHeight == 0 {
+		return "no committed cursor yet"
 	}
-	if err != nil {
-		return halt(err)
-	}
-
-	verify, err := recovery.Reconcile(l.rcfg, l.anchor, l.haveAnchor, rdy.Position, rdy.Fresh)
-	if err != nil {
-		rdy.Store.Close()
-		return halt(err)
-	}
-	l.verify = verify
-	if err := l.build(rdy); err != nil {
-		rdy.Store.Close()
-		return halt(err)
-	}
-	return l.reportRecovered()
+	return fmt.Sprintf("the committed cursor is momentum %d %s", l.pos.MomentumHeight, l.pos.MomentumHash)
 }
 
-// reportRecovered hands OnRecover the commitments of every batch the run holds above the
-// finalized anchor, at the position the loop has just reached.
-func (l *loop) reportRecovered() error {
-	if l.cfg.OnRecover == nil {
+// reportRecovered reports what boot read to the supervisor. from is the
+// position's NextBatchID, lowered to the lowest id of a replacing
+// commit boot finished when that is lower. The commitments of
+// rdy.Unfinalized below from go to OnRecover, and those at or above it
+// go to OnCommit when there are any. When boot found recut.json, it is
+// removed once both calls returned.
+func (l *loop) reportRecovered(rdy recovery.Ready) error {
+	from := l.pos.NextBatchID
+	if rdy.Recut && rdy.RecutFrom < from {
+		from = rdy.RecutFrom
+	}
+	if l.cfg.OnRecover != nil || (rdy.Recut && l.cfg.OnCommit != nil) {
+		cs, err := recovery.Unfinalized(l.rcfg.Layout, rdy.Unfinalized)
+		if err != nil {
+			return halt(err)
+		}
+		var below, above []codec.BatchCommitment
+		for _, c := range cs {
+			if c.BatchID < from {
+				below = append(below, c)
+			} else {
+				above = append(above, c)
+			}
+		}
+		if l.cfg.OnRecover != nil {
+			if err := l.cfg.OnRecover(from, below, l.withdrawals); err != nil {
+				return fmt.Errorf("runtime: report recovered batches: %w", err)
+			}
+		}
+		if len(above) > 0 && l.cfg.OnCommit != nil {
+			if err := l.cfg.OnCommit(above, l.withdrawals); err != nil {
+				return fmt.Errorf("runtime: report committed batches: %w", err)
+			}
+		}
+	}
+	if rdy.Recut {
+		if err := recovery.ClearRecut(l.rcfg.Layout); err != nil {
+			return fmt.Errorf("runtime: %w", err)
+		}
+	}
+	return nil
+}
+
+// sourceErr marks err, a failed read of Settlement's accepted entries
+// or nextBatchId, as a source outage the run retries. An error wrapping
+// recovery.ErrHalted is returned as it is.
+func sourceErr(err error) error {
+	if errors.Is(err, recovery.ErrHalted) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errFollowSource, err)
+}
+
+// follow compares this executor's own batches, from checked up, with
+// Settlement's accepted entries. A batch that matches advances checked.
+// The first difference halts the domain when the entry names this
+// executor's pillar, and otherwise re-cuts the own batches from it.
+//
+// It reads nextBatchId once per consumed momentum height while own
+// batches stay unchecked and the previous pass built nothing:
+// Settlement's nextBatchId at the confirmed height changes only when
+// that height moves. It leaves recheck and accepted to acceptedFor.
+func (l *loop) follow() error {
+	own := l.pos.NextBatchID + uint64(len(l.pending))
+	if l.checked >= own {
 		return nil
 	}
-	cs, err := recovery.Unfinalized(l.rcfg.Layout, l.anchor, l.haveAnchor)
+	if l.checked >= l.chainNext && !l.recheck {
+		recent := l.follower.RecentMomenta()
+		if !l.idle || len(recent) == 0 || recent[len(recent)-1].Height == l.heightRead {
+			return nil
+		}
+		n, err := l.cfg.Cursor.NextBatchID(l.cfg.DomainID)
+		if err != nil {
+			return sourceErr(err)
+		}
+		l.heightRead, l.chainNext = recent[len(recent)-1].Height, n
+		if l.checked >= l.chainNext {
+			return nil
+		}
+	}
+
+	for first := true; first || (l.checked < own && l.checked < l.chainNext); first = false {
+		next, entries, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, l.checked)
+		if err != nil {
+			return sourceErr(err)
+		}
+		l.chainNext = next
+		if len(entries) == 0 {
+			return nil
+		}
+		for i, e := range entries {
+			if l.checked >= own {
+				break
+			}
+			b, err := l.ownBatch(l.checked)
+			if err != nil {
+				return err
+			}
+			err = settlement.EntryMatches(e, b.c)
+			if err == nil {
+				l.checked++
+				continue
+			}
+			if e.ExecutorPillar == l.cfg.PillarName {
+				return l.misaligned(l.checked, err)
+			}
+			return l.recut(l.checked, entries[i:])
+		}
+	}
+	return nil
+}
+
+// resync halts the domain with the re-sync remedy: the records a re-cut
+// needs are not on disk as it needs them.
+func (l *loop) resync(format string, args ...any) error {
+	return halt(fmt.Errorf("%s: stop the executor, remove %s and re-sync", fmt.Sprintf(format, args...), l.rcfg.Layout.Root))
+}
+
+// ownBatch returns this executor's batch id: from pending when id is at
+// or above the durable NextBatchID, else from its stored record, with
+// the fee of each input from the record's input fees. A record the file
+// system fails to read is returned unhalted, and a missing record or a
+// fee that does not fit halts with the re-sync remedy.
+func (l *loop) ownBatch(id uint64) (built, error) {
+	if id >= l.pos.NextBatchID {
+		i := id - l.pos.NextBatchID
+		if i >= uint64(len(l.pending)) {
+			return built{}, l.resync("batch %d is not one of this executor's batches", id)
+		}
+		return l.pending[i], nil
+	}
+	rec, ok, err := recovery.ReadBatchRecord(l.rcfg.Layout, id)
 	if err != nil {
+		return built{}, fmt.Errorf("runtime: %w", err)
+	}
+	if !ok {
+		return built{}, l.resync("the record of batch %d is missing", id)
+	}
+	cs, err := recovery.Unfinalized(l.rcfg.Layout, []recovery.BatchRecord{rec})
+	if err != nil {
+		return built{}, err
+	}
+	b := built{c: cs[0]}
+	for _, f := range rec.InputFees {
+		fee, err := codec.U256FromBig(f.Fee)
+		if err != nil {
+			return built{}, l.resync("batch %d: the fee of input %d: %v", id, f.InputSeq, err)
+		}
+		if b.fees == nil {
+			b.fees = map[uint64]codec.U256{}
+		}
+		b.fees[f.InputSeq] = fee
+	}
+	return b, nil
+}
+
+// ownRecords hands out the records of own batches from next up to end,
+// in input order, loading one stored batch at a time.
+type ownRecords struct {
+	l         *loop
+	next, end uint64
+	cur       []batch.Record
+}
+
+// load reads own batch next into cur. A bundle or sidecar the file
+// system fails to read is returned unhalted, and every other failure
+// halts with the re-sync remedy.
+func (s *ownRecords) load() error {
+	l := s.l
+	b, err := l.ownBatch(s.next)
+	if err != nil {
+		return err
+	}
+	c := b.c
+	bundle, err := l.bundles.Get(c.DAHash)
+	if err == nil {
+		var sidecar []byte
+		if sidecar, err = l.receipts.Get(c.DAHash); err == nil {
+			if s.cur, err = batch.Records(c, bundle, sidecar, b.fees); err == nil {
+				s.next++
+				if l.cfg.OnProgress != nil {
+					l.cfg.OnProgress(c.LastInputSeq)
+				}
+				return nil
+			}
+		}
+	}
+	if errors.Is(err, recovery.ErrBundleRead) {
+		return fmt.Errorf("batch %d: %w", c.BatchID, err)
+	}
+	return l.resync("batch %d cannot be rebuilt from its stored files: %v", c.BatchID, err)
+}
+
+// take returns the records from input first to input last, across
+// loaded batches. The first record must be input first and input last
+// must be one of the records, else the batch id Settlement accepted
+// does not reproduce.
+func (s *ownRecords) take(id, first, last uint64) ([]batch.Record, error) {
+	var out []batch.Record
+	for {
+		if len(s.cur) == 0 {
+			if s.next >= s.end {
+				return nil, s.l.misaligned(id, fmt.Errorf("this executor's inputs end at %d, before the accepted batch's last input %d", s.lastTaken(out), last))
+			}
+			if err := s.load(); err != nil {
+				return nil, err
+			}
+		}
+		r := s.cur[0]
+		if len(out) == 0 && r.Index() != first {
+			return nil, s.l.misaligned(id, fmt.Errorf("the accepted batch starts at input %d and this executor's next input is %d", first, r.Index()))
+		}
+		if r.Index() > last {
+			return nil, s.l.misaligned(id, fmt.Errorf("the accepted batch's last input %d is not one of this executor's inputs", last))
+		}
+		out = append(out, r)
+		s.cur = s.cur[1:]
+		if r.Index() == last {
+			return out, nil
+		}
+	}
+}
+
+// lastTaken is the index of the last record in out, or 0 when it is
+// empty.
+func (s *ownRecords) lastTaken(out []batch.Record) uint64 {
+	if len(out) == 0 {
+		return 0
+	}
+	return out[len(out)-1].Index()
+}
+
+// rest returns every record not yet taken, up to the last own batch.
+func (s *ownRecords) rest() ([]batch.Record, error) {
+	out := s.cur
+	s.cur = nil
+	for s.next < s.end {
+		if err := s.load(); err != nil {
+			return nil, err
+		}
+		out = append(out, s.cur...)
+		s.cur = nil
+	}
+	return out, nil
+}
+
+// nextSet returns the untaken rest of the loaded batch when it is not
+// empty, else the next own batch whole. It reports false when none is
+// left.
+func (s *ownRecords) nextSet() ([]batch.Record, bool, error) {
+	if len(s.cur) == 0 {
+		if s.next >= s.end {
+			return nil, false, nil
+		}
+		if err := s.load(); err != nil {
+			return nil, false, err
+		}
+	}
+	out := s.cur
+	s.cur = nil
+	return out, true, nil
+}
+
+// recut rebuilds this executor's own batches from k so that they follow
+// Settlement's accepted entries, which entries holds from batch k. It
+// rebuilds each accepted batch from the records of inputs the executor
+// already executed and checks it against its entry. When an entry ends
+// past the last executed input, the records after the last followed
+// input become the open batch the aligned build continues from L1
+// inputs. When the entries run out first, the rest of the own batch
+// that held the last followed input forms one batch and every later own
+// batch keeps its inputs whole under the next id. The result replaces
+// the pending batches from k at the next commit; nothing is executed
+// again.
+//
+// A re-cut set is a subset of a set the driver admitted, so it stays
+// within every per-batch cap. Its refunds pass the per-batch refund
+// check because each refund is at most its own input's deposit, which
+// the set also holds (see batch.CheckEffects).
+func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
+	own := l.pos.NextBatchID + uint64(len(l.pending))
+	last, err := l.ownBatch(own - 1)
+	if err != nil {
+		return err
+	}
+	lastBuilt := last.c.LastInputSeq
+	src := &ownRecords{l: l, next: k, end: own}
+
+	start, err := l.ownBatch(k)
+	if err != nil {
+		return err
+	}
+	if start.c.FirstInputSeq != entries[0].FirstInputSeq {
+		return l.resync("batch %d: Settlement's accepted batch starts at input %d and this executor's at input %d, so the records this executor needs to follow it are gone", k, entries[0].FirstInputSeq, start.c.FirstInputSeq)
+	}
+
+	var out []built
+	var open []batch.Record
+	id, win, openSet := k, entries, false
+	for {
+		if len(win) == 0 && id < l.chainNext {
+			next, fetched, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, id)
+			if err != nil {
+				return sourceErr(err)
+			}
+			l.chainNext, win = next, fetched
+		}
+		if len(win) == 0 {
+			break
+		}
+		e := win[0]
+		if e.LastInputSeq > lastBuilt {
+			if open, err = src.rest(); err != nil {
+				return err
+			}
+			if len(open) > 0 && open[0].Index() != e.FirstInputSeq {
+				return l.misaligned(id, fmt.Errorf("the accepted batch starts at input %d and this executor's next input is %d", e.FirstInputSeq, open[0].Index()))
+			}
+			openSet = true
+			break
+		}
+		recs, err := src.take(id, e.FirstInputSeq, e.LastInputSeq)
+		if err != nil {
+			return err
+		}
+		b, err := l.driver.Assemble(id, recs)
+		if err != nil {
+			if errors.Is(err, batch.ErrStore) {
+				return err
+			}
+			return halt(err)
+		}
+		if err := settlement.EntryMatches(e, b.Commitment); err != nil {
+			return l.misaligned(id, err)
+		}
+		out = append(out, built{c: b.Commitment, fees: b.Fees})
+		id++
+		win = win[1:]
+	}
+	followed := id
+
+	if !openSet {
+		for {
+			set, ok, err := src.nextSet()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				break
+			}
+			b, err := l.driver.Assemble(id, set)
+			if err != nil {
+				if errors.Is(err, batch.ErrStore) {
+					return err
+				}
+				return halt(err)
+			}
+			out = append(out, built{c: b.Commitment, fees: b.Fees})
+			id++
+		}
+	}
+	if err := l.driver.Resume(id, open); err != nil {
 		return halt(err)
 	}
-	if err := l.cfg.OnRecover(l.pos.NextBatchID, cs, l.withdrawals); err != nil {
-		return fmt.Errorf("runtime: report recovered batches: %w", err)
+
+	if k < l.pos.NextBatchID {
+		if !l.retract || k < l.retractFrom {
+			l.retractFrom = k
+		}
+		l.retract = true
+		l.pos.NextBatchID = k
+		l.pending = out
+	} else {
+		l.pending = append(l.pending[:k-l.pos.NextBatchID], out...)
 	}
+	l.checked, l.accepted = followed, win
+
+	cont := ""
+	if openSet {
+		cont = fmt.Sprintf(" and continues batch %d from L1 inputs", id)
+	}
+	log.Printf("runtime: domain %d: Settlement accepted pillar %q's batch %d over inputs %d-%d; this executor re-cut its batches from %d into %d batches%s",
+		l.cfg.DomainID, entries[0].ExecutorPillar, entries[0].BatchId, entries[0].FirstInputSeq, entries[0].LastInputSeq, k, len(out), cont)
 	return nil
 }

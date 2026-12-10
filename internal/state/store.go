@@ -29,11 +29,12 @@ type Store struct {
 }
 
 // newStore builds the tree once from leaves (O(N log N), once per
-// open).
-func newStore(leaves map[trie.Path][]byte) *Store {
+// open). It adds each leaf's encoded size to m.
+func newStore(leaves map[trie.Path][]byte, m *meter) *Store {
 	tree := trie.NewCompactTree()
 	for p, v := range leaves {
 		tree.Insert(p, v)
+		m.add(36 + len(v))
 	}
 	return &Store{leaves: leaves, tree: tree}
 }

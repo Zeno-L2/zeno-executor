@@ -60,15 +60,14 @@ func bootRecord(ctx context.Context, s Settlement, domainID uint32, timeout time
 	return rec, nil
 }
 
-// OpenChain boots one domain's engine. It opens the gateway's
-// finalized state from its newest snapshot, checked against
-// Settlement, or from genesis, opens and reconciles the domain's
-// index, and discards the domain's cache when the snapshot or the
-// index cannot be trusted. Its Settlement reads end when ctx does.
-// When the read of the domain record fails, it returns a chain whose
-// first Poll finishes the boot, once the read succeeds, if a snapshot
-// exists, and otherwise a chain unpinned at genesis whose first Poll
-// that reads the record pins it. Neither deletes the cache.
+// OpenChain boots one domain's engine. It opens the gateway's finalized
+// state from its newest snapshot, checked against Settlement, or from
+// genesis, opens and reconciles the domain's index, and discards the
+// domain's cache when the snapshot or the index cannot be trusted. Its
+// Settlement reads end when ctx does. When the read of the domain
+// record fails, it returns a chain whose first Poll finishes the boot,
+// once the read succeeds, if a snapshot exists, and otherwise a chain
+// at genesis with no runtimeConfig. Neither deletes the cache.
 func OpenChain(ctx context.Context, storagePath string, d DomainConfig, s Settlement, senders SenderSource, logf func(format string, args ...any)) (*Chain, error) {
 	switch d.Source {
 	case "LOCAL":
@@ -101,8 +100,8 @@ func OpenChain(ctx context.Context, storagePath string, d DomainConfig, s Settle
 			// opens the cache.
 			return deferredChain(storagePath, d, s, src, senders, logf), nil
 		}
-		// With no snapshot the domain starts unpinned at genesis, and the
-		// first Poll that reads the record pins it.
+		// With no snapshot the domain starts at genesis, and the first
+		// Poll that reads the record sets its runtimeConfig.
 		rec = nil
 	}
 	return openChainWith(ctx, storagePath, d, s, src, senders, rec, logf)
@@ -147,7 +146,7 @@ func deferredChain(storagePath string, d DomainConfig, s Settlement, src Source,
 		c.cfg.Final, c.cfg.Start, c.cfg.RuntimeConfig = nc.cfg.Final, nc.cfg.Start, nc.cfg.RuntimeConfig
 		c.mu.Lock()
 		c.cfg.Index = nc.cfg.Index
-		c.finalized, c.finalVersion, c.pinned = nc.finalized, nc.finalVersion, nc.pinned
+		c.finalized, c.finalVersion, c.current = nc.finalized, nc.finalVersion, nc.current
 		c.status, c.inconsistentAt = nc.status, nc.inconsistentAt
 		c.mu.Unlock()
 		c.boot = nil
@@ -190,13 +189,13 @@ func openChainWith(ctx context.Context, storagePath string, d DomainConfig, s Se
 	} else {
 		logf("gateway: domain %d: booted at genesis", d.DomainID)
 	}
-	var pin *codec.RuntimeConfig
+	var cur *codec.RuntimeConfig
 	if rec != nil {
 		if cfg, err := codec.DecodeRuntimeConfig(rec.RuntimeConfig); err != nil {
 			logf("gateway: domain %d: the domain's runtimeConfig is refused: %v; the domain is INCONSISTENT once polled", d.DomainID, err)
 		} else {
-			pin = &cfg
-			logf("gateway: domain %d: serving under runtimeConfig %x", d.DomainID, rec.RuntimeConfig)
+			cur = &cfg
+			logf("gateway: domain %d: simulating under runtimeConfig %x", d.DomainID, rec.RuntimeConfig)
 		}
 	}
 	c := NewChain(ChainConfig{
@@ -207,7 +206,7 @@ func openChainWith(ctx context.Context, storagePath string, d DomainConfig, s Se
 		Start:         start,
 		Snapshots:     cachePathsFor(storagePath, d.DomainID).snapshots,
 		Index:         idx,
-		RuntimeConfig: pin,
+		RuntimeConfig: cur,
 		Logf:          logf,
 	})
 	if bad != nil {
@@ -216,10 +215,64 @@ func openChainWith(ctx context.Context, storagePath string, d DomainConfig, s Se
 	return c, nil
 }
 
+// requireArchive checks, before a rebuild discards the domain's cache,
+// that the node serves a Settlement proof at the height batch 0 was
+// submitted at. A replay also reads chunked-input proofs below that
+// height, so a node that passes can still fail a later read. It reads
+// nothing old, and returns nil, when
+// Settlement has accepted no batch of the domain at the confirmed
+// height or does not show batch 0's entry there. It returns an error
+// wrapping settlement.ErrStateNotRetained when the node pruned that
+// height, and the read's own error when the read fails otherwise; the
+// cache stays as it is either way. Each read fails after timeout or
+// when ctx ends.
+func requireArchive(ctx context.Context, s Settlement, domainID uint32, timeout time.Duration) error {
+	fail := func(err error) error {
+		return fmt.Errorf("gateway: domain %d: the cache is kept: the rebuild needs old Settlement state and the probe failed: %w", domainID, err)
+	}
+	h, err := withDeadline(ctx, timeout, s.ConfirmedHeight)
+	if err != nil {
+		return fail(err)
+	}
+	at := func(height uint64) (timedView, error) {
+		v, err := withDeadline(ctx, timeout, func() (SettlementView, error) { return s.At(height) })
+		return timedView{ctx: ctx, timeout: timeout, view: v}, err
+	}
+	v, err := at(h)
+	if err != nil {
+		return fail(err)
+	}
+	cur, err := v.InputSequenceCursor(domainID)
+	if err != nil {
+		return fail(err)
+	}
+	if cur.NextBatchId == 0 {
+		return nil
+	}
+	e, ok, err := v.BatchEntry(domainID, 0)
+	if err != nil {
+		return fail(err)
+	}
+	if !ok || e.SubmittedAtHeight == 0 || e.SubmittedAtHeight >= h {
+		return nil
+	}
+	old, err := at(e.SubmittedAtHeight)
+	if err != nil {
+		return fail(err)
+	}
+	if _, err := old.InputSequenceCursor(domainID); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
 // rebuildCache discards the domain's cache for reason and opens an
 // empty finalized state and index. A second index damage is an error,
 // never another rebuild.
 func rebuildCache(ctx context.Context, storagePath string, domainID uint32, s Settlement, rec *definition.DomainRecord, senders SenderSource, reason string, logf func(format string, args ...any)) (*state.Store, *BatchHead, *Index, error) {
+	if err := requireArchive(ctx, s, domainID, readTimeout); err != nil {
+		return nil, nil, nil, err
+	}
 	logf("gateway: domain %d: discarding the gateway cache (%s); rebuilding from batch 0", domainID, reason)
 	if err := guardCache(filepath.Join(storagePath, strconv.FormatUint(uint64(domainID), 10))); err != nil {
 		return nil, nil, nil, fmt.Errorf("gateway: domain %d: %w", domainID, err)
@@ -279,6 +332,9 @@ func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settl
 		return nil
 	}
 	discard := func(reason string) (*state.Store, *BatchHead, error) {
+		if err := requireArchive(ctx, s, domainID, timeout); err != nil {
+			return nil, nil, err
+		}
 		logf("gateway: domain %d: discarding the gateway cache (%s); rebuilding from batch 0", domainID, reason)
 		if err := guardCache(cacheRoot); err != nil {
 			return nil, nil, fmt.Errorf("gateway: domain %d: %w", domainID, err)
@@ -296,6 +352,9 @@ func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settl
 		return nil, nil, err
 	}
 	infos, err := state.ListSnapshots(p.snapshots)
+	if errors.Is(err, state.ErrSnapshotFormat) {
+		return discard(err.Error())
+	}
 	if err != nil {
 		return discard(fmt.Sprintf("the snapshot directory cannot be read: %v", err))
 	}

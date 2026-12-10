@@ -402,8 +402,11 @@ func receiptJSONOf(rc codec.Receipt) receiptJSON {
 	}
 }
 
-func eventOf(enc []byte, cfg codec.RuntimeConfig) (eventJSON, error) {
-	ev, err := codec.DecodeEvent(enc, cfg)
+// eventOf decodes an indexed event under codec.WidestRuntimeConfig: the
+// event passed its own input's bounds when its batch was checked, and
+// a wider bound decodes the same bytes to the same event.
+func eventOf(enc []byte) (eventJSON, error) {
+	ev, err := codec.DecodeEvent(enc, codec.WidestRuntimeConfig())
 	if err != nil {
 		return eventJSON{}, err
 	}
@@ -639,8 +642,7 @@ func (s *Server) receiptFrom(c *Chain, v *indexView, h types.Hash) (*receiptResu
 	if err != nil || !ok {
 		return nil, err
 	}
-	cfg, err := c.limits()
-	if err != nil {
+	if _, err := c.limits(); err != nil {
 		return nil, err
 	}
 	rc, err := codec.DecodeReceipt(in.Receipt)
@@ -657,7 +659,7 @@ func (s *Server) receiptFrom(c *Chain, v *indexView, h types.Hash) (*receiptResu
 	}
 	events := make([]eventJSON, 0, len(encEvents))
 	for j, enc := range encEvents {
-		ev, err := eventOf(enc, cfg)
+		ev, err := eventOf(enc)
 		if err != nil {
 			return nil, damaged(ikey(pfxEvent, be64(g), be32(uint32(j))), err)
 		}
@@ -683,7 +685,7 @@ func (s *Server) receiptFrom(c *Chain, v *indexView, h types.Hash) (*receiptResu
 		ReturnData:       in.ReturnData,
 		Events:           events,
 		Outbox:           outbox,
-		Input:            describe(s.readerOf(c), cfg, in.InputData),
+		Input:            describe(s.readerOf(c), in.InputData),
 	}, nil
 }
 
@@ -1127,13 +1129,12 @@ func (s *Server) outboxProofIn(c *Chain, id types.Hash, b *budget) (*outboxProof
 	if b.scan <= 0 || b.scanBytes <= 0 {
 		return nil, &rpcError{codeInvalidRequest, scanBudgetMsg}
 	}
-	cfg, err := c.limits()
-	if err != nil {
+	if _, err := c.limits(); err != nil {
 		return nil, err
 	}
 
 	var sufs, encs [][]byte
-	stop, visited, err := v.scanDesc([]byte(pfxOutbox), bv.FirstInputSeq, bv.LastInputSeq, nil, batchOutboxCap(cfg)+1, func(suffix, value []byte) (bool, error) {
+	stop, visited, err := v.scanDesc([]byte(pfxOutbox), bv.FirstInputSeq, bv.LastInputSeq, nil, batchOutboxCap(codec.WidestRuntimeConfig())+1, func(suffix, value []byte) (bool, error) {
 		b.scanBytes -= len(value)
 		sufs, encs = append(sufs, suffix), append(encs, value)
 		return true, nil

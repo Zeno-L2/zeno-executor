@@ -1,9 +1,12 @@
 package settlement
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"math/big"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -11,7 +14,9 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/znnd"
 	"github.com/Zeno-L2/zeno-executor/internal/znnd/znndtest"
 )
@@ -461,11 +466,9 @@ func TestAttemptAt(t *testing.T) {
 				return []*nom.AccountBlock{stdStart(2), stdChunk(0, hashN(90)), mkStart(1, payloadP, types.Hash{0x62}, 3, 4, 1), stdChunk(0, h0)}
 			},
 			want: with(chunkedAttempt{targetContract: types.Hash{0x62}, plasmaLimit: 3, totalSize: 4}, h0)},
-		{name: "sends for another caller, payload or domain are ignored", fakes: storedBoth,
+		{name: "sends for another payload or domain are ignored", fakes: storedBoth,
 			inC: func() []*nom.AccountBlock {
-				foreign := linkChain(addrB, stdStart(1), stdChunk(0, hashN(70)))
 				return []*nom.AccountBlock{
-					foreign[0], foreign[1],
 					mkStart(1, types.Hash{0x99}, targetT, 1, 1, 1), mkChunk(1, types.Hash{0x99}, 0, hashN(71)),
 					mkStart(2, payloadP, targetT, 1, 1, 1), mkChunk(2, payloadP, 0, hashN(72)),
 				}
@@ -505,10 +508,7 @@ func TestAttemptAt(t *testing.T) {
 			}
 			var slim []walkBlock
 			for _, b := range inC {
-				// The walk yields only f's sender's blocks.
-				if b.Address == f.Address {
-					slim = append(slim, slimBlock(b, 0))
-				}
+				slim = append(slim, slimBlock(b, 0))
 			}
 			got, err := attemptAt(500, f, 1, payloadP, slim, fk.prevRecord, fk.prevChunk)
 			switch {
@@ -831,6 +831,8 @@ type sourcesWorld struct {
 	chunkCall int
 	received  map[types.Hash]bool
 	succeeded map[types.Hash]bool
+	sendCalls int
+	sendErr   error
 }
 
 func (w *sourcesWorld) deps() chunkedDeps {
@@ -861,7 +863,100 @@ func (w *sourcesWorld) receive(extraReceives int, blocks ...*nom.AccountBlock) {
 	}
 }
 
-func (w *sourcesWorld) run(f *nom.AccountBlock) ([]ledger.SendRef, error) {
+// receiveBlocks returns one Settlement receive per received hash, in an
+// order Settlement could execute them: hashes of no chain first, then
+// each chain's received blocks in chain order.
+func (w *sourcesWorld) receiveBlocks() []*nom.AccountBlock {
+	var order []types.Hash
+	inChain := map[types.Hash]bool{}
+	var addrs []types.Address
+	for addr, chain := range w.p.chains {
+		addrs = append(addrs, addr)
+		for _, b := range chain {
+			inChain[b.Hash] = true
+		}
+	}
+	var extra []types.Hash
+	for h, ok := range w.received {
+		if ok && !inChain[h] {
+			extra = append(extra, h)
+		}
+	}
+	sort.Slice(extra, func(i, j int) bool { return bytes.Compare(extra[i][:], extra[j][:]) < 0 })
+	order = append(order, extra...)
+	sort.Slice(addrs, func(i, j int) bool { return bytes.Compare(addrs[i][:], addrs[j][:]) < 0 })
+	for _, addr := range addrs {
+		for _, b := range w.p.chains[addr] {
+			if w.received[b.Hash] {
+				order = append(order, b.Hash)
+			}
+		}
+	}
+	var out []*nom.AccountBlock
+	for i, h := range order {
+		data := receiveSuccess
+		if !w.succeeded[h] {
+			data = []byte{0, 0, 0, 0, 0, 0, 0, 2}
+		}
+		out = append(out, &nom.AccountBlock{
+			BlockType:     nom.BlockTypeContractReceive,
+			Address:       types.SettlementContract,
+			Height:        uint64(i + 1),
+			FromBlockHash: h,
+			Data:          data,
+		})
+	}
+	return out
+}
+
+// sendOf returns the send hashed h: a copy of the chain block with that
+// hash, or a send of no chain.
+func (w *sourcesWorld) sendOf(h types.Hash) (*nom.AccountBlock, error) {
+	w.sendCalls++
+	if w.sendErr != nil {
+		return nil, w.sendErr
+	}
+	for _, chain := range w.p.chains {
+		for _, b := range chain {
+			if b.Hash == h {
+				return b.Copy(), nil
+			}
+		}
+	}
+	return &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: types.Address{0xEE}, ToAddress: types.SettlementContract, Hash: h, Amount: big.NewInt(0)}, nil
+}
+
+// run checks that inCRun over the receives before f's gives the run
+// inCSends walks, then runs chunkedSources.
+func (w *sourcesWorld) run(t *testing.T, f *nom.AccountBlock) ([]ledger.SendRef, error) {
+	t.Helper()
+	rs := w.receiveBlocks()
+	for i, rb := range rs {
+		if rb.FromBlockHash != f.Hash || !bytes.Equal(rb.Data, receiveSuccess) {
+			continue
+		}
+		before := w.sendCalls
+		got, err := inCRun(f, 1, payloadP, rs[:i], w.sendOf)
+		w.sendCalls = before
+		if err != nil {
+			t.Fatalf("inCRun: %v", err)
+		}
+		want, err := inCSends(500, f, 1, payloadP, (&pager{chains: w.p.chains}).walk(f), w.received, w.succeeded)
+		if err != nil {
+			t.Fatalf("inCSends: %v", err)
+		}
+		var gotHashes, wantHashes []types.Hash
+		for _, b := range got {
+			gotHashes = append(gotHashes, b.hash)
+		}
+		for _, b := range want {
+			wantHashes = append(wantHashes, b.hash)
+		}
+		if !reflect.DeepEqual(gotHashes, wantHashes) {
+			t.Fatalf("inCRun = %v, inCSends = %v", gotHashes, wantHashes)
+		}
+		break
+	}
 	return chunkedSources(500, f, 1, payloadP, w.received, w.succeeded, w.deps())
 }
 
@@ -883,11 +978,11 @@ func TestChunkedSources(t *testing.T) {
 		}
 		w.mom.listAt(chA...)
 		w.mom.listAt(chB...)
-		refsA, err := w.run(chA[len(chA)-1])
+		refsA, err := w.run(t, chA[len(chA)-1])
 		if err != nil {
 			t.Fatalf("A: %v", err)
 		}
-		refsB, err := w.run(chB[len(chB)-1])
+		refsB, err := w.run(t, chB[len(chB)-1])
 		if err != nil {
 			t.Fatalf("B: %v", err)
 		}
@@ -929,11 +1024,11 @@ func TestChunkedSources(t *testing.T) {
 		w.receive(50, chA[3], chB[4])
 		w.mom.listAt(chA...)
 		w.mom.listAt(chB...)
-		refsA, err := w.run(chA[3])
+		refsA, err := w.run(t, chA[3])
 		if err != nil {
 			t.Fatalf("A: %v", err)
 		}
-		refsB, err := w.run(chB[4])
+		refsB, err := w.run(t, chB[4])
 		if err != nil {
 			t.Fatalf("B: %v", err)
 		}
@@ -959,7 +1054,7 @@ func TestChunkedSources(t *testing.T) {
 		w.receive(0, chain[3])
 		w.received[chain[2].Hash] = true // received in C, receive failed
 		w.mom.listAt(chain...)
-		refs, err := w.run(chain[3])
+		refs, err := w.run(t, chain[3])
 		if err != nil {
 			t.Fatalf("chunkedSources: %v", err)
 		}
@@ -980,7 +1075,7 @@ func TestChunkedSources(t *testing.T) {
 		w.receive(0, chain[3]) // the chunk with the other hash was received in an earlier momentum
 		w.received[chain[2].Hash] = false
 		w.mom.listAt(chain...)
-		refs, err := w.run(chain[3])
+		refs, err := w.run(t, chain[3])
 		if err != nil {
 			t.Fatalf("chunkedSources: %v", err)
 		}
@@ -1000,7 +1095,7 @@ func TestChunkedSources(t *testing.T) {
 		w.receive(0, chain[3])
 		w.received[chain[2].Hash] = true
 		w.mom.listAt(chain...)
-		refs, err := w.run(chain[3])
+		refs, err := w.run(t, chain[3])
 		if err != nil {
 			t.Fatalf("chunkedSources: %v", err)
 		}
@@ -1020,7 +1115,29 @@ func TestChunkedSources(t *testing.T) {
 		}
 		w.receive(0, chain[2], chain[3], chain[4])
 		w.mom.listAt(chain...)
-		refs, err := w.run(chain[4])
+		refs, err := w.run(t, chain[4])
+		if err != nil {
+			t.Fatalf("chunkedSources: %v", err)
+		}
+		if refs[0].Hash != chain[2].Hash || refs[1].Hash != chain[3].Hash {
+			t.Fatalf("refs %+v, want the Start at %s and chunk at %s", refs, chain[2].Hash, chain[3].Hash)
+		}
+		if w.recCalls != 0 || w.chunkCall != 0 {
+			t.Fatalf("prevRecord calls %d, prevChunk calls %d; want none", w.recCalls, w.chunkCall)
+		}
+	})
+
+	t.Run("two successful Starts in C", func(t *testing.T) {
+		stale, fresh := hashN(55), hashN(56)
+		chain := linkChain(addrA, stdStart(1), stdChunk(0, stale), stdStart(1), stdChunk(0, fresh), mkFinalize(1, payloadP))
+		w := &sourcesWorld{
+			p: newPager(chain), mom: &momentumFake{},
+			recs:   map[types.Address]*definition.ChunkedInputRecord{addrA: {TargetContract: targetT, PlasmaLimit: plasmaL, TotalSize: sizeS, ChunkCount: 1, StartHeight: 7}},
+			stored: map[types.Address]map[uint32]types.Hash{addrA: {0: stale}},
+		}
+		w.receive(0, chain...)
+		w.mom.listAt(chain...)
+		refs, err := w.run(t, chain[4])
 		if err != nil {
 			t.Fatalf("chunkedSources: %v", err)
 		}
@@ -1037,7 +1154,7 @@ func TestChunkedSources(t *testing.T) {
 		w := &sourcesWorld{p: newPager(chain), mom: &momentumFake{}}
 		w.receive(0, chain...)
 		w.mom.listAt(chain[0]) // the chunk's momentum lists nothing
-		_, err := w.run(chain[2])
+		_, err := w.run(t, chain[2])
 		mustPlain(t, "unlisted ref", err)
 		if !strings.Contains(err.Error(), "does not list chunk send") {
 			t.Fatalf("error %q lacks %q", err, "does not list chunk send")
@@ -1048,7 +1165,7 @@ func TestChunkedSources(t *testing.T) {
 		chain := linkChain(addrA, stdStart(1), stdChunk(0, hashN(58)), mkFinalize(1, payloadP))
 		w := &sourcesWorld{p: newPager(chain), mom: &momentumFake{}}
 		w.receive(0, chain[0], chain[1])
-		_, err := w.run(chain[2])
+		_, err := w.run(t, chain[2])
 		mustHalt(t, "finalize not received", err)
 		if len(w.p.calls) != 0 || w.mom.calls != 0 {
 			t.Fatalf("%d page calls and %d momentum calls before the halt, want none", len(w.p.calls), w.mom.calls)
@@ -1059,12 +1176,148 @@ func TestChunkedSources(t *testing.T) {
 		chain := linkChain(addrA, stdStart(1), stdChunk(0, hashN(59)), mkFinalize(1, payloadP))
 		w := &sourcesWorld{p: newPager(chain), mom: &momentumFake{}}
 		w.receive(0, chain[2]) // no record, no Start in C
-		_, err := w.run(chain[2])
+		_, err := w.run(t, chain[2])
 		mustHalt(t, "no record", err)
 		if w.mom.calls != 0 {
 			t.Fatalf("%d momentum calls, want none", w.mom.calls)
 		}
 	})
+}
+
+func TestFinalizeArgsOf(t *testing.T) {
+	hA0, hA1 := hashN(60), hashN(61)
+	both := make([]byte, 0, 64)
+	both = append(append(both, hA0[:]...), hA1[:]...)
+	wantArgs := codec.ChunkedInputFinalizeArgs{TargetContract: targetT, PlasmaLimit: plasmaL, PayloadHash: payloadP, TotalSize: sizeS, ChunksHash: types.NewHash(both)}
+	newChain := func(extra ...*nom.AccountBlock) []*nom.AccountBlock {
+		return linkChain(addrA, append([]*nom.AccountBlock{stdStart(2), stdChunk(0, hA0), stdChunk(1, hA1), mkFinalize(1, payloadP)}, extra...)...)
+	}
+	call := func(w *sourcesWorld, f *nom.AccountBlock, domainID uint32) (codec.ChunkedInputFinalizeArgs, bool, error) {
+		args, admitted, err := finalizeArgsOf(context.Background(), 500, f, domainID, w.receiveBlocks(), w.sendOf, w.deps())
+		if n := len(w.p.calls); n != 0 {
+			t.Fatalf("%d account chain page calls, want none", n)
+		}
+		return args, admitted, err
+	}
+	newWorld := func(chain []*nom.AccountBlock) *sourcesWorld {
+		return &sourcesWorld{p: newPager(chain), mom: &momentumFake{}}
+	}
+
+	t.Run("attempt received with the finalize", func(t *testing.T) {
+		chain := newChain()
+		w := newWorld(chain)
+		w.receive(3, chain...)
+		args, admitted, err := call(w, chain[3], 1)
+		if err != nil || !admitted || args != wantArgs {
+			t.Fatalf("args %+v, admitted %v, err %v; want %+v, true, nil", args, admitted, err, wantArgs)
+		}
+		if w.recCalls != 0 || w.sendCalls != 6 {
+			t.Fatalf("prevRecord calls %d, send reads %d; want 0 and 6", w.recCalls, w.sendCalls)
+		}
+		got, err := codec.Input{SourceAccountBlockHash: chain[3].Hash, Args: args}.Encode(codec.Phase1RuntimeConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := &definition.ChunkedInputRecord{
+			ChunkedInputRecordKey: definition.ChunkedInputRecordKey{DomainId: 1, Caller: addrA, PayloadHash: payloadP},
+			TargetContract:        targetT, PlasmaLimit: plasmaL, TotalSize: sizeS,
+		}
+		if want := rec.InputEncoding(chain[3].Hash, types.NewHash(both)); !bytes.Equal(got, want) {
+			t.Fatalf("encoding %x, Settlement's encoding %x", got, want)
+		}
+	})
+	t.Run("attempt from the record at the previous momentum", func(t *testing.T) {
+		chain := newChain()
+		w := newWorld(chain)
+		w.recs = map[types.Address]*definition.ChunkedInputRecord{addrA: {TargetContract: targetT, PlasmaLimit: plasmaL, TotalSize: sizeS, ChunkCount: 2, StartHeight: 7}}
+		w.stored = map[types.Address]map[uint32]types.Hash{addrA: {0: hA0, 1: hA1}}
+		w.receive(0, chain[3])
+		args, admitted, err := call(w, chain[3], 1)
+		if err != nil || !admitted || args != wantArgs {
+			t.Fatalf("args %+v, admitted %v, err %v; want %+v, true, nil", args, admitted, err, wantArgs)
+		}
+		if w.recCalls != 1 || w.chunkCall != 2 || w.sendCalls != 0 {
+			t.Fatalf("prevRecord calls %d, prevChunk calls %d, send reads %d; want 1, 2 and 0", w.recCalls, w.chunkCall, w.sendCalls)
+		}
+	})
+	t.Run("a Start received after the finalize is not in its attempt", func(t *testing.T) {
+		chain := newChain(mkStart(1, payloadP, types.Hash{0x64}, 1, 1, 1))
+		w := newWorld(chain)
+		w.receive(0, chain...)
+		args, admitted, err := call(w, chain[3], 1)
+		if err != nil || !admitted || args != wantArgs {
+			t.Fatalf("args %+v, admitted %v, err %v; want %+v, true, nil", args, admitted, err, wantArgs)
+		}
+		if w.sendCalls != 3 {
+			t.Fatalf("send reads %d, want 3", w.sendCalls)
+		}
+	})
+	t.Run("a failed receive is not admitted", func(t *testing.T) {
+		chain := newChain()
+		w := newWorld(chain)
+		w.receive(0, chain[:3]...)
+		w.received[chain[3].Hash] = true
+		args, admitted, err := call(w, chain[3], 1)
+		if err != nil || admitted || args != (codec.ChunkedInputFinalizeArgs{}) {
+			t.Fatalf("args %+v, admitted %v, err %v; want zero, false, nil", args, admitted, err)
+		}
+		if w.sendCalls != 0 || w.recCalls != 0 {
+			t.Fatalf("send reads %d, prevRecord calls %d; want none", w.sendCalls, w.recCalls)
+		}
+	})
+	t.Run("a finalize the momentum did not receive", func(t *testing.T) {
+		chain := newChain()
+		w := newWorld(chain)
+		w.receive(0, chain[:3]...)
+		_, admitted, err := call(w, chain[3], 1)
+		mustPlain(t, "unreceived finalize", err)
+		if admitted || !strings.Contains(err.Error(), "holds no Settlement receive of send") {
+			t.Fatalf("admitted %v, err %v; want false and the no receive error", admitted, err)
+		}
+		if w.sendCalls != 0 {
+			t.Fatalf("send reads %d, want none", w.sendCalls)
+		}
+	})
+	t.Run("a finalize of another domain", func(t *testing.T) {
+		chain := newChain()
+		w := newWorld(chain)
+		w.receive(0, chain...)
+		_, _, err := call(w, chain[3], 2)
+		mustPlain(t, "another domain", err)
+		if !strings.Contains(err.Error(), "does not call ChunkedInputFinalize for domain 2") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("a halt from the attempt", func(t *testing.T) {
+		chain := newChain()
+		w := newWorld(chain)
+		w.receive(0, chain[3])
+		_, _, err := call(w, chain[3], 1)
+		mustHalt(t, "no record", err)
+	})
+	t.Run("a send read error is returned unchanged", func(t *testing.T) {
+		chain := newChain()
+		w := newWorld(chain)
+		w.receive(0, chain...)
+		w.sendErr = errors.New("boom")
+		_, _, err := call(w, chain[3], 1)
+		if err != w.sendErr {
+			t.Fatalf("err = %v, want %v", err, w.sendErr)
+		}
+	})
+}
+
+// A momentum without a Settlement receive of the finalize is a plain
+// error, with the receive status unread.
+func TestFinalizeArgsReadsTheReceiveMomentum(t *testing.T) {
+	fx := znndtest.Load(t)
+	_, r := newAssignmentReader(t, fx)
+	f := linkChain(addrA, mkFinalize(fx.DomainID, payloadP))[0]
+	_, admitted, err := r.FinalizeArgs(context.Background(), fx.DomainID, f, fx.Assignment.ReceiveHeight)
+	mustPlain(t, "momentum without the receive", err)
+	if admitted || !strings.Contains(err.Error(), "holds no Settlement receive of send") {
+		t.Fatalf("admitted %v, err %v; want false and the no receive error", admitted, err)
+	}
 }
 
 // A node that lists a send in the send momentum's content but omits,
@@ -1089,7 +1342,7 @@ func TestAssignmentSendBlockFaults(t *testing.T) {
 			}
 			dm.AccountBlocks = kept
 		}},
-		{"block altered", "does not hash to its hash", func(dm *nom.DetailedMomentum) {
+		{"block altered", "content hashes to", func(dm *nom.DetailedMomentum) {
 			for _, b := range dm.AccountBlocks {
 				if b.Hash == send {
 					b.Data = append(b.Data, 0xFF)
@@ -1187,4 +1440,102 @@ func TestChainWalkShared(t *testing.T) {
 	if len(p.calls) != 1 {
 		t.Fatalf("%d page calls %v, want 1", len(p.calls), p.calls)
 	}
+}
+
+// A bind whose context has ended makes no further node read: each read
+// checks the context first.
+func TestFinalizeArgsOfStopsWhenContextEnds(t *testing.T) {
+	hA0, hA1 := hashN(60), hashN(61)
+	chain := linkChain(addrA, stdStart(2), stdChunk(0, hA0), stdChunk(1, hA1), mkFinalize(1, payloadP))
+	record := &definition.ChunkedInputRecord{TargetContract: targetT, PlasmaLimit: plasmaL, TotalSize: sizeS, ChunkCount: 2, StartHeight: 7}
+	world := func(withRecord bool) *sourcesWorld {
+		w := &sourcesWorld{p: newPager(chain), mom: &momentumFake{}}
+		if withRecord {
+			w.recs = map[types.Address]*definition.ChunkedInputRecord{addrA: record}
+			w.stored = map[types.Address]map[uint32]types.Hash{addrA: {0: hA0, 1: hA1}}
+			w.receive(0, chain[3])
+		} else {
+			w.receive(3, chain...)
+		}
+		return w
+	}
+
+	t.Run("between the sends of the receives before the finalize", func(t *testing.T) {
+		w := world(false)
+		ctx, cancel := context.WithCancel(context.Background())
+		reads := 0
+		send := func(h types.Hash) (*nom.AccountBlock, error) {
+			reads++
+			cancel()
+			return w.sendOf(h)
+		}
+		_, _, err := finalizeArgsOf(ctx, 500, chain[3], 1, w.receiveBlocks(), send, w.deps())
+		if !errors.Is(err, context.Canceled) || errors.Is(err, recovery.ErrHalted) {
+			t.Fatalf("err = %v, want a plain context.Canceled", err)
+		}
+		if reads != 1 {
+			t.Fatalf("send reads = %d, want 1", reads)
+		}
+	})
+	t.Run("before the record read", func(t *testing.T) {
+		w := world(true)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, err := finalizeArgsOf(ctx, 500, chain[3], 1, w.receiveBlocks(), w.sendOf, w.deps())
+		if !errors.Is(err, context.Canceled) || w.recCalls != 0 {
+			t.Fatalf("err = %v, record reads = %d; want context.Canceled and 0", err, w.recCalls)
+		}
+	})
+	t.Run("before the chunk reads", func(t *testing.T) {
+		w := world(true)
+		ctx, cancel := context.WithCancel(context.Background())
+		d := w.deps()
+		read := d.prevRecord
+		d.prevRecord = func(domainID uint32, caller types.Address, payloadHash types.Hash) (*definition.ChunkedInputRecord, bool, error) {
+			defer cancel()
+			return read(domainID, caller, payloadHash)
+		}
+		_, _, err := finalizeArgsOf(ctx, 500, chain[3], 1, w.receiveBlocks(), w.sendOf, d)
+		if !errors.Is(err, context.Canceled) || w.recCalls != 1 || w.chunkCall != 0 {
+			t.Fatalf("err = %v, record reads = %d, chunk reads = %d; want context.Canceled, 1 and 0", err, w.recCalls, w.chunkCall)
+		}
+	})
+}
+
+// attemptAt refuses a chunk count above Settlement's maximum before it
+// sizes an allocation, from a Start and from a record alike.
+func TestAttemptAtRefusesAChunkCountAboveTheMaximum(t *testing.T) {
+	f := linkChain(addrA, mkFinalize(1, payloadP))[0]
+	over := maxChunkCount + 1
+	if want := uint32(69); maxChunkCount != want {
+		t.Fatalf("maxChunkCount = %d, want %d (1 MiB in 15 KiB chunks, rounded up)", maxChunkCount, want)
+	}
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		mustHaltWith(t, "attemptAt", err, "exceeds Settlement's maximum")
+	}
+	t.Run("from a Start", func(t *testing.T) {
+		start := stdStart(over)
+		start.Address = f.Address
+		_, err := attemptAt(500, f, 1, payloadP, []walkBlock{slimBlock(start, 0)}, (&attemptFakes{}).prevRecord, (&attemptFakes{}).prevChunk)
+		check(t, err)
+	})
+	t.Run("from a record", func(t *testing.T) {
+		fk := &attemptFakes{rec: storedRecord(over)}
+		_, err := attemptAt(500, f, 1, payloadP, nil, fk.prevRecord, fk.prevChunk)
+		check(t, err)
+		if fk.chunkCalls != 0 {
+			t.Fatalf("chunk reads = %d, want 0", fk.chunkCalls)
+		}
+	})
+	t.Run("the maximum is allowed", func(t *testing.T) {
+		fk := &attemptFakes{rec: storedRecord(maxChunkCount), startHeight: 50, chunks: map[uint32]types.Hash{}}
+		for i := uint32(0); i < maxChunkCount; i++ {
+			fk.chunks[i] = hashN(byte(i) + 1)
+		}
+		a, err := attemptAt(500, f, 1, payloadP, nil, fk.prevRecord, fk.prevChunk)
+		if err != nil || len(a.chunkHashes) != int(maxChunkCount) {
+			t.Fatalf("attempt of %d hashes, err %v; want %d and nil", len(a.chunkHashes), err, maxChunkCount)
+		}
+	})
 }

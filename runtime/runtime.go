@@ -40,16 +40,16 @@ type Config struct {
 	// ExecutorID is the bonded identity recorded in meta.json and in every batch commitment.
 	// It keys no lock.
 	ExecutorID string
+	// PillarName is the pillar whose executor-set member this executor
+	// is. An accepted batch that names it and differs from this
+	// executor's batch halts the domain.
+	PillarName string
 	// StoragePath is the root directory for this process's on-disk state.
 	StoragePath string
 	// STFSpecHash identifies the state-transition function this build
 	// implements. It tags every snapshot, and a snapshot tagged with
 	// another value is never loaded.
 	STFSpecHash types.Hash
-	// RuntimeConfig is the domain's runtimeConfig, proven by the
-	// supervisor at this worker's start. Every artifact this worker
-	// reads or writes is encoded under it.
-	RuntimeConfig codec.RuntimeConfig
 	// ConfirmationDepth is how many momenta behind the frontier are
 	// treated as confirmed. It has no default: every configuration
 	// field is required and validated, and the depth is the parameter
@@ -59,12 +59,21 @@ type Config struct {
 	// committed or pending, before it stops sealing and waits for the cursor to advance. It
 	// must be at least 1.
 	MaxPendingBatches uint64
+	// RollbackReorg holds the operator's -rollback-reorg hashes for
+	// this domain. Boot rolls back to the fork parent when the
+	// committed cursor's momentum hash is one of them and the node no
+	// longer holds that momentum. The running loop never reads it.
+	RollbackReorg []types.Hash
 
 	// Wired by the binary, not by the operator's configuration file.
 	Momenta ledger.MomentumSource
 	// Assignments answers Settlement's input assignment for DomainID. An error wrapping
 	// recovery.ErrHalted halts Run; any other error is retried as a source outage.
 	Assignments ledger.AssignmentSource
+	// Configs answers the domain's runtimeConfigs for each momentum
+	// that assigns it inputs. An error wrapping recovery.ErrHalted
+	// halts Run; any other error is retried as a source outage.
+	Configs ledger.ConfigSource
 	// Caps answers Settlement's withdrawal caps for DomainID. An error wrapping
 	// recovery.ErrHalted halts Run; any other error ends Run at once with
 	// recovery.ErrSourceUnavailable, and a restart re-derives from the last commit.
@@ -75,27 +84,49 @@ type Config struct {
 	Cursor CursorSource
 	// Retry is the bounded-retry schedule; the zero value is the production one.
 	Retry recovery.RetryPolicy
-	// OnCommit, when set, is called on the loop goroutine after every successful
-	// recovery.Commit, with that commit's batch commitments in batch order. The cursor already
-	// covers them. The callback calls withdrawals once per batch, in
-	// order, and holds one result at a time. An error from withdrawals
-	// halts Run. Any other error ends Run with that error, unhalted, and
-	// the batches stay committed.
+	// OnCommit, when set, is called on the loop goroutine after every
+	// successful recovery.Commit, with that commit's batch commitments
+	// in batch order. The cursor already covers them. The callback
+	// calls withdrawals once per batch, in order, and holds one result
+	// at a time. An error from withdrawals halts Run unless it wraps
+	// recovery.ErrBundleRead, which ends Run unhalted. Any other error
+	// ends Run with that error, unhalted, and the batches stay
+	// committed.
 	OnCommit func(cs []codec.BatchCommitment, withdrawals Withdrawals) error
-	// OnRecover, when set, is called on the loop goroutine each time the run reaches a durable
-	// position: once after boot, and again after every rollback the loop performs. nextBatchID
-	// is that position's NextBatchID (0 when fresh). unfinalized is recovery.Unfinalized at that
-	// position. The callback calls withdrawals once per batch, in order,
-	// and holds one result at a time. An error from withdrawals halts Run.
-	// Any other error ends Run with that error, unhalted.
+	// OnRecover, when set, is called on the loop goroutine at boot and
+	// after each commit that replaces committed batches. At boot,
+	// nextBatchID is the position's NextBatchID (0 when fresh), or,
+	// when lower, the lowest id of a replacing commit boot finished
+	// before the run reported it. unfinalized is the stored commitment
+	// of each batch record boot read above the finalized anchor (each
+	// record when no batch has finalized) whose id is below
+	// nextBatchID, ascending by batchId, and OnCommit then receives
+	// those at or above it. After a replacing commit, nextBatchID is
+	// the lowest replaced id, unfinalized is empty, and OnCommit then
+	// receives that commit's batches. The callback calls withdrawals
+	// once per batch, in order, and holds one result at a time. An
+	// error from withdrawals halts Run unless it wraps
+	// recovery.ErrBundleRead, which ends Run unhalted. Any other error
+	// ends Run with that error, unhalted.
 	OnRecover func(nextBatchID uint64, unfinalized []codec.BatchCommitment, withdrawals Withdrawals) error
+	// OnProgress, when set, is called on the loop goroutine after each
+	// input the driver executes, with its GlobalInputIndex, at each step
+	// of a snapshot write or load, with the snapshot's input sequence,
+	// and at each step of boot's listing of its directories and batch
+	// records, removal of records above its position, checks of their
+	// bundles and deletion of finalized ones, with the input sequence of
+	// the position that step works against, and after each stored batch
+	// a re-cut reads, with that batch's last input index. It is the
+	// worker's liveness signal, so nothing else calls it.
+	OnProgress func(globalInputIndex uint64)
 }
 
-// Withdrawals returns one batch's L1 withdrawals with their proofs,
-// rebuilt from the batch's stored bundle, strictly ascending by
-// (inputIndex, outboxIndex). An error wraps recovery.ErrHalted. It is
-// an alias so that a method with this signature fits the OnCommit and
-// OnRecover fields without a conversion.
+// Withdrawals returns one batch's L1 withdrawals and burns with their
+// proofs, rebuilt from the batch's stored bundle, strictly ascending by
+// (inputIndex, outboxIndex). An error wraps recovery.ErrHalted, or
+// recovery.ErrBundleRead when the file system failed to read the
+// bundle. It is an alias so that a method with this signature fits
+// the OnCommit and OnRecover fields without a conversion.
 type Withdrawals = func(codec.BatchCommitment) ([]batch.Withdrawal, error)
 
 // CursorSource returns Settlement's nextBatchId for a domain at the confirmed height. An error
@@ -116,14 +147,14 @@ func (c Config) validate() error {
 	if _, err := types.ParseAddress(c.ExecutorID); err != nil {
 		return fmt.Errorf("%w: executorId %q is not an address: %w", ErrConfig, c.ExecutorID, err)
 	}
+	if c.PillarName == "" {
+		return fmt.Errorf("%w: pillarName is required", ErrConfig)
+	}
 	if c.StoragePath == "" {
 		return fmt.Errorf("%w: storagePath is required", ErrConfig)
 	}
 	if c.STFSpecHash.IsZero() {
 		return fmt.Errorf("%w: stfSpecHash is required", ErrConfig)
-	}
-	if c.RuntimeConfig == (codec.RuntimeConfig{}) {
-		return fmt.Errorf("%w: runtimeConfig is required", ErrConfig)
 	}
 	if c.ConfirmationDepth < 1 || c.ConfirmationDepth > recovery.MaxConfirmationDepth {
 		return fmt.Errorf("%w: confirmationDepth %d is outside [1, %d] (recovery.MaxConfirmationDepth)", ErrConfig, c.ConfirmationDepth, recovery.MaxConfirmationDepth)
@@ -133,6 +164,9 @@ func (c Config) validate() error {
 	}
 	if c.Assignments == nil {
 		return fmt.Errorf("%w: assignment source is required", ErrConfig)
+	}
+	if c.Configs == nil {
+		return fmt.Errorf("%w: runtime config source is required", ErrConfig)
 	}
 	if c.Caps == nil {
 		return fmt.Errorf("%w: withdrawal cap source is required", ErrConfig)
@@ -170,14 +204,18 @@ func (r *Runtime) Register(d domain.Domain) {
 	r.domains[r.cfg.DomainID] = d
 }
 
-// Run locks <StoragePath>/<DomainID>/worker.lock for its lifetime, boots the recovery machine,
-// and then drives the execution loop until ctx is cancelled, shutting down cleanly. A lock
-// already held by another process returns an error wrapping ErrLocked before boot.
-// Configuration errors wrap ErrConfig. Consistency faults wrap recovery.ErrHalted. A source
-// still unavailable after its retry budget wraps recovery.ErrSourceUnavailable, and so does a
+// Run locks <StoragePath>/<DomainID>/worker.lock for its lifetime,
+// boots the recovery machine, and then drives the execution loop
+// until ctx is cancelled, shutting down cleanly. A lock already held
+// by another process returns an error wrapping ErrLocked before boot.
+// Configuration errors wrap ErrConfig. Consistency faults wrap
+// recovery.ErrHalted. A source still unavailable after its retry
+// budget wraps recovery.ErrSourceUnavailable, and so does a
 // withdrawal-cap outage. An OnCommit or OnRecover error is transient
 // unless it wraps recovery.ErrHalted, as a withdrawals rebuild failure
-// does. Any other error, such as a failed batch commit, is transient.
+// does unless the bundle file could not be read. Any other error, such
+// as a failed batch commit, a failed bundle or receipt sidecar write,
+// or a bundle the file system failed to read, is transient.
 func (r *Runtime) Run(ctx context.Context) error {
 	if err := r.cfg.validate(); err != nil {
 		return err
@@ -224,13 +262,14 @@ func (r *Runtime) Run(ctx context.Context) error {
 		DomainID:          r.cfg.DomainID,
 		ExecutorID:        r.cfg.ExecutorID,
 		STFSpecHash:       r.cfg.STFSpecHash,
-		RuntimeConfig:     r.cfg.RuntimeConfig,
 		ConfirmationDepth: r.cfg.ConfirmationDepth,
 		Domain:            d,
 		Momenta:           r.cfg.Momenta,
 		Anchors:           r.cfg.Anchors,
 		Bundles:           bundles,
 		Retry:             r.cfg.Retry,
+		RollbackReorg:     r.cfg.RollbackReorg,
+		OnProgress:        r.cfg.OnProgress,
 	}
 	ready, err := recovery.Boot(rcfg)
 	if err != nil {

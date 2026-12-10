@@ -61,7 +61,7 @@ type fakeAnchors struct {
 
 // phase1Record is a domain record whose runtimeConfig is the Phase 1 one.
 func phase1Record() *definition.DomainRecord {
-	return &definition.DomainRecord{RuntimeConfig: codec.Phase1RuntimeConfig.Encode()}
+	return &definition.DomainRecord{RuntimeConfig: codec.Phase1RuntimeConfig().Encode()}
 }
 
 func (f fakeAnchors) Domain(domainID uint32) (settlement.DomainAt, error) {
@@ -222,6 +222,12 @@ func lastFrameOf(st *workerState) time.Time {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.lastFrame
+}
+
+func handlingOf(st *workerState) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.handling
 }
 
 func servedHeightOf(st *workerState) uint64 {
@@ -465,7 +471,8 @@ func TestServeMomentaRange(t *testing.T) {
 	// serveMomenta raises servedHeight just after it writes RangeEnd.
 	waitFor(t, 5*time.Second, "servedHeight 4", func() bool { return servedHeightOf(st) == 4 })
 
-	// A later, lower-height request (a reorg rollback) leaves servedHeight where it was.
+	// A later, lower-height request (as after a rollback) leaves
+	// servedHeight where it was.
 	if _, count := requestMomenta(t, wEnd, 1, 1); count != 1 {
 		t.Fatalf("RangeEnd = %d, want 1", count)
 	}
@@ -1534,13 +1541,12 @@ func TestServeAssignment(t *testing.T) {
 		hash        types.Hash
 		nextOrdinal uint64
 	}
-	run := func(t *testing.T, reply func() ([]ledger.AssignmentEntry, error), records ...RecordSource) (*ipc.Client, *call) {
+	run := func(t *testing.T, reply func() ([]ledger.AssignmentEntry, error)) (*ipc.Client, *call) {
 		t.Helper()
 		sEnd, wEnd := newChannel(t)
 		w := WorkerConfig{DomainID: 9, STFSpecHash: types.Hash{0x01}, MemoryLimit: 1 << 30, CPULimit: 1}
 		cfg := Config{ExecutorAddress: types.Address{0x09}, NetworkName: "devnet", ConfirmationDepth: 10, StoragePath: "/var/lib/executor"}
 		wc := cfg.workerConfig(w)
-		wc.RuntimeConfig = codec.Phase1RuntimeConfig
 		if err := ipc.WriteMessage(sEnd, wc); err != nil {
 			t.Fatalf("WriteMessage config: %v", err)
 		}
@@ -1548,11 +1554,8 @@ func TestServeAssignment(t *testing.T) {
 		src := Sources{Assignments: fakeAssignments{assignment: func(d uint32, h uint64, hash types.Hash, n uint64) ([]ledger.AssignmentEntry, error) {
 			*got = call{d, h, hash, n}
 			return reply()
-		}}, Records: fakeRecords{}}
-		if len(records) > 0 {
-			src.Records = records[0]
-		}
-		st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1), runtimeConfig: codec.Phase1RuntimeConfig}
+		}}}
+		st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1)}
 		done := runServe(t, sEnd, w, types.Address{}, src, st)
 		client := ipc.NewClient(wEnd, nil)
 		if _, err := client.ReadConfig(); err != nil {
@@ -1607,54 +1610,170 @@ func TestServeAssignment(t *testing.T) {
 			t.Fatalf("err = %v, want ErrHalted containing %q", err, "cannot be sent")
 		}
 	})
+}
 
-	lowerPayload := codec.Phase1RuntimeConfig
-	lowerPayload.MaxCallPayload--
-
-	t.Run("runtimeConfig differs", func(t *testing.T) {
-		records := fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
-			return &definition.DomainRecord{RuntimeConfig: lowerPayload.Encode()}, true, nil
-		}}
-		client, _ := run(t, func() ([]ledger.AssignmentEntry, error) { return entries, nil }, records)
-		_, err := client.Assignment(9, 20, types.Hash{}, 0)
-		if !errors.Is(err, recovery.ErrHalted) || !strings.Contains(err.Error(), "runtimeConfig") {
-			t.Fatalf("err = %v, want ErrHalted containing %q", err, "runtimeConfig")
+// runtimeConfigsServer serves one worker for domain 9 over src, with
+// st, and returns the real client.
+func runtimeConfigsServer(t *testing.T, src Sources, st *workerState) *ipc.Client {
+	t.Helper()
+	sEnd, wEnd := newChannel(t)
+	w := WorkerConfig{DomainID: 9, STFSpecHash: types.Hash{0x01}, MemoryLimit: 1 << 30, CPULimit: 1}
+	cfg := Config{ExecutorAddress: types.Address{0x09}, NetworkName: "devnet", ConfirmationDepth: 10, StoragePath: "/var/lib/executor"}
+	wc := cfg.workerConfig(w)
+	if err := ipc.WriteMessage(sEnd, wc); err != nil {
+		t.Fatalf("WriteMessage config: %v", err)
+	}
+	done := runServe(t, sEnd, w, types.Address{}, src, st)
+	client := ipc.NewClient(wEnd, nil)
+	if _, err := client.ReadConfig(); err != nil {
+		t.Fatalf("ReadConfig: %v", err)
+	}
+	t.Cleanup(func() {
+		wEnd.Close()
+		if err := waitServe(t, done); err != nil {
+			t.Errorf("serve = %v, want nil", err)
 		}
 	})
+	return client
+}
 
-	t.Run("record absent", func(t *testing.T) {
-		records := fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
-			return nil, false, nil
-		}}
-		client, _ := run(t, func() ([]ledger.AssignmentEntry, error) { return entries, nil }, records)
-		_, err := client.Assignment(9, 20, types.Hash{}, 0)
-		if !errors.Is(err, recovery.ErrHalted) || !strings.Contains(err.Error(), "runtimeConfig") {
-			t.Fatalf("err = %v, want ErrHalted containing %q", err, "runtimeConfig")
-		}
-	})
+func TestServeRuntimeConfigs(t *testing.T) {
+	raised := codec.Phase1RuntimeConfig()
+	raised.MaxCallPayload = 8193
+	phase1 := codec.Phase1RuntimeConfig()
+	hash, prev := types.Hash{0x0A}, types.Hash{0x0B}
 
-	t.Run("record read fails", func(t *testing.T) {
-		records := fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
-			return nil, false, errors.New("node down")
-		}}
-		client, _ := run(t, func() ([]ledger.AssignmentEntry, error) { return entries, nil }, records)
-		_, err := client.Assignment(9, 20, types.Hash{}, 0)
-		if err == nil || errors.Is(err, recovery.ErrHalted) || errors.Is(err, ipc.ErrChannel) {
-			t.Fatalf("err = %v, want a plain error", err)
-		}
-	})
+	bigOutbox := codec.Phase1RuntimeConfig()
+	bigOutbox.MaxOutboxPerExecution = 256
+	served := codec.Phase1RuntimeConfig()
+	served.MaxOutboxPerExecution = 40
+	refused := codec.Phase1RuntimeConfig()
+	refused.MaxCallPayload = 0
 
-	t.Run("no entries", func(t *testing.T) {
-		records := fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
-			t.Error("DomainRecordAt called for an assignment with no entries")
-			return nil, false, errors.New("unexpected")
-		}}
-		client, _ := run(t, func() ([]ledger.AssignmentEntry, error) { return nil, nil }, records)
-		out, err := client.Assignment(9, 20, types.Hash{}, 0)
-		if err != nil || len(out) != 0 {
-			t.Fatalf("Assignment = %v, %v; want no entries and no error", out, err)
+	type read struct {
+		height uint64
+		hash   types.Hash
+	}
+	rec := func(rc codec.RuntimeConfig) *definition.DomainRecord {
+		return &definition.DomainRecord{RuntimeConfig: rc.Encode()}
+	}
+	// at maps a height to the record the source serves there; a height
+	// without an entry is not registered.
+	type row struct {
+		name       string
+		height     uint64
+		at         map[uint64]*definition.DomainRecord
+		readErr    map[uint64]error
+		want       ledger.RuntimeConfigs
+		wantReads  []read
+		wantHalted string
+		wantPlain  bool
+	}
+	rows := []row{
+		{name: "both", height: 20, at: map[uint64]*definition.DomainRecord{20: rec(raised), 19: rec(phase1)},
+			want: ledger.RuntimeConfigs{Before: phase1, After: raised}, wantReads: []read{{20, hash}, {19, prev}}},
+		{name: "height 1", height: 1, at: map[uint64]*definition.DomainRecord{1: rec(phase1)},
+			want: ledger.RuntimeConfigs{After: phase1}, wantReads: []read{{1, hash}}},
+		{name: "not registered below", height: 20, at: map[uint64]*definition.DomainRecord{20: rec(raised)},
+			want: ledger.RuntimeConfigs{After: raised}, wantReads: []read{{20, hash}, {19, prev}}},
+		{name: "not registered at the momentum", height: 20, at: map[uint64]*definition.DomainRecord{19: rec(phase1)},
+			wantHalted: "is not registered at height 20", wantReads: []read{{20, hash}}},
+		{name: "served at 40", height: 20, at: map[uint64]*definition.DomainRecord{20: rec(served), 19: rec(phase1)},
+			want: ledger.RuntimeConfigs{Before: phase1, After: served}, wantReads: []read{{20, hash}, {19, prev}}},
+		{name: "refused at the momentum", height: 20, at: map[uint64]*definition.DomainRecord{20: rec(bigOutbox), 19: rec(phase1)},
+			wantHalted: "is above 255", wantReads: []read{{20, hash}}},
+		{name: "refused below", height: 20, at: map[uint64]*definition.DomainRecord{20: rec(phase1), 19: rec(refused)},
+			wantHalted: "is refused", wantReads: []read{{20, hash}, {19, prev}}},
+		{name: "outbox refused below", height: 20, at: map[uint64]*definition.DomainRecord{20: rec(phase1), 19: rec(bigOutbox)},
+			wantHalted: "is above 255", wantReads: []read{{20, hash}, {19, prev}}},
+		{name: "read fails", height: 20, readErr: map[uint64]error{20: errors.New("node down")},
+			wantPlain: true, wantReads: []read{{20, hash}}},
+		{name: "read fails below", height: 20, at: map[uint64]*definition.DomainRecord{20: rec(phase1)},
+			readErr: map[uint64]error{19: errors.New("node down")}, wantPlain: true, wantReads: []read{{20, hash}, {19, prev}}},
+		{name: "halting read", height: 20, readErr: map[uint64]error{20: fmt.Errorf("%w: bad", recovery.ErrHalted)},
+			wantHalted: "bad", wantReads: []read{{20, hash}}},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var reads []read
+			src := Sources{Records: fakeRecords{rec: func(_ uint32, h uint64, hh types.Hash) (*definition.DomainRecord, bool, error) {
+				mu.Lock()
+				reads = append(reads, read{h, hh})
+				mu.Unlock()
+				if err := r.readErr[h]; err != nil {
+					return nil, false, err
+				}
+				d, ok := r.at[h]
+				return d, ok, nil
+			}}}
+			st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1)}
+			client := runtimeConfigsServer(t, src, st)
+
+			got, err := client.RuntimeConfigs(9, r.height, hash, prev)
+			switch {
+			case r.wantHalted != "":
+				if !errors.Is(err, recovery.ErrHalted) || !strings.Contains(err.Error(), r.wantHalted) {
+					t.Fatalf("err = %v, want ErrHalted containing %q", err, r.wantHalted)
+				}
+			case r.wantPlain:
+				if err == nil || errors.Is(err, recovery.ErrHalted) || errors.Is(err, ipc.ErrChannel) {
+					t.Fatalf("err = %v, want a plain error", err)
+				}
+			default:
+				if err != nil || got != r.want {
+					t.Fatalf("RuntimeConfigs = %+v, %v; want %+v", got, err, r.want)
+				}
+			}
+			mu.Lock()
+			if !reflect.DeepEqual(reads, r.wantReads) {
+				t.Errorf("source reads = %+v, want %+v", reads, r.wantReads)
+			}
+			mu.Unlock()
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			if st.fault != "" {
+				t.Errorf("fault = %q, want none", st.fault)
+			}
+		})
+	}
+}
+
+func TestServeRuntimeConfigsRaisesServedGas(t *testing.T) {
+	withGas := func(gas uint64) codec.RuntimeConfig {
+		rc := codec.Phase1RuntimeConfig()
+		rc.MaxInputGas = gas
+		return rc
+	}
+	var before, after codec.RuntimeConfig
+	src := Sources{Records: fakeRecords{rec: func(_ uint32, h uint64, _ types.Hash) (*definition.DomainRecord, bool, error) {
+		if h == 20 {
+			return &definition.DomainRecord{RuntimeConfig: after.Encode()}, true, nil
 		}
-	})
+		return &definition.DomainRecord{RuntimeConfig: before.Encode()}, true, nil
+	}}}
+	st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1)}
+	client := runtimeConfigsServer(t, src, st)
+	served := func() uint64 {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.maxServedGas
+	}
+
+	before, after = withGas(5e8), withGas(3e8)
+	if _, err := client.RuntimeConfigs(9, 20, types.Hash{}, types.Hash{}); err != nil {
+		t.Fatalf("RuntimeConfigs: %v", err)
+	}
+	if got := served(); got != 5e8 {
+		t.Fatalf("maxServedGas = %d, want %d", got, uint64(5e8))
+	}
+	before, after = withGas(1e8), withGas(1e8)
+	if _, err := client.RuntimeConfigs(9, 20, types.Hash{}, types.Hash{}); err != nil {
+		t.Fatalf("RuntimeConfigs: %v", err)
+	}
+	if got := served(); got != 5e8 {
+		t.Fatalf("maxServedGas = %d after a lower reply, want %d", got, uint64(5e8))
+	}
 }
 
 func TestServeCap(t *testing.T) {
@@ -1672,7 +1791,6 @@ func TestServeCap(t *testing.T) {
 		w := WorkerConfig{DomainID: 9, STFSpecHash: types.Hash{0x01}, MemoryLimit: 1 << 30, CPULimit: 1}
 		cfg := Config{ExecutorAddress: types.Address{0x09}, NetworkName: "devnet", ConfirmationDepth: 10, StoragePath: "/var/lib/executor"}
 		wc := cfg.workerConfig(w)
-		wc.RuntimeConfig = codec.Phase1RuntimeConfig
 		if err := ipc.WriteMessage(sEnd, wc); err != nil {
 			t.Fatalf("WriteMessage config: %v", err)
 		}
@@ -1731,7 +1849,6 @@ func TestServeAgainstRealClient(t *testing.T) {
 	cfg := Config{ExecutorAddress: executor, NetworkName: "devnet", ConfirmationDepth: 10, StoragePath: "/var/lib/executor"}
 	w := WorkerConfig{DomainID: 1, STFSpecHash: types.Hash{0x01}, MemoryLimit: 1 << 30, CPULimit: 1}
 	wireCfg := cfg.workerConfig(w)
-	wireCfg.RuntimeConfig = codec.Phase1RuntimeConfig
 	if err := ipc.WriteMessage(sEnd, wireCfg); err != nil {
 		t.Fatalf("WriteMessage config: %v", err)
 	}
@@ -1769,7 +1886,7 @@ func TestServeAgainstRealClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadConfig: %v", err)
 	}
-	if gotCfg != wireCfg {
+	if !reflect.DeepEqual(gotCfg, wireCfg) {
 		t.Fatalf("ReadConfig = %+v, want %+v", gotCfg, wireCfg)
 	}
 
@@ -1998,4 +2115,393 @@ func TestRetractFlagsUnresolvedSend(t *testing.T) {
 			t.Fatal("Retract created an unresolved send")
 		}
 	})
+}
+
+// --- request rate ---
+
+func TestServeBoundsRequestRate(t *testing.T) {
+	sEnd, wEnd := newChannel(t)
+	clock := &fakeClock{t: clockStart}
+	st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1), now: clock.Now, lastFrame: clock.Now()}
+	var mu sync.Mutex
+	var waits, during []time.Duration
+	st.hold = func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		waits = append(waits, d)
+		clock.Add(d)
+		during = append(during, livenessLeft(st, testLiveness))
+	}
+	waitsLen := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(waits)
+	}
+	src := Sources{Momenta: fakeMomenta{frontier: func() (uint64, error) { return 42, nil }}}
+	done := runServe(t, sEnd, WorkerConfig{DomainID: 1}, types.Address{}, src, st)
+
+	for i := 0; i < requestBurst; i++ {
+		syncRoundTrip(t, wEnd)
+	}
+	if n := waitsLen(); n != 0 {
+		t.Fatalf("the burst of %d requests waited %d times, want 0", requestBurst, n)
+	}
+
+	for i := 0; i < 3; i++ {
+		syncRoundTrip(t, wEnd)
+	}
+	mu.Lock()
+	if len(waits) != 3 {
+		t.Fatalf("3 requests past the burst waited %d times, want 3", len(waits))
+	}
+	for i, d := range waits {
+		if d != requestInterval {
+			t.Fatalf("wait %d = %v, want %v", i, d, requestInterval)
+		}
+		if during[i] != testLiveness {
+			t.Fatalf("livenessLeft during wait %d = %v, want %v", i, during[i], testLiveness)
+		}
+	}
+	mu.Unlock()
+
+	for i := uint64(0); i < 3; i++ {
+		if err := ipc.WriteMessage(wEnd, ipc.Progress{InputIndex: i}); err != nil {
+			t.Fatalf("WriteMessage Progress: %v", err)
+		}
+	}
+	syncRoundTrip(t, wEnd)
+	if n := waitsLen(); n != 4 {
+		t.Fatalf("after 3 Progress frames and one request, waits = %d, want 4", n)
+	}
+
+	if err := ipc.WriteMessage(wEnd, ipc.Retract{FromBatchID: 10}); err != nil {
+		t.Fatalf("WriteMessage Retract: %v", err)
+	}
+	if err := ipc.WriteMessage(wEnd, ipc.Recovered{Commitment: commitmentFor(1, types.Address{}, 0, 5)}); err != nil {
+		t.Fatalf("WriteMessage Recovered: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the Recovered's wait", func() bool { return waitsLen() >= 5 })
+	if n := waitsLen(); n != 5 {
+		t.Fatalf("after Retract and Recovered, waits = %d, want 5", n)
+	}
+
+	wEnd.Close()
+	if err := waitServe(t, done); err != nil {
+		t.Fatalf("serve = %v, want nil", err)
+	}
+
+	sEnd2, wEnd2 := newChannel(t)
+	done = runServe(t, sEnd2, WorkerConfig{DomainID: 1}, types.Address{}, src, st)
+	syncRoundTrip(t, wEnd2)
+	mu.Lock()
+	if len(waits) != 6 || waits[5] != requestInterval {
+		t.Fatalf("the first request of a second run waited %v, want one wait of %v", waits[5:], requestInterval)
+	}
+	mu.Unlock()
+
+	clock.Add(time.Second)
+	for i := 0; i < requestBurst; i++ {
+		syncRoundTrip(t, wEnd2)
+	}
+	if n := waitsLen(); n != 6 {
+		t.Fatalf("a refilled burst waited %d more times, want 0", n-6)
+	}
+	syncRoundTrip(t, wEnd2)
+	mu.Lock()
+	if len(waits) != 7 || waits[6] != requestInterval {
+		t.Fatalf("the request past the refilled burst waited %v, want one wait of %v", waits[6:], requestInterval)
+	}
+	mu.Unlock()
+	wEnd2.Close()
+	if err := waitServe(t, done); err != nil {
+		t.Fatalf("serve = %v, want nil", err)
+	}
+}
+
+// TestServeBoundsEachNodeReadingFrameKind spends the burst on a mix of
+// two request kinds, then checks that every kind that can read the node
+// waits one request interval, outside the state lock.
+func TestServeBoundsEachNodeReadingFrameKind(t *testing.T) {
+	fail := errors.New("fake: source unavailable")
+	src := Sources{
+		Momenta: fakeMomenta{
+			frontier: func() (uint64, error) { return 42, nil },
+			byHeight: func(uint64, uint64) ([]*nom.DetailedMomentum, error) { return nil, fail },
+		},
+		Anchors: fakeAnchors{
+			anchor:   func(uint32) (recovery.Anchor, bool, error) { return recovery.Anchor{}, false, fail },
+			accepted: func(uint32, uint64, int) (settlement.Accepted, error) { return settlement.Accepted{}, fail },
+		},
+		Assignments: fakeAssignments{assignment: func(uint32, uint64, types.Hash, uint64) ([]ledger.AssignmentEntry, error) { return nil, fail }},
+		Caps:        fakeCaps{cap: func(uint32, uint64, types.Hash, []codec.AssetID) ([]codec.U256, error) { return nil, fail }},
+		Records: fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
+			return nil, false, fail
+		}},
+	}
+	asset := codec.AssetIDFromZTS(types.ZnnTokenStandard)
+	kinds := []struct {
+		name  string
+		msg   ipc.Message
+		reply bool
+	}{
+		{"frontier", ipc.FrontierRequest{}, true},
+		{"anchor", ipc.AnchorRequest{}, true},
+		{"cursor", ipc.CursorRequest{}, true},
+		{"accepted", ipc.AcceptedRequest{FromBatchID: 1}, true},
+		{"assignment", ipc.AssignmentRequest{Height: 1}, true},
+		{"cap", ipc.CapRequest{Height: 1, Assets: []codec.AssetID{asset}}, true},
+		{"runtimeConfigs", ipc.RuntimeConfigRequest{Height: 2}, true},
+		{"momenta", ipc.MomentaRequest{Height: 1, Count: 1}, true},
+		{"committed", ipc.Committed{Commitment: commitmentFor(1, types.Address{}, 0, 5)}, false},
+		{"recovered", ipc.Recovered{Commitment: commitmentFor(1, types.Address{}, 0, 5)}, false},
+	}
+	for _, k := range kinds {
+		t.Run(k.name, func(t *testing.T) {
+			sEnd, wEnd := newChannel(t)
+			clock := &fakeClock{t: clockStart}
+			st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1), now: clock.Now, lastFrame: clock.Now()}
+			var mu sync.Mutex
+			var waits []time.Duration
+			var locked bool
+			st.hold = func(d time.Duration) {
+				free := st.mu.TryLock()
+				if free {
+					st.mu.Unlock()
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				waits = append(waits, d)
+				locked = locked || !free
+			}
+			waitsLen := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(waits)
+			}
+			done := runServe(t, sEnd, WorkerConfig{DomainID: 1}, types.Address{}, src, st)
+
+			for i := 0; i < requestBurst; i++ {
+				var m ipc.Message = ipc.FrontierRequest{}
+				if i%2 == 1 {
+					m = ipc.CursorRequest{}
+				}
+				if err := ipc.WriteMessage(wEnd, m); err != nil {
+					t.Fatalf("WriteMessage: %v", err)
+				}
+				if _, err := ipc.ReadMessage(wEnd, ipc.Supervisor); err != nil {
+					t.Fatalf("ReadMessage: %v", err)
+				}
+			}
+			if n := waitsLen(); n != 0 {
+				t.Fatalf("a burst of %d mixed requests waited %d times, want 0", requestBurst, n)
+			}
+
+			if !k.reply {
+				if err := ipc.WriteMessage(wEnd, ipc.Retract{FromBatchID: 10}); err != nil {
+					t.Fatalf("WriteMessage Retract: %v", err)
+				}
+			}
+			if err := ipc.WriteMessage(wEnd, k.msg); err != nil {
+				t.Fatalf("WriteMessage %s: %v", k.name, err)
+			}
+			if k.reply {
+				if _, err := ipc.ReadMessage(wEnd, ipc.Supervisor); err != nil {
+					t.Fatalf("ReadMessage: %v", err)
+				}
+			}
+			waitFor(t, 5*time.Second, k.name+" frame's wait", func() bool { return waitsLen() >= 1 })
+			wEnd.Close()
+			<-done
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(waits) != 1 || waits[0] != requestInterval {
+				t.Fatalf("a %s frame past the burst waited %v, want one wait of %v", k.name, waits, requestInterval)
+			}
+			if locked {
+				t.Fatalf("the %s wait ran with the state lock held", k.name)
+			}
+		})
+	}
+}
+
+// --- liveness ---
+
+// fakeClock is a settable clock safe for concurrent reads.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+const testLiveness = time.Minute
+
+var clockStart = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func TestServeProgressKeepsWorkerLive(t *testing.T) {
+	L := testLiveness
+	sEnd, wEnd := newChannel(t)
+	clock := &fakeClock{t: clockStart}
+	st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1), now: clock.Now, lastFrame: clock.Now()}
+	done := runServe(t, sEnd, WorkerConfig{DomainID: 1}, types.Address{}, Sources{}, st)
+
+	for i := uint64(1); i <= 6; i++ {
+		clock.Add(L / 2)
+		if err := ipc.WriteMessage(wEnd, ipc.Progress{InputIndex: i}); err != nil {
+			t.Fatalf("WriteMessage: %v", err)
+		}
+		want := clock.Now()
+		waitFor(t, 5*time.Second, fmt.Sprintf("Progress %d stamped", i), func() bool { return lastFrameOf(st).Equal(want) })
+		waitFor(t, 5*time.Second, fmt.Sprintf("Progress %d handled", i), func() bool { return !handlingOf(st) })
+		if left := livenessLeft(st, L); left != L {
+			t.Fatalf("after Progress %d: livenessLeft = %v, want %v", i, left, L)
+		}
+	}
+	wEnd.Close()
+	if err := waitServe(t, done); err != nil {
+		t.Fatalf("serve = %v, want nil", err)
+	}
+	if got, want := lastFrameOf(st), clockStart.Add(3*L); !got.Equal(want) {
+		t.Fatalf("lastFrame = %v, want %v", got, want)
+	}
+	if left := livenessLeft(st, L); left != L {
+		t.Fatalf("livenessLeft = %v, want %v", left, L)
+	}
+	clock.Add(L)
+	if left := livenessLeft(st, L); left != 0 {
+		t.Fatalf("livenessLeft after %v of silence = %v, want 0", L, left)
+	}
+	if st.progressed {
+		t.Fatalf("Progress set st.progressed")
+	}
+}
+
+func TestServeSupervisorTimeIsNotSilence(t *testing.T) {
+	L := testLiveness
+
+	t.Run("request", func(t *testing.T) {
+		sEnd, wEnd := newChannel(t)
+		clock := &fakeClock{t: clockStart}
+		st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1), now: clock.Now, lastFrame: clock.Now()}
+		var during time.Duration
+		src := Sources{Momenta: fakeMomenta{frontier: func() (uint64, error) {
+			clock.Add(3 * L)
+			during = livenessLeft(st, L)
+			return 42, nil
+		}}}
+		done := runServe(t, sEnd, WorkerConfig{DomainID: 1}, types.Address{}, src, st)
+
+		syncRoundTrip(t, wEnd)
+		wEnd.Close()
+		if err := waitServe(t, done); err != nil {
+			t.Fatalf("serve = %v, want nil", err)
+		}
+		if during != L {
+			t.Fatalf("livenessLeft during the node call = %v, want %v", during, L)
+		}
+		if got, want := lastFrameOf(st), clockStart.Add(3*L); !got.Equal(want) {
+			t.Fatalf("lastFrame = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("Committed check", func(t *testing.T) {
+		clock := &fakeClock{t: clockStart}
+		h := newCursorHarness(t, func(h *cursorHarness) {
+			h.st.now = clock.Now
+			h.st.lastFrame = clock.Now()
+		})
+		var during time.Duration
+		c := h.commitment(2, 6)
+		h.chain.set(func(ch *chainFake) {
+			ch.next = 3
+			ch.entries[2] = entryFor(t, c)
+			ch.onEntry = func() {
+				clock.Add(3 * L)
+				during = livenessLeft(h.st, L)
+			}
+		})
+		h.cursor()
+		h.send(ipc.Committed{Commitment: c})
+		h.sync()
+		h.finish()
+		if during != L {
+			t.Fatalf("livenessLeft during the entry read = %v, want %v", during, L)
+		}
+		if got, want := lastFrameOf(h.st), clockStart.Add(3*L); !got.Equal(want) {
+			t.Fatalf("lastFrame = %v, want %v", got, want)
+		}
+	})
+}
+
+// gatedConn passes reads through and blocks its second Write until
+// release is closed, closing began first.
+type gatedConn struct {
+	io.ReadWriter
+	began   chan struct{}
+	release chan struct{}
+	writes  int
+}
+
+func (g *gatedConn) Write(b []byte) (int, error) {
+	g.writes++
+	if g.writes == 2 {
+		close(g.began)
+		<-g.release
+	}
+	return g.ReadWriter.Write(b)
+}
+
+func TestServeReplyWriteIsWorkerTime(t *testing.T) {
+	L := testLiveness
+	sEnd, wEnd := newChannel(t)
+	clock := &fakeClock{t: clockStart}
+	st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1), now: clock.Now, lastFrame: clock.Now()}
+	chain := fiveMomentumChain()
+	src := Sources{Momenta: fakeMomenta{byHeight: func(height, count uint64) ([]*nom.DetailedMomentum, error) {
+		return chain[height-1 : height-1+count], nil
+	}}}
+	conn := &gatedConn{ReadWriter: sEnd, began: make(chan struct{}), release: make(chan struct{})}
+	done := runServe(t, conn, WorkerConfig{DomainID: 1}, types.Address{}, src, st)
+
+	if err := ipc.WriteMessage(wEnd, ipc.MomentaRequest{Height: 1, Count: 3}); err != nil {
+		t.Fatalf("WriteMessage: %v", err)
+	}
+	select {
+	case <-conn.began:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("serve did not begin its second write")
+	}
+	if left := livenessLeft(st, L); left != L {
+		t.Fatalf("livenessLeft during the reply = %v, want %v", left, L)
+	}
+	clock.Add(L)
+	if left := livenessLeft(st, L); left != 0 {
+		t.Fatalf("livenessLeft after %v blocked in a reply write = %v, want 0", L, left)
+	}
+
+	close(conn.release)
+	for i := 0; i < 3; i++ {
+		if _, err := ipc.ReadMessage(wEnd, ipc.Supervisor); err != nil {
+			t.Fatalf("ReadMessage momentum %d: %v", i+1, err)
+		}
+	}
+	m, err := ipc.ReadMessage(wEnd, ipc.Supervisor)
+	if re, ok := m.(ipc.RangeEnd); err != nil || !ok || re.Count != 3 {
+		t.Fatalf("last frame = %#v, %v, want RangeEnd{3}", m, err)
+	}
+	wEnd.Close()
+	if err := waitServe(t, done); err != nil {
+		t.Fatalf("serve = %v, want nil", err)
+	}
 }

@@ -19,7 +19,7 @@ func deployerRaw() []byte {
 }
 
 func deployerCtx(payload []byte) domain.InputContext {
-	return domain.InputContext{GlobalInputIndex: 42, L1Sender: deployerSender, SourceData: payload}
+	return domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 42, L1Sender: deployerSender, SourceData: payload}
 }
 
 // chunkedDeployer is a kind-8 input to WASM_DEPLOYER carrying call.
@@ -153,7 +153,7 @@ func TestDeployerDeployThenCall(t *testing.T) {
 	body = append(body, 0x0B)
 	raw := buildModule(&dataSeg{offset: offset, bytes: blob}, []byte{0x00}, body, 1)
 
-	ctx := domain.InputContext{GlobalInputIndex: 5, L1Sender: deployerSender}
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 5, L1Sender: deployerSender}
 	eff := applyDeployerInput(t, p, &mapState{}, chunkedDeployer(ctx, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: raw}))
 	if eff.Status != codec.StatusSuccess {
 		t.Fatalf("deploy Status = %v, want SUCCESS", eff.Status)
@@ -162,7 +162,7 @@ func TestDeployerDeployThenCall(t *testing.T) {
 	for _, e := range eff.StateDiff {
 		state.values[e.Path] = e.Value
 	}
-	buy := applyDeployerInput(t, p, state, Input{Ctx: domain.InputContext{GlobalInputIndex: 5}, Args: codec.BuyStorageArgs{ContractID: eff.ContractID, Bytes: 4096}})
+	buy := applyDeployerInput(t, p, state, Input{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 5}, Args: codec.BuyStorageArgs{ContractID: eff.ContractID, Bytes: 4096}})
 	if buy.Status != codec.StatusSuccess {
 		t.Fatalf("buy Status = %v, want SUCCESS", buy.Status)
 	}
@@ -170,7 +170,7 @@ func TestDeployerDeployThenCall(t *testing.T) {
 		state.values[e.Path] = e.Value
 	}
 	call := applyDeployerInput(t, p, state, Input{
-		Ctx:  domain.InputContext{GlobalInputIndex: callIndex, L1Sender: deployerSender},
+		Ctx:  domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: callIndex, L1Sender: deployerSender},
 		Args: codec.CallL2Args{TargetContract: eff.ContractID, PlasmaLimit: 10_000_000},
 	})
 	if call.Status != codec.StatusSuccess {
@@ -189,7 +189,7 @@ func TestDeployerUpgradeStatuses(t *testing.T) {
 	id := types.Hash{0x20}
 	old := types.Hash{0xBB}
 	raw := deployerRaw()
-	ctx := domain.InputContext{GlobalInputIndex: 9, L1Sender: deployerSender}
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 9, L1Sender: deployerSender}
 	upgrade := func(code []byte) Input {
 		return chunkedDeployer(ctx, codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: id, Bytecode: code})
 	}

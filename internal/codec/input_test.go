@@ -7,7 +7,9 @@ import (
 	"math"
 	"testing"
 
+	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 )
 
@@ -54,15 +56,15 @@ func TestInputRoundTripAllKinds(t *testing.T) {
 	for _, in := range sampleInputs() {
 		in := in
 		t.Run(argsTypeName(in.Args), func(t *testing.T) {
-			b, err := in.Encode(Phase1RuntimeConfig)
+			b, err := in.Encode(Phase1RuntimeConfig())
 			if err != nil {
 				t.Fatalf("Encode: %v", err)
 			}
-			got, err := DecodeInput(b, Phase1RuntimeConfig)
+			got, err := DecodeInput(b, Phase1RuntimeConfig())
 			if err != nil {
 				t.Fatalf("Decode: %v", err)
 			}
-			gotB, err := got.Encode(Phase1RuntimeConfig)
+			gotB, err := got.Encode(Phase1RuntimeConfig())
 			if err != nil {
 				t.Fatalf("re-encode: %v", err)
 			}
@@ -89,7 +91,7 @@ func argsTypeName(a InputArgs) string {
 func TestInputUnknownKind(t *testing.T) {
 	b := []byte{0x09} // kind 9 is outside the defined kinds
 	b = append(b, make([]byte, 32)...)
-	if _, err := DecodeInput(b, Phase1RuntimeConfig); !errors.Is(err, ErrInvalidKind) {
+	if _, err := DecodeInput(b, Phase1RuntimeConfig()); !errors.Is(err, ErrInvalidKind) {
 		t.Fatalf("got %v, want ErrInvalidKind", err)
 	}
 }
@@ -99,10 +101,10 @@ func TestInputRetiredKinds(t *testing.T) {
 		prefix := append([]byte{kind}, make([]byte, 32)...)
 		longer := append(append([]byte{}, prefix...), make([]byte, 32)...)
 		for _, payload := range [][]byte{prefix, longer} {
-			if _, err := DecodeInput(payload, Phase1RuntimeConfig); !errors.Is(err, ErrInvalidKind) {
+			if _, err := DecodeInput(payload, Phase1RuntimeConfig()); !errors.Is(err, ErrInvalidKind) {
 				t.Fatalf("kind %d, %d bytes: got %v, want ErrInvalidKind", kind, len(payload), err)
 			}
-			got, err := CanonicalInput(payload, Phase1RuntimeConfig)
+			got, err := CanonicalInput(payload, Phase1RuntimeConfig())
 			if err != nil {
 				t.Fatalf("kind %d, %d bytes: CanonicalInput: %v", kind, len(payload), err)
 			}
@@ -118,20 +120,20 @@ func TestInputBuyStorageZeroBytes(t *testing.T) {
 		SourceAccountBlockHash: fillHash(0x13),
 		Args:                   BuyStorageArgs{ContractID: fillHash(0x14), Bytes: 0},
 	}
-	if _, err := in.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrZeroStorageBytes) {
+	if _, err := in.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrZeroStorageBytes) {
 		t.Fatalf("Encode: got %v, want ErrZeroStorageBytes", err)
 	}
 
 	valid := in
 	valid.Args = BuyStorageArgs{ContractID: fillHash(0x14), Bytes: 1}
-	b, err := valid.Encode(Phase1RuntimeConfig)
+	b, err := valid.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode valid: %v", err)
 	}
 	for i := len(b) - 8; i < len(b); i++ {
 		b[i] = 0
 	}
-	if _, err := DecodeInput(b, Phase1RuntimeConfig); !errors.Is(err, ErrZeroStorageBytes) {
+	if _, err := DecodeInput(b, Phase1RuntimeConfig()); !errors.Is(err, ErrZeroStorageBytes) {
 		t.Fatalf("DecodeInput: got %v, want ErrZeroStorageBytes", err)
 	}
 }
@@ -145,24 +147,24 @@ func TestInputTruncatedTail(t *testing.T) {
 			in = c
 		}
 	}
-	b, err := in.Encode(Phase1RuntimeConfig)
+	b, err := in.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 	truncated := b[:len(b)-1]
-	if _, err := DecodeInput(truncated, Phase1RuntimeConfig); !errors.Is(err, ErrTruncated) {
+	if _, err := DecodeInput(truncated, Phase1RuntimeConfig()); !errors.Is(err, ErrTruncated) {
 		t.Fatalf("got %v, want ErrTruncated", err)
 	}
 }
 
 func TestInputTrailingBytes(t *testing.T) {
 	in := sampleInputs()[0]
-	b, err := in.Encode(Phase1RuntimeConfig)
+	b, err := in.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 	b = append(b, 0x00)
-	if _, err := DecodeInput(b, Phase1RuntimeConfig); !errors.Is(err, ErrTrailingBytes) {
+	if _, err := DecodeInput(b, Phase1RuntimeConfig()); !errors.Is(err, ErrTrailingBytes) {
 		t.Fatalf("got %v, want ErrTrailingBytes", err)
 	}
 }
@@ -172,7 +174,7 @@ func TestInputCallL2PayloadCap(t *testing.T) {
 	args := in.Args.(CallL2Args)
 	args.Payload = make([]byte, MaxCallPayload+1)
 	in.Args = args
-	if _, err := in.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+	if _, err := in.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("got %v, want ErrLimitExceeded", err)
 	}
 }
@@ -183,7 +185,7 @@ func TestInputNonCanonicalAssetID(t *testing.T) {
 		args := in.Args.(CallL2Args)
 		args.DepositAsset[0] = 0x01
 		in.Args = args
-		if _, err := in.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrInvalidAssetID) {
+		if _, err := in.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrInvalidAssetID) {
 			t.Fatalf("got %v, want ErrInvalidAssetID", err)
 		}
 	})
@@ -193,7 +195,7 @@ func TestInputNonCanonicalAssetID(t *testing.T) {
 		args := in.Args.(DepositArgs)
 		args.DepositAsset[0] = 0x01
 		in.Args = args
-		if _, err := in.Encode(Phase1RuntimeConfig); !errors.Is(err, ErrInvalidAssetID) {
+		if _, err := in.Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrInvalidAssetID) {
 			t.Fatalf("got %v, want ErrInvalidAssetID", err)
 		}
 	})
@@ -234,18 +236,19 @@ func TestChunkedInputFinalizeMatchesSettlement(t *testing.T) {
 	}{
 		{
 			name: "fixed",
-			cfg:  Phase1RuntimeConfig,
+			cfg:  Phase1RuntimeConfig(),
 			src:  fillHash(0x24),
-			args: ChunkedInputFinalizeArgs{TargetContract: fillHash(0x25), PlasmaLimit: 100, PayloadHash: fillHash(0x26), TotalSize: 4096},
+			args: ChunkedInputFinalizeArgs{TargetContract: fillHash(0x25), PlasmaLimit: 100, PayloadHash: fillHash(0x26), TotalSize: 4096, ChunksHash: fillHash(0x27)},
 			wanted: "08" + hex.EncodeToString(bytes.Repeat([]byte{0x24}, 32)) +
 				hex.EncodeToString(bytes.Repeat([]byte{0x25}, 32)) + "0000000000000064" +
-				hex.EncodeToString(bytes.Repeat([]byte{0x26}, 32)) + "0000000000001000",
+				hex.EncodeToString(bytes.Repeat([]byte{0x26}, 32)) + "0000000000001000" +
+				hex.EncodeToString(bytes.Repeat([]byte{0x27}, 32)),
 		},
 		{
 			name: "maximum",
-			cfg:  func() RuntimeConfig { c := Phase1RuntimeConfig; c.MaxChunkedPayload = math.MaxUint32; return c }(),
+			cfg:  func() RuntimeConfig { c := Phase1RuntimeConfig(); c.MaxChunkedPayload = math.MaxUint32; return c }(),
 			src:  fillHash(0xFF),
-			args: ChunkedInputFinalizeArgs{TargetContract: fillHash(0xFF), PlasmaLimit: math.MaxUint64, PayloadHash: fillHash(0xFF), TotalSize: math.MaxUint32},
+			args: ChunkedInputFinalizeArgs{TargetContract: fillHash(0xFF), PlasmaLimit: math.MaxUint64, PayloadHash: fillHash(0xFF), TotalSize: math.MaxUint32, ChunksHash: fillHash(0xFF)},
 		},
 	}
 	for _, row := range rows {
@@ -254,8 +257,8 @@ func TestChunkedInputFinalizeMatchesSettlement(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Encode: %v", err)
 			}
-			if len(got) != 113 {
-				t.Fatalf("len = %d, want 113", len(got))
+			if len(got) != 145 {
+				t.Fatalf("len = %d, want 145", len(got))
 			}
 			if row.wanted != "" && hex.EncodeToString(got) != row.wanted {
 				t.Fatalf("encoding = %x, want %s", got, row.wanted)
@@ -266,7 +269,7 @@ func TestChunkedInputFinalizeMatchesSettlement(t *testing.T) {
 				PlasmaLimit:           row.args.PlasmaLimit,
 				TotalSize:             row.args.TotalSize,
 			}
-			if want := rec.InputEncoding(row.src); !bytes.Equal(got, want) {
+			if want := rec.InputEncoding(row.src, row.args.ChunksHash); !bytes.Equal(got, want) {
 				t.Fatalf("encoding = %x, go-zenon InputEncoding = %x", got, want)
 			}
 			in, err := DecodeInput(got, row.cfg)
@@ -288,27 +291,48 @@ func TestChunkedInputFinalizeMatchesSettlement(t *testing.T) {
 }
 
 func TestChunkedInputFinalizeBounds(t *testing.T) {
-	over := ChunkedInputFinalizeArgs{TargetContract: fillHash(1), PayloadHash: fillHash(2), TotalSize: uint64(Phase1RuntimeConfig.MaxChunkedPayload) + 1}
+	over := ChunkedInputFinalizeArgs{TargetContract: fillHash(1), PayloadHash: fillHash(2), TotalSize: uint64(Phase1RuntimeConfig().MaxChunkedPayload) + 1}
 	src := fillHash(3)
-	if _, err := (Input{SourceAccountBlockHash: src, Args: over}).Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+	if _, err := (Input{SourceAccountBlockHash: src, Args: over}).Encode(Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("Encode over bound: got %v, want ErrLimitExceeded", err)
 	}
-	raised := Phase1RuntimeConfig
+	raised := Phase1RuntimeConfig()
 	raised.MaxChunkedPayload++
 	raw, err := Input{SourceAccountBlockHash: src, Args: over}.Encode(raised)
 	if err != nil {
 		t.Fatalf("Encode under raised bound: %v", err)
 	}
-	if _, err := DecodeInput(raw, Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+	if _, err := DecodeInput(raw, Phase1RuntimeConfig()); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("DecodeInput over bound: got %v, want ErrLimitExceeded", err)
 	}
 	if _, err := DecodeInput(raw, raised); err != nil {
 		t.Fatalf("DecodeInput under raised bound: %v", err)
 	}
-	if _, err := DecodeInput(raw[:112], raised); !errors.Is(err, ErrTruncated) {
-		t.Fatalf("112 bytes: got %v, want ErrTruncated", err)
+	if _, err := DecodeInput(raw[:144], raised); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("144 bytes: got %v, want ErrTruncated", err)
 	}
 	if _, err := DecodeInput(append(append([]byte{}, raw...), 0), raised); !errors.Is(err, ErrTrailingBytes) {
-		t.Fatalf("114 bytes: got %v, want ErrTrailingBytes", err)
+		t.Fatalf("146 bytes: got %v, want ErrTrailingBytes", err)
+	}
+}
+
+func TestPayloadChunksHash(t *testing.T) {
+	piece := int(constants.MaxChunkData)
+	for _, n := range []int{1, piece, piece + 1, 2*piece + 100} {
+		payload := make([]byte, n)
+		for i := range payload {
+			payload[i] = byte(i*7 + n)
+		}
+		var hashes []byte
+		for off := 0; off < n; off += piece {
+			hashes = append(hashes, crypto.Hash(payload[off:min(off+piece, n)])...)
+		}
+		want := types.NewHash(hashes)
+		if got := PayloadChunksHash(payload); got != want {
+			t.Fatalf("%d bytes: PayloadChunksHash = %x, want %x", n, got, want)
+		}
+		if n == piece+1 && PayloadChunksHash(payload) == types.NewHash(crypto.Hash(payload)) {
+			t.Fatalf("%d bytes: PayloadChunksHash ignores the piece boundary", n)
+		}
 	}
 }

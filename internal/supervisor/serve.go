@@ -1,7 +1,6 @@
 package supervisor
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -43,6 +42,18 @@ var ErrWithdrawalStore = errors.New("supervisor: withdrawal store")
 // workerBufferedInputs mirrors the follower buffer the worker runs with, commitInputInterval in
 // runtime/loop.go, which is passed as the follower's MaxBufferedInputs.
 const workerBufferedInputs = 1024
+
+// requestRate is how many frames that can read the node serve
+// handles a second for one domain's worker, once requestBurst of
+// them have passed back to back. Those frames are the requests and
+// Committed and Recovered.
+const (
+	requestRate  = 100
+	requestBurst = 100
+)
+
+// requestInterval is the share of requestRate one frame uses.
+const requestInterval = time.Second / requestRate
 
 // heldCap is the most commitments the supervisor holds for one domain: a new batchId over it is
 // a malformed frame. It is maxPendingBatches plus two worker buffers of inputs.
@@ -104,8 +115,7 @@ type Sources struct {
 	Assignments ledger.AssignmentSource
 	// Caps is required once a worker sends a CapRequest.
 	Caps ledger.CapSource
-	// Records is required once a worker's AssignmentRequest is
-	// answered with entries.
+	// Records is required once a worker sends a RuntimeConfigRequest.
 	Records RecordSource
 	Ready   func(ctx context.Context) bool // nil: Run starts workers without waiting
 	// Node is the node the submitter publishes through. nil: Run submits nothing and opens no
@@ -115,8 +125,27 @@ type Sources struct {
 
 // workerState is shared by serve and the worker's supervision goroutine, guarded by mu.
 type workerState struct {
-	mu            sync.Mutex
-	lastFrame     time.Time
+	mu sync.Mutex
+	// lastFrame is when serve last read a worker frame, began a reply
+	// write, or finished handling a frame; runOnce sets it at the run's
+	// start.
+	lastFrame time.Time
+	// handling is set from serve reading a frame until its first reply
+	// write, or until it finishes a frame that has no reply. That time
+	// holds the supervisor's node calls, so the liveness deadline cannot
+	// pass during it.
+	handling bool
+	// now is the clock lastFrame and the liveness check read; nil reads
+	// time.Now. Set by tests only.
+	now func() time.Time
+	// hold sleeps for a duration; nil sleeps with time.Sleep.
+	// waitRequest holds a frame through it. Set by tests only.
+	hold func(time.Duration)
+	// requestMark is the time by which the worker's frames that can
+	// read the node so far would all have been handled at
+	// requestRate. waitRequest reads and advances it. It carries
+	// across worker runs, so a restart does not renew the burst.
+	requestMark   time.Time
 	servedHeight  uint64
 	momentaCount  uint64 // count serveMomenta tries first; 0 until a read is clipped or halved
 	lastCommitted *codec.BatchCommitment
@@ -129,9 +158,10 @@ type workerState struct {
 	// withdrawals is the domain's durable hand-off store; set by Run
 	// before any worker starts and never written after.
 	withdrawals *withdrawalStore
-	// runtimeConfig is the config the running worker was started
-	// with; runOnce sets it before serve starts.
-	runtimeConfig codec.RuntimeConfig
+	// maxServedGas is the highest max_input_gas among the
+	// runtimeConfigs serveRuntimeConfigs has served. It carries across
+	// worker runs, and runOnce sizes Liveness from it.
+	maxServedGas uint64
 	// verify is the retry schedule for unverified files; its settings
 	// are set by New.
 	verify verifyRetry
@@ -147,6 +177,10 @@ type workerState struct {
 	// A later owed comparison replaces an earlier one: the state-root chain covers every
 	// commitment that is not compared.
 	owed *codec.BatchCommitment
+	// recheck is a batch Settlement accepted from this executor after
+	// the worker retracted it: checkTip compares the next report of it
+	// with the accepted entry. nil when none.
+	recheck *uint64
 	// unresolved is the submitter's pending send for this domain; nil when none.
 	unresolved *unresolvedSend
 	// submitError is the submitter's stall status for this domain; empty when none.
@@ -154,15 +188,99 @@ type workerState struct {
 	// rejectError is the submitter's rejection status for this domain: set once Settlement has
 	// rejected the domain's next batch rejectAlert times in a row; empty otherwise.
 	rejectError string
-	// relayError is the submitter's relay status for this domain: set once
-	// Settlement has rejected the relay of one withdrawal rejectAlert
-	// times in a row; empty otherwise.
+	// relayError is the submitter's relay status for this domain: it names
+	// the latest withdrawal this executor skipped after Settlement
+	// rejected its relay rejectAlert times in a row; empty when none since
+	// the executor started.
 	relayError string
 
-	maxHeld  int           // the held-commitment cap; set by New and never written after
-	halt     chan struct{} // closed by haltDomain when it records a fault; set by New and never written after
-	endpoint string        // the znnd endpoint's scheme and host, named in log lines; set by New and never written after
-	rawURL   string        // the configured znnd endpoint, used only to redact errors before they are logged; set by New and never written after
+	maxHeld    int           // the held-commitment cap; set by New and never written after
+	halt       chan struct{} // closed by haltDomain when it records a fault; set by New and never written after
+	endpoint   string        // the znnd endpoint's scheme and host, named in log lines; set by New and never written after
+	pillarName string        // the configured pillarName; set by New and never written after
+	rawURL     string        // the configured znnd endpoint, used only to redact errors before they are logged; set by New and never written after
+}
+
+// clock returns st.now(), or time.Now() when st.now is nil. The caller
+// holds st.mu.
+func (st *workerState) clock() time.Time {
+	if st.now != nil {
+		return st.now()
+	}
+	return time.Now()
+}
+
+// beginFrame records that serve read a worker frame: lastFrame is now
+// and handling is set. The caller holds no lock.
+func beginFrame(st *workerState) {
+	st.mu.Lock()
+	st.lastFrame = st.clock()
+	st.handling = true
+	st.mu.Unlock()
+}
+
+// endFrame records that serve began a reply write or finished handling
+// a frame: lastFrame is now and handling is cleared. The caller holds
+// no lock.
+func endFrame(st *workerState) {
+	st.mu.Lock()
+	st.lastFrame = st.clock()
+	st.handling = false
+	st.mu.Unlock()
+}
+
+// livenessLeft returns how much longer the worker may stay silent
+// before its deadline: limit while serve is handling a frame, otherwise
+// limit less the time since lastFrame, and 0 once that time reaches
+// limit. The caller holds no lock.
+func livenessLeft(st *workerState, limit time.Duration) time.Duration {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.handling {
+		return limit
+	}
+	left := limit - st.clock().Sub(st.lastFrame)
+	if left < 0 {
+		return 0
+	}
+	return left
+}
+
+// waitRequest holds a frame that can read the node until the
+// domain's worker is within requestRate: requestBurst frames pass at
+// once, and after them one passes every requestInterval. serve calls
+// it while handling is set, so the hold does not count against the
+// worker's liveness. With a monotonic clock each hold is at most
+// requestInterval. The caller holds no lock.
+func waitRequest(st *workerState) {
+	st.mu.Lock()
+	now := st.clock()
+	if st.requestMark.Before(now) {
+		st.requestMark = now
+	}
+	wait := st.requestMark.Sub(now) - (requestBurst-1)*requestInterval
+	st.requestMark = st.requestMark.Add(requestInterval)
+	hold := st.hold
+	st.mu.Unlock()
+	if wait > 0 {
+		if hold == nil {
+			hold = time.Sleep
+		}
+		hold(wait)
+	}
+}
+
+// replyConn is the conn serve hands a frame's handler. Each Write first
+// ends the frame's liveness pause, so time spent writing a reply the
+// worker does not read counts against the worker.
+type replyConn struct {
+	io.ReadWriter
+	st *workerState
+}
+
+func (c replyConn) Write(b []byte) (int, error) {
+	endFrame(c.st)
+	return c.ReadWriter.Write(b)
 }
 
 // serve answers conn's requests from src until EOF, a short read or a
@@ -171,8 +289,14 @@ type workerState struct {
 // ErrInconsistent) or a withdrawal store failure (an error wrapping
 // ErrWithdrawalStore).
 func serve(conn io.ReadWriter, w WorkerConfig, executor types.Address, src Sources, st *workerState) error {
+	defer func() {
+		st.mu.Lock()
+		st.handling = false
+		st.mu.Unlock()
+	}()
 	var order frameOrder
 	var ho *handOff
+	rc := replyConn{conn, st}
 	for {
 		m, err := ipc.ReadMessage(conn, ipc.Worker)
 		if err != nil {
@@ -182,57 +306,64 @@ func serve(conn io.ReadWriter, w WorkerConfig, executor types.Address, src Sourc
 			return nil
 		}
 
-		st.mu.Lock()
-		st.lastFrame = time.Now()
-		st.mu.Unlock()
+		beginFrame(st)
 
 		if err := order.next(m); err != nil {
 			return err
 		}
 
 		switch m.(type) {
-		case ipc.FrontierRequest, ipc.AnchorRequest, ipc.AssignmentRequest, ipc.CapRequest, ipc.MomentaRequest, ipc.CursorRequest, ipc.AcceptedRequest:
+		case ipc.FrontierRequest, ipc.AnchorRequest, ipc.AssignmentRequest, ipc.CapRequest, ipc.MomentaRequest, ipc.CursorRequest, ipc.AcceptedRequest, ipc.RuntimeConfigRequest:
+			waitRequest(st)
 			if err := settleOwed(src, st); err != nil {
 				return err
 			}
 			if err := retryUnverified(w, src, st); err != nil {
 				return err
 			}
+
+		case ipc.Committed, ipc.Recovered:
+			waitRequest(st)
 		}
 
 		switch v := m.(type) {
 		case ipc.FrontierRequest:
-			if !serveFrontier(conn, src) {
+			if !serveFrontier(rc, src) {
 				return nil
 			}
 
 		case ipc.AnchorRequest:
-			if !serveAnchor(conn, w, src, st) {
+			if !serveAnchor(rc, w, src, st) {
 				return nil
 			}
 
 		case ipc.CursorRequest:
-			if !serveCursor(conn, w, src, st) {
+			if !serveCursor(rc, w, src, st) {
 				return nil
 			}
 
 		case ipc.AcceptedRequest:
-			if !serveAccepted(conn, v, w, src, st) {
+			if !serveAccepted(rc, v, w, src, st) {
 				return nil
 			}
 
 		case ipc.AssignmentRequest:
-			if !serveAssignment(conn, v, w, src, st) {
+			if !serveAssignment(rc, v, w, src) {
+				return nil
+			}
+
+		case ipc.RuntimeConfigRequest:
+			if !serveRuntimeConfigs(rc, v, w, src, st) {
 				return nil
 			}
 
 		case ipc.CapRequest:
-			if !serveCap(conn, v, w, src) {
+			if !serveCap(rc, v, w, src) {
 				return nil
 			}
 
 		case ipc.MomentaRequest:
-			if !serveMomenta(conn, v, src, st) {
+			if !serveMomenta(rc, v, src, st) {
 				return nil
 			}
 
@@ -264,6 +395,7 @@ func serve(conn io.ReadWriter, w WorkerConfig, executor types.Address, src Sourc
 				return err
 			}
 		}
+		endFrame(st)
 	}
 }
 
@@ -358,15 +490,10 @@ func raiseNext(st *workerState, read uint64) uint64 {
 
 // serveAssignment answers an AssignmentRequest for w's own domain. It returns false when the
 // reply write failed.
-func serveAssignment(conn io.ReadWriter, v ipc.AssignmentRequest, w WorkerConfig, src Sources, st *workerState) bool {
+func serveAssignment(conn io.ReadWriter, v ipc.AssignmentRequest, w WorkerConfig, src Sources) bool {
 	entries, err := src.Assignments.Assignment(w.DomainID, v.Height, v.Hash, v.NextOrdinal)
 	if err != nil {
 		return ipc.WriteMessage(conn, sourceError(err)) == nil
-	}
-	if len(entries) > 0 {
-		if reply, ok := checkRuntimeConfig(v, w, src, st); !ok {
-			return ipc.WriteMessage(conn, reply) == nil
-		}
 	}
 	b, err := ipc.Encode(ipc.Assignment{Entries: entries})
 	if err != nil {
@@ -377,28 +504,43 @@ func serveAssignment(conn io.ReadWriter, v ipc.AssignmentRequest, w WorkerConfig
 	return err == nil
 }
 
-// checkRuntimeConfig proves the domain's record at the assignment's
-// momentum and compares its runtimeConfig with the one the worker runs
-// under. ok is false when the read failed or the two differ, and reply
-// is then the SourceError to send. A difference is also recorded as the
-// domain's consistency fault.
-func checkRuntimeConfig(v ipc.AssignmentRequest, w WorkerConfig, src Sources, st *workerState) (reply ipc.SourceError, ok bool) {
+// serveRuntimeConfigs answers a RuntimeConfigRequest for w's own
+// domain with the runtimeConfig proven at v.Height and, above height
+// 1, at the momentum below it. A config admitRuntimeConfig refuses,
+// or a domain not registered at v.Height, is answered SourceHalted
+// and records no consistency fault. Each served config raises
+// st.maxServedGas. It returns false when the reply write failed.
+func serveRuntimeConfigs(conn io.ReadWriter, v ipc.RuntimeConfigRequest, w WorkerConfig, src Sources, st *workerState) bool {
+	halted := func(msg string) bool {
+		return ipc.WriteMessage(conn, ipc.SourceError{Kind: ipc.SourceHalted, Message: cut(msg)}) == nil
+	}
 	rec, found, err := src.Records.DomainRecordAt(w.DomainID, v.Height, v.Hash)
 	if err != nil {
-		return sourceError(err), false
+		return ipc.WriteMessage(conn, sourceError(err)) == nil
+	}
+	if !found {
+		return halted(fmt.Sprintf("supervisor: domain %d is not registered at height %d, which assigns it inputs", w.DomainID, v.Height))
+	}
+	after, err := admitRuntimeConfig(w.DomainID, v.Height, rec.RuntimeConfig)
+	if err != nil {
+		return halted(err.Error())
+	}
+	var before codec.RuntimeConfig
+	if v.Height > 1 {
+		rec, found, err := src.Records.DomainRecordAt(w.DomainID, v.Height-1, v.PreviousHash)
+		if err != nil {
+			return ipc.WriteMessage(conn, sourceError(err)) == nil
+		}
+		if found {
+			if before, err = admitRuntimeConfig(w.DomainID, v.Height-1, rec.RuntimeConfig); err != nil {
+				return halted(err.Error())
+			}
+		}
 	}
 	st.mu.Lock()
-	want := st.runtimeConfig.Encode()
+	st.maxServedGas = max(st.maxServedGas, after.MaxInputGas, before.MaxInputGas)
 	st.mu.Unlock()
-	var got []byte
-	if found {
-		got = rec.RuntimeConfig
-	}
-	if bytes.Equal(got, want) {
-		return ipc.SourceError{}, true
-	}
-	err = fault(st, fmt.Errorf("%w: domain %d runtimeConfig at height %d is %x, not %x, the one its worker runs under: the executor does not serve a domain across a runtimeConfig change", ErrInconsistent, w.DomainID, v.Height, got, want))
-	return ipc.SourceError{Kind: ipc.SourceHalted, Message: cut(err.Error())}, false
+	return ipc.WriteMessage(conn, ipc.RuntimeConfigs{Before: before, After: after}) == nil
 }
 
 // serveCap answers a CapRequest for w's own domain. It returns false when the reply write
@@ -528,39 +670,119 @@ func recordRecovered(c codec.BatchCommitment, st *workerState) error {
 	return nil
 }
 
-// checkTip compares a commitment at the batch just below the observed nextBatchId with
-// Settlement's accepted entry. The mark can rise between this check and the hold, because the
-// submitter raises it on a Tip read or an acceptance; a frame the mark passes in between is not held, and the
-// guard's state-root check on the next batch covers its content.
-func checkTip(c codec.BatchCommitment, src Sources, st *workerState) error {
+// checkTip compares a commitment with Settlement's accepted entry when
+// it is at the batch just below the observed nextBatchId, or at the
+// batch recheck names. stale is true when compareEntry dropped it. The
+// mark can rise between this check and the hold, because the submitter
+// raises it on a Tip read or an acceptance; a frame the mark passes in
+// between is not held, and the guard's state-root check on the next
+// batch covers its content.
+func checkTip(c codec.BatchCommitment, src Sources, st *workerState) (stale bool, err error) {
 	st.mu.Lock()
 	next := st.chainNext
+	again := st.recheck != nil && *st.recheck == c.BatchID
+	if again {
+		st.recheck = nil
+	}
 	st.mu.Unlock()
-	if next > 0 && c.BatchID == next-1 {
+	if next > 0 && c.BatchID == next-1 || again && c.BatchID < next {
 		return compareEntry(c, src, st)
 	}
-	return nil
+	return false, nil
 }
 
-// compareEntry checks c against the chain's accepted entry for its batchId. It reads the entry
-// once and caches it, so repeated frames for one batchId cost one read. An outage on the read
-// leaves the comparison owed to the next request frame. A mismatch, or an entry that is missing
-// below nextBatchId, is a consistency fault. The caller holds no lock.
-func compareEntry(c codec.BatchCommitment, src Sources, st *workerState) error {
+// superseded reports whether e, Settlement's accepted entry at c's
+// batchId, names a pillar other than pillarName and differs from c:
+// another member's batch replaced c.
+func superseded(e *definition.BatchEntry, c codec.BatchCommitment, pillarName string) bool {
+	return e.ExecutorPillar != pillarName && settlement.EntryMatches(e, c) != nil
+}
+
+// foreignStep is how many entries one foreignBelow read covers.
+const foreignStep = 16
+
+// foreignBelow reports whether Settlement holds an entry naming a
+// pillar other than pillarName among the span batches below id. A
+// worker that re-cut from a view lacking entries reports batches that
+// differ from this executor's own accepted ones; the entry it lacked
+// lies within span of them. It reads downward in windows of
+// foreignStep entries and stops at the first such entry.
+func foreignBelow(a AnchorSource, domainID uint32, id, span uint64, pillarName string) (bool, error) {
+	lo := id - min(id, span)
+	hi := id
+	for hi > lo {
+		from := max(lo, hi-min(hi-lo, foreignStep))
+		acc, err := a.AcceptedEntries(domainID, from, int(hi-from))
+		if err != nil {
+			return false, err
+		}
+		if acc.NextBatchID < hi {
+			return false, fmt.Errorf("supervisor: domain %d: Settlement read at height %d reports nextBatchId %d, below batch %d", domainID, acc.Height, acc.NextBatchID, hi)
+		}
+		for i := len(acc.Entries) - 1; i >= 0; i-- {
+			if acc.Entries[i].ExecutorPillar != pillarName {
+				return true, nil
+			}
+		}
+		hi = from
+	}
+	return false, nil
+}
+
+// logSuperseded logs that e, another pillar's accepted batch, replaced
+// the batch c reports.
+func logSuperseded(e *definition.BatchEntry, c codec.BatchCommitment) {
+	log.Printf("supervisor: domain %d batch %d: Settlement accepted pillar %q's batch %d, which differs from this report (%v); its withdrawals are not stored", c.DomainID, c.BatchID, e.ExecutorPillar, e.BatchId, settlement.EntryMatches(e, c))
+}
+
+// logRecut logs that c differs from Settlement's accepted entry for why
+// and is dropped.
+func logRecut(c codec.BatchCommitment, why error) {
+	log.Printf("supervisor: domain %d batch %d: this report differs from Settlement's accepted batch (%v) and is dropped: another member's batch below it was accepted, and the worker follows it", c.DomainID, c.BatchID, why)
+}
+
+// compareEntry checks c against the chain's accepted entry for its
+// batchId. It reads the entry once and caches it, so repeated frames
+// for one batchId cost one read. An outage on the read leaves the
+// comparison owed to the next request frame. An entry that is missing
+// below nextBatchId is a consistency fault. So is a mismatch with an
+// entry naming this pillar, unless another member's entry lies among
+// the maxHeld batches below c. stale is true for a report it drops: one
+// another member's batch superseded, a re-cut report, or one it leaves
+// owed again after a failed read below it. The caller holds no lock.
+func compareEntry(c codec.BatchCommitment, src Sources, st *workerState) (stale bool, err error) {
 	e, err := acceptedEntry(c.DomainID, c.BatchID, src, st)
 	if err != nil {
 		if errors.Is(err, recovery.ErrHalted) {
-			return fault(st, fmt.Errorf("%w: domain %d batch %d has no readable accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, err))
+			return false, fault(st, fmt.Errorf("%w: domain %d batch %d has no readable accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, err))
 		}
 		st.mu.Lock()
 		st.owed = &c
 		st.mu.Unlock()
-		return nil
+		return false, nil
 	}
-	if err := settlement.EntryMatches(e, c); err != nil {
-		return fault(st, fmt.Errorf("%w: domain %d batch %d differs from Settlement's accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, err))
+	if superseded(e, c, st.pillarName) {
+		logSuperseded(e, c)
+		return true, nil
 	}
-	return nil
+	diff := settlement.EntryMatches(e, c)
+	if diff == nil {
+		return false, nil
+	}
+	recut, err := foreignBelow(src.Anchors, c.DomainID, c.BatchID, uint64(st.maxHeld), st.pillarName)
+	switch {
+	case err != nil && errors.Is(err, recovery.ErrHalted):
+		return false, fault(st, fmt.Errorf("%w: domain %d batch %d: Settlement read below it: %w", ErrInconsistent, c.DomainID, c.BatchID, err))
+	case err != nil:
+		st.mu.Lock()
+		st.owed = &c
+		st.mu.Unlock()
+		return true, nil
+	case recut:
+		logRecut(c, diff)
+		return true, nil
+	}
+	return false, fault(st, fmt.Errorf("%w: domain %d batch %d differs from Settlement's accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, diff))
 }
 
 // acceptedEntry returns the chain's accepted entry for batchID: the
@@ -697,7 +919,8 @@ func settleOwed(src Sources, st *workerState) error {
 	}
 	st.owed = nil
 	st.mu.Unlock()
-	return compareEntry(*o, src, st)
+	_, err := compareEntry(*o, src, st)
+	return err
 }
 
 // retract drops every held commitment whose batchId is at or above from. It also flags the

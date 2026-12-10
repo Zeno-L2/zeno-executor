@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -174,6 +176,10 @@ func readModule(path string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, wasm.MaxCodeSize+1))
 }
 
+// notifyContext is signal.NotifyContext; tests replace it to stop
+// serve without a signal.
+var notifyContext = signal.NotifyContext
+
 func serve(network, listen string, origins originList, stdout, stderr io.Writer, usageError func(string, ...any) int) int {
 	if err := zenoexec.CheckListen(listen); err != nil {
 		return usageError("zeno-exec serve: --listen: %v", err)
@@ -189,6 +195,12 @@ func serve(network, listen string, origins originList, stdout, stderr io.Writer,
 		fmt.Fprintf(stderr, "zeno-exec serve: %v\n", err)
 		return 1
 	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		fmt.Fprintf(stderr, "zeno-exec serve: %v\n", err)
+		return 1
+	}
+	token := hex.EncodeToString(raw[:])
 	h, err := zenoexec.NewHandler(zenoexec.ServeConfig{
 		Network: network,
 		ChildCommand: []string{exe, "run", "--network", network,
@@ -196,14 +208,15 @@ func serve(network, listen string, origins originList, stdout, stderr io.Writer,
 		Port:         ln.Addr().(*net.TCPAddr).Port,
 		AllowOrigins: origins,
 		Version:      versionInfo(),
+		Token:        token,
 	})
 	if err != nil {
 		return usageError("zeno-exec serve: %v", err)
 	}
-	_ = json.NewEncoder(stdout).Encode(map[string]string{"listen": ln.Addr().String()})
+	_ = json.NewEncoder(stdout).Encode(map[string]string{"listen": ln.Addr().String(), "token": token})
 
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := notifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()

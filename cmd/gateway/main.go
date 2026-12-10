@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -38,15 +39,20 @@ var afterPrepare = func() {}
 // a run can boot its domains without a node.
 var waitForNode = gateway.WaitForNode
 
+// nodeFrontier reads the node's frontier momentum. Tests replace it so
+// a run can boot its domains without a node.
+var nodeFrontier = (*znnd.Client).FrontierMomentum
+
 // onListen runs once the listener is bound. Tests set it to learn the
 // address or to close the listener.
 var onListen = func(net.Listener) {}
 
 func main() { os.Exit(run(os.Args[1:])) }
 
-// run loads the configuration, waits for the znnd node, boots every
-// domain, serves JSON-RPC and follows the domains until a signal. It
-// returns the process exit status.
+// run loads the configuration, waits for the znnd node, refuses a node
+// on a chain other than the one networkName names, boots every domain,
+// serves JSON-RPC and follows the domains until a signal. It returns
+// the process exit status.
 func run(args []string) int {
 	fs := flag.NewFlagSet("gateway", flag.ContinueOnError)
 	path := fs.String("config", "", "path to the gateway configuration file")
@@ -86,9 +92,21 @@ func run(args []string) int {
 
 	client := znnd.NewClient(cfg.ZnndEndpoint)
 	reader := settlement.NewReader(client)
-	senders := gateway.NewZnndSenders(client)
+	senders := gateway.NewZnndSenders(client, reader)
 	if !waitForNode(ctx, cfg.ZnndEndpoint, func() error { return reader.CheckNode(cfg.ConfirmationDepth) }, log.Printf) {
 		return 0
+	}
+	m, err := nodeFrontier(client)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0
+		}
+		log.Printf("gateway: read the node's frontier momentum: %s", gateway.RedactEndpointErr(cfg.ZnndEndpoint, err))
+		return 1
+	}
+	if err := cfg.CheckNodeChain(m.ChainIdentifier); err != nil {
+		log.Printf("%v", err)
+		return exitStatus(err)
 	}
 
 	s := settlementReader{r: reader, depth: cfg.ConfirmationDepth}
@@ -181,6 +199,14 @@ func (s settlementReader) At(height uint64) (gateway.SettlementView, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+func (s settlementReader) ParentHash(height uint64, hash types.Hash) (types.Hash, error) {
+	return s.r.ParentHash(height, hash)
+}
+
+func (s settlementReader) AdmittedBefore(domainID uint32, height uint64, hash, prevHash types.Hash, batchID uint64) ([]settlement.AdmittedInput, error) {
+	return s.r.AdmittedBefore(domainID, height, hash, prevHash, batchID)
 }
 
 // *settlement.View must keep satisfying the engine's view.

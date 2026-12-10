@@ -331,7 +331,7 @@ func TestWithdrawalStoreDamageInUnverifiedFiles(t *testing.T) {
 
 func TestLowestVerified(t *testing.T) {
 	h := newCursorHarness(t)
-	if _, ok := h.st.withdrawals.lowestVerified(10); ok {
+	if _, ok := h.st.withdrawals.lowestVerified(10, nil); ok {
 		t.Fatal("lowestVerified on an empty store = found, want none")
 	}
 	for _, id := range []uint64{3, 1, 2} {
@@ -347,7 +347,7 @@ func TestLowestVerified(t *testing.T) {
 		id    uint64
 		ok    bool
 	}{{10, 2, true}, {3, 2, true}, {2, 0, false}, {0, 0, false}} {
-		if id, ok := h.st.withdrawals.lowestVerified(tc.limit); ok != tc.ok || id != tc.id {
+		if id, ok := h.st.withdrawals.lowestVerified(tc.limit, nil); ok != tc.ok || id != tc.id {
 			t.Fatalf("lowestVerified(%d) = (%d, %v), want (%d, %v)", tc.limit, id, ok, tc.id, tc.ok)
 		}
 	}

@@ -45,7 +45,7 @@ func TestDecodeRuntimeConfigReadsBigEndianLayoutInFieldOrder(t *testing.T) {
 		MaxCallPayload: 0x0102, MaxInputGas: 0x1112131415161718, MaxReturnData: 0x2122,
 		MaxExecutionResult: 0x3132, MaxStateValueSize: 0x4142, MaxEventsPerExecution: 0x5152,
 		MaxEventDataSize: 0x6162, MaxTopicsPerEvent: 0x71, MaxOutboxPerExecution: 0x8182,
-		MaxChunkedPayload: 0x91929394, StorageFees: StorageFeesRuntime,
+		MaxChunkedPayload: 0x9192, StorageFees: StorageFeesRuntime,
 	}
 	got, err := DecodeRuntimeConfig(encodeRuntimeConfig(in))
 	if err != nil {
@@ -69,7 +69,8 @@ func settlementAccepts(c RuntimeConfig) bool {
 		c.MaxReturnData > c.MaxExecutionResult ||
 		!constants.IsRuntimeValueInBounds(c.MaxExecutionResult) ||
 		!constants.IsRuntimeValueInBounds(c.MaxStateValueSize) ||
-		!constants.IsRuntimeValueInBounds(c.MaxEventDataSize) {
+		!constants.IsRuntimeValueInBounds(c.MaxEventDataSize) ||
+		!constants.IsRuntimeValueInBounds(c.MaxChunkedPayload) {
 		return false
 	}
 	return c.StorageFees == StorageFeesSettlementQuota || c.StorageFees == StorageFeesRuntime
@@ -136,6 +137,8 @@ func TestDecodeRuntimeConfigBoundsMatchSettlementAtEveryEdge(t *testing.T) {
 		"max_chunked_payload": {
 			func(c *RuntimeConfig) { c.MaxChunkedPayload = 0 },
 			func(c *RuntimeConfig) { c.MaxChunkedPayload = 1 },
+			func(c *RuntimeConfig) { c.MaxChunkedPayload = ceiling },
+			func(c *RuntimeConfig) { c.MaxChunkedPayload = ceiling + 1 },
 			func(c *RuntimeConfig) { c.MaxChunkedPayload = math.MaxUint32 },
 		},
 		"storage_fees": {
@@ -147,7 +150,7 @@ func TestDecodeRuntimeConfigBoundsMatchSettlementAtEveryEdge(t *testing.T) {
 	}
 	for field, muts := range mutations {
 		for i, mutate := range muts {
-			c := Phase1RuntimeConfig
+			c := Phase1RuntimeConfig()
 			mutate(&c)
 			got, err := DecodeRuntimeConfig(encodeRuntimeConfig(c))
 			if want := settlementAccepts(c); want != (err == nil) {
@@ -166,7 +169,7 @@ func TestDecodeRuntimeConfigBoundsMatchSettlementAtEveryEdge(t *testing.T) {
 }
 
 func TestDecodeRuntimeConfigReportsVersionBeforeLength(t *testing.T) {
-	good := encodeRuntimeConfig(Phase1RuntimeConfig)
+	good := encodeRuntimeConfig(Phase1RuntimeConfig())
 	rows := []struct {
 		name string
 		b    []byte
@@ -187,7 +190,7 @@ func TestDecodeRuntimeConfigReportsVersionBeforeLength(t *testing.T) {
 }
 
 func TestDecodersApplyAConfigLowerThanPhase1(t *testing.T) {
-	lowered := Phase1RuntimeConfig
+	lowered := Phase1RuntimeConfig()
 	lowered.MaxCallPayload = 3
 	lowered.MaxTopicsPerEvent = 0
 	lowered.MaxEventDataSize = 0
@@ -197,23 +200,23 @@ func TestDecodersApplyAConfigLowerThanPhase1(t *testing.T) {
 	lowered.MaxReturnData = 0
 
 	callL2 := sampleInputs()[0]
-	inBytes, err := callL2.Encode(Phase1RuntimeConfig)
+	inBytes, err := callL2.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Input.Encode: %v", err)
 	}
-	evBytes, err := sampleEvent(0, 0).Encode(Phase1RuntimeConfig)
+	evBytes, err := sampleEvent(0, 0).Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Event.Encode: %v", err)
 	}
-	ceBytes, err := sampleContractEffects(0).Encode(Phase1RuntimeConfig)
+	ceBytes, err := sampleContractEffects(0).Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("ContractEffects.Encode: %v", err)
 	}
-	erBytes, err := sampleExecutionResult(0).Encode(Phase1RuntimeConfig)
+	erBytes, err := sampleExecutionResult(0).Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("ExecutionResult.Encode: %v", err)
 	}
-	bundleBytes, err := EncodeBundle(sampleBundleRecords(t), Phase1RuntimeConfig)
+	bundleBytes, err := EncodeBundle(sampleBundleRecords(t), Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("EncodeBundle: %v", err)
 	}
@@ -236,7 +239,7 @@ func TestDecodersApplyAConfigLowerThanPhase1(t *testing.T) {
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			if err := row.fn(Phase1RuntimeConfig); err != nil {
+			if err := row.fn(Phase1RuntimeConfig()); err != nil {
 				t.Fatalf("under Phase1RuntimeConfig: %v", err)
 			}
 			err := row.fn(lowered)
@@ -249,7 +252,7 @@ func TestDecodersApplyAConfigLowerThanPhase1(t *testing.T) {
 
 func TestStateDiffHashAppliesTheConfig(t *testing.T) {
 	entries := []StateDiffEntry{{Key: fillPath(0x01), Value: []byte("abc")}}
-	cfg := Phase1RuntimeConfig
+	cfg := Phase1RuntimeConfig()
 	cfg.MaxStateValueSize = 2
 	if _, err := StateDiffHash(entries, cfg); !errors.Is(err, ErrReservedLength) {
 		t.Fatalf("got %v, want %v", err, ErrReservedLength)
@@ -265,7 +268,7 @@ func TestCanonicalInputOverConfigPayloadReturnsDecodeError(t *testing.T) {
 	args := in.Args.(CallL2Args)
 	args.Payload = make([]byte, 9)
 	in.Args = args
-	cfg := Phase1RuntimeConfig
+	cfg := Phase1RuntimeConfig()
 	cfg.MaxCallPayload = 9
 	b, err := in.Encode(cfg)
 	if err != nil {
@@ -321,17 +324,17 @@ func TestContractEffectsAndExecutionResultBoundsFollowTheConfig(t *testing.T) {
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
-			raised := Phase1RuntimeConfig
+			raised := Phase1RuntimeConfig()
 			r.raise(&raised)
 			c := r.build()
-			if _, err := c.Encode(Phase1RuntimeConfig); !errors.Is(err, r.want) {
+			if _, err := c.Encode(Phase1RuntimeConfig()); !errors.Is(err, r.want) {
 				t.Fatalf("encode under Phase1RuntimeConfig: got %v, want %v", err, r.want)
 			}
 			b, err := c.Encode(raised)
 			if err != nil {
 				t.Fatalf("encode under raised config: %v", err)
 			}
-			if _, err := DecodeContractEffects(b, Phase1RuntimeConfig); !errors.Is(err, r.want) {
+			if _, err := DecodeContractEffects(b, Phase1RuntimeConfig()); !errors.Is(err, r.want) {
 				t.Fatalf("decode under Phase1RuntimeConfig: got %v, want %v", err, r.want)
 			}
 			if _, err := DecodeContractEffects(b, raised); err != nil {
@@ -343,12 +346,12 @@ func TestContractEffectsAndExecutionResultBoundsFollowTheConfig(t *testing.T) {
 
 func TestContractEffectsReturnDataIsNotBoundedByMaxReturnData(t *testing.T) {
 	c := sampleContractEffects(0)
-	c.ReturnData = make([]byte, Phase1RuntimeConfig.MaxReturnData+1)
-	b, err := c.Encode(Phase1RuntimeConfig)
+	c.ReturnData = make([]byte, Phase1RuntimeConfig().MaxReturnData+1)
+	b, err := c.Encode(Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
-	got, err := DecodeContractEffects(b, Phase1RuntimeConfig)
+	got, err := DecodeContractEffects(b, Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}

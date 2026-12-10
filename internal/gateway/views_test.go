@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -26,7 +27,7 @@ import (
 // senderMap is a SenderSource over a fixed send hash to address map.
 type senderMap map[types.Hash]types.Address
 
-func (m senderMap) Sender(_ uint32, h types.Hash) (types.Address, error) {
+func (m senderMap) Sender(_ context.Context, _ uint32, h types.Hash, _ []byte, _ codec.RuntimeConfig, _ uint64) (types.Address, error) {
 	a, ok := m[h]
 	if !ok {
 		return types.Address{}, fmt.Errorf("no sender for send %s", h)
@@ -227,7 +228,7 @@ func buildWasmChain(t *testing.T) *wasmChain {
 	w.modA, w.modB = loadModule(t, "EXEC-DEPLOY-1"), loadModule(t, "EXEC-UPGRADE-1")
 	w.codeA, w.codeB = wasm.CodeHash(w.modA), wasm.CodeHash(w.modB)
 
-	plugin, err := wasm.New(wasm.Config{NetworkName: "test", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
+	plugin, err := wasm.New(wasm.Config{NetworkName: "test", CodeStorePath: t.TempDir()})
 	if err != nil {
 		t.Fatalf("wasm.New: %v", err)
 	}
@@ -238,7 +239,7 @@ func buildWasmChain(t *testing.T) *wasmChain {
 	var g uint64
 	add := func(b int, sender types.Address, args codec.InputArgs, chunk []byte) uint64 {
 		g++
-		data, err := codec.Input{SourceAccountBlockHash: hashOfIndex(g), Args: args}.Encode(codec.Phase1RuntimeConfig)
+		data, err := codec.Input{SourceAccountBlockHash: hashOfIndex(g), Args: args}.Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -247,7 +248,7 @@ func buildWasmChain(t *testing.T) *wasmChain {
 			batches = append(batches, nil)
 		}
 		batches[b] = append(batches[b], ledger.Input{
-			Ctx:     domain.InputContext{GlobalInputIndex: g, L1Sender: sender, SourceData: chunk},
+			Ctx:     domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: g, L1Sender: sender, SourceData: chunk},
 			Payload: data,
 		})
 		return g
@@ -485,7 +486,7 @@ func TestViewsWasm(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx := func(b *budget) *readContext {
-			return &readContext{v: v, b: b, version: ver, hi: bv.LastInputSeq, cfg: codec.Phase1RuntimeConfig, seen: map[trie.Path]bool{}}
+			return &readContext{v: v, b: b, version: ver, hi: bv.LastInputSeq, cfg: codec.Phase1RuntimeConfig(), seen: map[trie.Path]bool{}}
 		}
 		isScanErr := func(err error) bool {
 			re, ok := err.(*rpcError)
@@ -534,7 +535,7 @@ func TestViewsWasm(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return &readContext{v: v, b: &budget{scan: 100, scanBytes: 1 << 20}, version: ver, hi: bv.LastInputSeq, cfg: codec.Phase1RuntimeConfig, seen: map[trie.Path]bool{}}
+			return &readContext{v: v, b: &budget{scan: 100, scanBytes: 1 << 20}, version: ver, hi: bv.LastInputSeq, cfg: codec.Phase1RuntimeConfig(), seen: map[trie.Path]bool{}}
 		}
 		visited := func(batch uint64) []uint64 {
 			var gs []uint64
@@ -738,6 +739,23 @@ func TestReadBudgets(t *testing.T) {
 		rpcOK(t, w.srv, "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},2]`, w.c), &out)
 		if c := out.contract(t); c.Owner == nil || *c.Owner != w.n.String() {
 			t.Fatalf("owner %s, want %s", strOf(c.Owner), w.n)
+		}
+	})
+	t.Run("indexed inputs decode under the widest config", func(t *testing.T) {
+		w := buildWasmChain(t)
+		cfg := codec.Phase1RuntimeConfig()
+		cfg.MaxCallPayload, cfg.MaxChunkedPayload = 1, 1
+		setCurrent(w.r.c, cfg)
+		_, c := w.contract(t, w.c, 0)
+		if c.Owner == nil || *c.Owner != w.o.String() {
+			t.Fatalf("owner %s, want %s", strOf(c.Owner), w.o)
+		}
+		var in struct {
+			Input map[string]any `json:"input"`
+		}
+		rpcOK(t, w.srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(w.deployD)), &in)
+		if in.Input["kind"] != "ChunkedInputFinalize" {
+			t.Fatalf("input = %v", in.Input)
 		}
 	})
 }

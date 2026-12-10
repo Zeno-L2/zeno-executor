@@ -54,20 +54,25 @@ func newChainFixture(t *testing.T) *chainFixture {
 func (fx *chainFixture) records(t *testing.T, at int, mutate func(*codec.InputRecord)) []codec.InputRecord {
 	t.Helper()
 	fees := []uint8{0, 0, 5, 0}
+	ordinals := []uint32{0, 1, 2, 0}
+	configHash := types.NewHash(codec.Phase1RuntimeConfig().Encode())
 	out := make([]codec.InputRecord, len(fx.ins))
 	for i, in := range fx.ins {
-		enc, err := in.Encode(codec.Phase1RuntimeConfig)
+		enc, err := in.Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("encode %d: %v", i, err)
 		}
 		dm := fx.moms[fx.heights[i]-1]
 		r := codec.InputRecord{
-			InputEncoding:  enc,
-			MomentumHeight: fx.heights[i],
-			MomentumTime:   1000 + fx.heights[i],
-			MomentumHash:   dm.Momentum.Hash,
-			L1Sender:       testAddr(byte(0x40 + i)),
-			UsedPlasma:     uint64(21000 + 7*i),
+			InputEncoding:        enc,
+			GlobalInputIndex:     uint64(i),
+			MomentumInputOrdinal: ordinals[i],
+			MomentumHeight:       fx.heights[i],
+			MomentumTime:         1000 + fx.heights[i],
+			MomentumHash:         dm.Momentum.Hash,
+			L1Sender:             testAddr(byte(0x40 + i)),
+			UsedPlasma:           uint64(21000 + 7*i),
+			RuntimeConfigHash:    configHash,
 		}
 		r.Fee[31] = fees[i]
 		if i == at {
@@ -104,7 +109,7 @@ func (fx *chainFixture) follower(t *testing.T, vals []types.Hash, cfg Config) *F
 		}
 		return entries, nil
 	}
-	cfg.RuntimeConfig, cfg.DomainID, cfg.ConfirmationDepth = codec.Phase1RuntimeConfig, 1, 1
+	cfg.Configs, cfg.DomainID, cfg.ConfirmationDepth = phase1Configs(), 1, 1
 	cfg.Source = &fakeSource{frontier: 4, moms: fx.moms}
 	cfg.Assignments = &fakeAssignments{fn: fn}
 	f, err := New(cfg)
@@ -146,13 +151,16 @@ func TestFollowerChainMatchesEveryRecordField(t *testing.T) {
 func TestFollowerHaltsOnAnyDifferingRecordField(t *testing.T) {
 	fx := newChainFixture(t)
 	mutations := map[string]func(*codec.InputRecord){
-		"input encoding":  func(r *codec.InputRecord) { r.InputEncoding = append(append([]byte{}, r.InputEncoding...), 0) },
-		"momentum height": func(r *codec.InputRecord) { r.MomentumHeight++ },
-		"momentum time":   func(r *codec.InputRecord) { r.MomentumTime++ },
-		"momentum hash":   func(r *codec.InputRecord) { r.MomentumHash[5] ^= 1 },
-		"sender":          func(r *codec.InputRecord) { r.L1Sender[19] ^= 1 },
-		"used plasma":     func(r *codec.InputRecord) { r.UsedPlasma++ },
-		"fee":             func(r *codec.InputRecord) { r.Fee[31]++ },
+		"input encoding":         func(r *codec.InputRecord) { r.InputEncoding = append(append([]byte{}, r.InputEncoding...), 0) },
+		"momentum height":        func(r *codec.InputRecord) { r.MomentumHeight++ },
+		"momentum time":          func(r *codec.InputRecord) { r.MomentumTime++ },
+		"momentum hash":          func(r *codec.InputRecord) { r.MomentumHash[5] ^= 1 },
+		"sender":                 func(r *codec.InputRecord) { r.L1Sender[19] ^= 1 },
+		"used plasma":            func(r *codec.InputRecord) { r.UsedPlasma++ },
+		"fee":                    func(r *codec.InputRecord) { r.Fee[31]++ },
+		"global input index":     func(r *codec.InputRecord) { r.GlobalInputIndex++ },
+		"momentum input ordinal": func(r *codec.InputRecord) { r.MomentumInputOrdinal++ },
+		"runtime config hash":    func(r *codec.InputRecord) { r.RuntimeConfigHash[7] ^= 1 },
 	}
 	for name, mut := range mutations {
 		for at := range fx.ins {

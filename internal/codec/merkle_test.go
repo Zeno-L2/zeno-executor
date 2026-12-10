@@ -223,7 +223,7 @@ func TestVerifyMerkleProof(t *testing.T) {
 			{"different element", root, []byte("other"), valid},
 			{"leaf hash as element", root, leaf[:], valid},
 			{"zero root", types.Hash{}, elements[0], valid},
-			{"32 arbitrary steps", root, elements[0], proofOf(MaxMerkleProofDepth, manySteps)},
+			{"MaxMerkleProofDepth arbitrary steps", root, elements[0], proofOf(MaxMerkleProofDepth, manySteps)},
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
@@ -233,4 +233,24 @@ func TestVerifyMerkleProof(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestMerkleProofStepLimit pins the step limit at 22: a proof of 22
+// well-formed steps reaches the fold, and a count of 23 is refused
+// before any step is read.
+func TestMerkleProofStepLimit(t *testing.T) {
+	root := MerkleRoot(distinctElements(3))
+	build := func(count int) []byte {
+		var steps [][]byte
+		for i := 0; i < count; i++ {
+			steps = append(steps, step(byte(i%2), byte(i)))
+		}
+		return proofOf(uint32(count), steps...)
+	}
+	if err := VerifyMerkleProof(root, []byte("x"), build(22)); !errors.Is(err, ErrProofMismatch) {
+		t.Fatalf("22 steps: got %v, want ErrProofMismatch", err)
+	}
+	if err := VerifyMerkleProof(root, []byte("x"), build(23)); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("23 steps: got %v, want ErrLimitExceeded", err)
+	}
 }

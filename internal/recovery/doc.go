@@ -3,7 +3,8 @@
 // names it: Commit writes the snapshot, batch records and momentum window first and renames
 // the cursor over last. Boot loads the cursor's snapshot, reconciles it against the most
 // recently finalized on-chain root, and halts on any consistency fault; Rollback restores the
-// newest committed position at or below a fork parent when the ledger reorgs.
+// newest committed position at or below a fork parent when a
+// -rollback-reorg entry names the cursor's momentum after a reorg.
 //
 // bundles/, receipts/ and batches/ are the gateway's read interface to
 // a worker. Their file formats are versioned like a wire format: a

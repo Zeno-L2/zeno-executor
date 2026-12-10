@@ -499,3 +499,32 @@ func TestBatchCommitmentTrailingBytes(t *testing.T) {
 		t.Fatalf("got %v, want ErrTrailingBytes", err)
 	}
 }
+
+// TestWidestBatchCommitmentFitsOnChain pins the widest encoding Encode
+// accepts to 1,799 bytes, far under the on-chain commitment cap. The
+// other bounds on the length are pinned by
+// TestBatchCommitmentNonEmptyProofData and TestAssetFlowSummaryOverCap.
+func TestWidestBatchCommitmentFitsOnChain(t *testing.T) {
+	var full U256
+	for i := range full {
+		full[i] = 0xff
+	}
+	c := sampleCommitment()
+	c.AssetFlowSummary = nil
+	for i := 0; i < MaxAssetsPerBatch; i++ {
+		var a AssetID
+		a[31] = byte(i + 1)
+		c.AssetFlowSummary = append(c.AssetFlowSummary, AssetFlowEntry{Asset: a, DepositCredit: full, WithdrawalDebit: full})
+	}
+	c.FeeTotal = full
+	b, err := c.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != 1799 {
+		t.Fatalf("widest encoding = %d bytes, want 1799", len(b))
+	}
+	if len(b) > constants.MaxOnChainCommitmentSize {
+		t.Fatalf("widest encoding = %d bytes, above the %d byte on-chain cap", len(b), constants.MaxOnChainCommitmentSize)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,19 @@ const maxResponseBody = 32 << 20
 // ErrResponseTooLarge reports a response body over 32 MiB. Like every client error it is plain:
 // the caller retries, or asks for fewer momenta.
 var ErrResponseTooLarge = errors.New("znnd: response body exceeds 32 MiB")
+
+// MainnetChainIdentifier is the chain identifier of Zenon's mainnet,
+// the chain networkName "mainnet" names (go-zenon's verifier uses the
+// same value).
+const MainnetChainIdentifier = 1
+
+// OnNetwork reports whether chain is the chain network names:
+// "mainnet" names the chain whose identifier is
+// MainnetChainIdentifier, and every other name a chain with another
+// identifier. The name is compared exactly.
+func OnNetwork(network string, chain uint64) bool {
+	return (network == "mainnet") == (chain == MainnetChainIdentifier)
+}
 
 // Client talks to one znnd node. It is safe for concurrent use.
 type Client struct {
@@ -159,6 +173,14 @@ func (c *Client) DetailedMomentumsByHeight(height, count uint64) ([]*nom.Detaile
 		if e.Momentum == nil {
 			return nil, fmt.Errorf("znnd: ledger.getDetailedMomentumsByHeight: entry %d has no momentum", i)
 		}
+		for _, b := range e.Blocks {
+			if b == nil {
+				return nil, fmt.Errorf("znnd: ledger.getDetailedMomentumsByHeight: entry %d has a null block", i)
+			}
+			if err := checkBlockHash("ledger.getDetailedMomentumsByHeight", b); err != nil {
+				return nil, err
+			}
+		}
 		out = append(out, &nom.DetailedMomentum{Momentum: e.Momentum, AccountBlocks: e.Blocks})
 	}
 	return out, nil
@@ -209,6 +231,15 @@ func (c *Client) StateRoot(height uint64) (types.Hash, error) {
 	return h, nil
 }
 
+// checkBlockHash fails when b's hash field is not the hash of its
+// content, so a caller can rely on Hash naming the block it holds.
+func checkBlockHash(method string, b *nom.AccountBlock) error {
+	if h := b.ComputeHash(); h != b.Hash {
+		return fmt.Errorf("znnd: %s: node returned block %s whose content hashes to %s", method, b.Hash, h)
+	}
+	return nil
+}
+
 // FrontierAccountBlock returns the address's frontier account block
 // (ledger.getFrontierAccountBlock), or nil, nil when the address has none.
 func (c *Client) FrontierAccountBlock(addr types.Address) (*nom.AccountBlock, error) {
@@ -219,6 +250,9 @@ func (c *Client) FrontierAccountBlock(addr types.Address) (*nom.AccountBlock, er
 	b := new(nom.AccountBlock)
 	if err := json.Unmarshal(raw, b); err != nil {
 		return nil, fmt.Errorf("znnd: ledger.getFrontierAccountBlock: decode result: %w", err)
+	}
+	if err := checkBlockHash("ledger.getFrontierAccountBlock", b); err != nil {
+		return nil, err
 	}
 	return b, nil
 }
@@ -268,6 +302,9 @@ func (c *Client) SendStatus(hash types.Hash) (SendStatus, error) {
 	b := new(nom.AccountBlock)
 	if err := json.Unmarshal(raw, b); err != nil {
 		return SendStatus{}, fmt.Errorf("znnd: ledger.getAccountBlockByHash: decode result: %w", err)
+	}
+	if err := checkBlockHash("ledger.getAccountBlockByHash", b); err != nil {
+		return SendStatus{}, err
 	}
 	var d struct {
 		Hash               types.Hash `json:"hash"`
@@ -321,6 +358,9 @@ func (c *Client) AccountBlockAtHeight(addr types.Address, height uint64) (*nom.A
 	if b.Height != height || b.Address != addr {
 		return nil, fmt.Errorf("znnd: ledger.getAccountBlocksByHeight: node returned height %d of %s for height %d of %s", b.Height, b.Address, height, addr)
 	}
+	if err := checkBlockHash("ledger.getAccountBlocksByHeight", b); err != nil {
+		return nil, err
+	}
 	return b, nil
 }
 
@@ -370,6 +410,9 @@ func (c *Client) AccountBlocksByHeight(addr types.Address, from, count uint64) (
 		if b.Address != addr || b.Height != height {
 			return nil, fmt.Errorf("znnd: ledger.getAccountBlocksByHeight: node returned height %d of %s for height %d of %s", b.Height, b.Address, height, addr)
 		}
+		if err := checkBlockHash("ledger.getAccountBlocksByHeight", b); err != nil {
+			return nil, err
+		}
 		if details.List[i].Hash != b.Hash {
 			return nil, fmt.Errorf("znnd: ledger.getAccountBlocksByHeight: the two decodes of %s at height %d disagree on its hash", addr, height)
 		}
@@ -410,4 +453,13 @@ func (c *Client) RequiredPlasma(from, to types.Address, data []byte) (PlasmaRequ
 func (c *Client) PublishRawTransaction(b *nom.AccountBlock) error {
 	_, err := c.call("ledger.publishRawTransaction", b)
 	return err
+}
+
+// IsLoopbackHost reports whether host, as url.URL.Hostname returns
+// it, is a loopback IP address, so plain http to it stays on this
+// machine. A name, localhost included, is never loopback here: the
+// resolver chooses its address when the client dials.
+func IsLoopbackHost(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

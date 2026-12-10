@@ -50,7 +50,7 @@ func baseSettlement() settlement {
 			derive(testContractID, keyQuota): encodeQuota(1<<20, 0),
 		}},
 		Caps:          capFunc(func(codec.AssetID) (codec.U256, error) { return codec.U256{0x80}, nil }),
-		RuntimeConfig: codec.Phase1RuntimeConfig,
+		RuntimeConfig: codec.Phase1RuntimeConfig(),
 	}
 }
 
@@ -109,7 +109,7 @@ func validEffects(s settlement, claimed uint64) codec.ContractEffects {
 
 func encodeEffects(t *testing.T, eff codec.ContractEffects) []byte {
 	t.Helper()
-	b, err := eff.Encode(codec.Phase1RuntimeConfig)
+	b, err := eff.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("ContractEffects.Encode: %v", err)
 	}
@@ -341,7 +341,7 @@ func TestSettleAbortCode(t *testing.T) {
 func TestSettleRootsInBlobRejected(t *testing.T) {
 	s := baseSettlement()
 	execResult := codec.ExecutionResult{Version: codec.ExecutionResultVersion, GlobalInputIndex: s.GlobalInputIndex, ClaimedDeposit: codec.U256{}}
-	b, err := execResult.Encode(codec.Phase1RuntimeConfig)
+	b, err := execResult.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("ExecutionResult.Encode: %v", err)
 	}
@@ -1293,7 +1293,7 @@ func TestSettleQuotaWitnessCharge(t *testing.T) {
 // RuntimeConfig: a lowered bound rejects content the Phase 1 bound admits, and a raised bound
 // admits content the Phase 1 bound rejects.
 func TestSettleReadsRuntimeConfig(t *testing.T) {
-	phase1 := codec.Phase1RuntimeConfig
+	phase1 := codec.Phase1RuntimeConfig()
 	with := func(edit func(*codec.RuntimeConfig)) codec.RuntimeConfig {
 		cfg := phase1
 		edit(&cfg)
@@ -1409,12 +1409,12 @@ func TestSettleFaultsOnContentAboveLoweredBound(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			s := baseSettlement()
 			s.GasBudget = 100_000_000
-			cfg := codec.Phase1RuntimeConfig
+			cfg := codec.Phase1RuntimeConfig()
 			row.edit(&cfg)
 			s.RuntimeConfig = cfg
 			eff := validEffects(s, 500)
 			row.shape(&eff)
-			blob, err := eff.Encode(codec.Phase1RuntimeConfig)
+			blob, err := eff.Encode(codec.Phase1RuntimeConfig())
 			if err != nil {
 				t.Fatalf("Encode: %v", err)
 			}

@@ -29,7 +29,8 @@ const (
 	maxBatchRequests = 100
 	// maxParams caps the positional parameters of one request.
 	maxParams = 16
-	// maxResponseBytes caps the responses to one request body.
+	// maxResponseBytes caps the responses to one request body, error
+	// responses included.
 	maxResponseBytes = 16 << 20
 	// maxConcurrentRequests caps the POST requests served at once.
 	maxConcurrentRequests = 32
@@ -107,9 +108,11 @@ const (
 	httpReadTimeout       = 30 * time.Second
 	httpWriteTimeout      = 30 * time.Second
 	httpIdleTimeout       = 120 * time.Second
-	// httpMaxHeaderBytes caps the request line and headers of one
-	// request, which are read before a request can take a slot.
-	httpMaxHeaderBytes = 16 << 10
+	// httpMaxHeaderBytes is the MaxHeaderBytes that caps the request
+	// line and headers of one request at 16 KiB: net/http reads up to
+	// 4096 bytes past MaxHeaderBytes before it answers 431. They are
+	// read before a request can take a slot.
+	httpMaxHeaderBytes = 16<<10 - 4096
 	// httpBodyReadTimeout bounds the body read of a POST that holds
 	// an in-flight slot, so a slow client frees its slot within it.
 	httpBodyReadTimeout = 5 * time.Second
@@ -439,6 +442,9 @@ type sink struct {
 	conn *wsConn
 	n    int   // bytes written
 	err  error // the first write error; nothing is written after it
+	// full is set once an error response did not fit the cap; the
+	// body then answers no later request.
+	full bool
 }
 
 // framing returns the bytes a batch adds around its next response: the
@@ -493,10 +499,21 @@ func (k *sink) end() {
 
 var nullID = json.RawMessage("null")
 
-// fail writes an error response for id.
+// fail writes an error response for id. A response that would take
+// the body past maxResponseBytes, with a batch's framing, is not
+// written: the sink is full instead.
 func (k *sink) fail(id json.RawMessage, code int, msg string) {
 	e, _ := json.Marshal(rpcError{Code: code, Message: msg})
-	k.write([]byte(`{"jsonrpc":"2.0","id":`), id, []byte(`,"error":`), e, []byte("}"))
+	parts := [][]byte{[]byte(`{"jsonrpc":"2.0","id":`), id, []byte(`,"error":`), e, []byte("}")}
+	n := 0
+	for _, p := range parts {
+		n += len(p)
+	}
+	if k.n+k.framing()+n > maxResponseBytes {
+		k.full = true
+		return
+	}
+	k.write(parts...)
 }
 
 // handle runs one JSON-RPC request body and writes its responses to
@@ -520,7 +537,7 @@ func (s *Server) handle(ctx context.Context, conn *wsConn, body []byte, w io.Wri
 		default:
 			k.batch = true
 			for _, e := range elems {
-				if k.err != nil {
+				if k.err != nil || k.full {
 					break
 				}
 				s.one(e, k)

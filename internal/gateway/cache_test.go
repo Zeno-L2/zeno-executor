@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -171,6 +173,29 @@ func TestOpenChainRestart(t *testing.T) {
 	requireSameVersions(t, b, c, 2, 3, 4)
 }
 
+// rewriteSnapshotAsSMTv1 turns the one snapshot in dir into a file in
+// the format before the smt-v2 state tree: its first eight bytes become
+// ZNSNAP01 and its name the hash of the new bytes.
+func rewriteSnapshotAsSMTv1(t *testing.T, dir string) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*.snap"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("snapshots in %s = %v, %v; want one", dir, files, err)
+	}
+	body, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(body, "ZNSNAP01")
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	name := hex.EncodeToString(crypto.Hash(body)) + ".snap"
+	if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestOpenChainDiscards(t *testing.T) {
 	pristine, cs := buildA(t)
 	exec := t.TempDir()
@@ -183,6 +208,7 @@ func TestOpenChainDiscards(t *testing.T) {
 		meta         []byte
 		noEntries    bool
 		noRecord     bool
+		oldFormat    bool
 		repoll       bool
 	}{
 		{name: "different leaf set", reason: "is not batch 2's postStateRoot", repoll: true,
@@ -191,6 +217,7 @@ func TestOpenChainDiscards(t *testing.T) {
 		{name: "entry not visible", reason: "entry is not visible", noEntries: true},
 		{name: "stfSpecHash changed", reason: "is tagged stfSpecHash", stf: types.Hash{0x01}},
 		{name: "no domain record", reason: "domain record is not visible", noRecord: true},
+		{name: "snapshot before smt-v2", reason: "ZNSNAP01", oldFormat: true, repoll: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -208,6 +235,9 @@ func TestOpenChainDiscards(t *testing.T) {
 			}
 			snaps := cachePathsFor(storage, 1).snapshots
 			snapshotAt(t, snaps, leaves, stf, meta, cs[2].LastInputSeq)
+			if c.oldFormat {
+				rewriteSnapshotAsSMTv1(t, snaps)
+			}
 
 			s := newFakeSettlement()
 			s.height = 30
@@ -220,6 +250,9 @@ func TestOpenChainDiscards(t *testing.T) {
 			chain, log := openTestChain(t, storage, exec, s)
 			if log.count("discarding", c.reason) != 1 || log.count("discarding") != 1 {
 				t.Fatalf("want one discard line with %q:\n%s", c.reason, log.dump())
+			}
+			if c.oldFormat && log.count("cannot be read") != 0 {
+				t.Fatalf("the discard line blames the directory, not the format:\n%s", log.dump())
 			}
 			if chain.Head().Finalized != nil {
 				t.Fatalf("finalized = %+v, want nil", chain.Head().Finalized)
@@ -298,7 +331,7 @@ func TestOpenChainKeeps(t *testing.T) {
 			t.Fatalf("Poll = %v, want the settlement error", err)
 		}
 		if _, ok := c.runtimeConfig(); ok || c.Head().Status != StatusSyncing || c.Head().Finalized != nil {
-			t.Fatalf("head = %+v pinned %v, want an unready domain", c.Head(), ok)
+			t.Fatalf("head = %+v read %v, want an unready domain", c.Head(), ok)
 		}
 		if got := snapNames(t, snaps); !slices.Equal(got, before) || sink.count("discarding") != 0 {
 			t.Fatalf("the cache was touched: %v\n%s", got, sink.dump())
@@ -493,7 +526,7 @@ func TestChainSnapshotRule(t *testing.T) {
 	})
 }
 
-func TestOpenChainPinsRuntimeConfig(t *testing.T) {
+func TestOpenChainReadsRuntimeConfig(t *testing.T) {
 	pristine, cs := buildA(t)
 	exec := t.TempDir()
 	copyDir(t, pristine, exec)
@@ -503,10 +536,10 @@ func TestOpenChainPinsRuntimeConfig(t *testing.T) {
 		s.height = 10
 		c, log := openTestChain(t, t.TempDir(), exec, s)
 		cfg, ok := c.runtimeConfig()
-		if !ok || cfg != codec.Phase1RuntimeConfig {
+		if !ok || cfg != codec.Phase1RuntimeConfig() {
 			t.Fatalf("runtimeConfig = %+v, %v, want the Phase 1 config", cfg, ok)
 		}
-		if log.count("serving under runtimeConfig") != 1 {
+		if log.count("simulating under runtimeConfig") != 1 {
 			t.Fatalf("want one serving line:\n%s", log.dump())
 		}
 	})
@@ -517,7 +550,7 @@ func TestOpenChainPinsRuntimeConfig(t *testing.T) {
 		s.record = nil
 		c, _ := openTestChain(t, t.TempDir(), exec, s)
 		if _, ok := c.runtimeConfig(); ok {
-			t.Fatal("the chain pinned a runtimeConfig with no record")
+			t.Fatal("the chain holds a runtimeConfig with no record")
 		}
 	})
 
@@ -527,7 +560,7 @@ func TestOpenChainPinsRuntimeConfig(t *testing.T) {
 		s.recordErr = errors.New("record boom")
 		c, log := openTestChain(t, t.TempDir(), exec, s)
 		if _, ok := c.runtimeConfig(); ok || log.count("could not be read at boot") != 1 {
-			t.Fatalf("want an unpinned boot:\n%s", log.dump())
+			t.Fatalf("want a boot without a runtimeConfig:\n%s", log.dump())
 		}
 		s.mu.Lock()
 		s.recordErr = nil
@@ -535,7 +568,7 @@ func TestOpenChainPinsRuntimeConfig(t *testing.T) {
 		if err := c.Poll(context.Background()); err != nil {
 			t.Fatalf("Poll: %v", err)
 		}
-		if cfg, ok := c.runtimeConfig(); !ok || cfg != codec.Phase1RuntimeConfig {
+		if cfg, ok := c.runtimeConfig(); !ok || cfg != codec.Phase1RuntimeConfig() {
 			t.Fatalf("runtimeConfig = %+v, %v, want the Phase 1 config after the first Poll", cfg, ok)
 		}
 	})
@@ -546,7 +579,7 @@ func TestOpenChainPinsRuntimeConfig(t *testing.T) {
 		s.record.RuntimeConfig = make([]byte, 39)
 		c, log := openTestChain(t, t.TempDir(), exec, s)
 		if _, ok := c.runtimeConfig(); ok {
-			t.Fatal("the chain pinned a runtimeConfig that does not decode")
+			t.Fatal("the chain holds a runtimeConfig that does not decode")
 		}
 		if log.count("is refused") != 1 {
 			t.Fatalf("want one refusal line:\n%s", log.dump())

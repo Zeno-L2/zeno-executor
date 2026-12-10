@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -381,6 +382,32 @@ func TestChainTamper(t *testing.T) {
 		}
 	}
 
+	resultEdit := func(rec int, edit func(*codec.ExecutionResult)) func(*testing.T, env) {
+		return func(t *testing.T, e env) {
+			cfg := codec.Phase1RuntimeConfig()
+			records, err := codec.DecodeBundle(readFile(t, bundle2(e)), cfg)
+			if err != nil {
+				t.Fatalf("decode bundle: %v", err)
+			}
+			er, err := codec.DecodeExecutionResult(records[rec].ExecutionResult, cfg)
+			if err != nil {
+				t.Fatalf("decode execution result: %v", err)
+			}
+			edit(&er)
+			if records[rec].ExecutionResult, err = er.Encode(cfg); err != nil {
+				t.Fatalf("encode execution result: %v", err)
+			}
+			bundle, err := codec.EncodeBundle(records, cfg)
+			if err != nil {
+				t.Fatalf("encode bundle: %v", err)
+			}
+			newHash := types.NewHash(bundle)
+			writeFile(t, recovery.BundlePath(e.l.Bundles, newHash), bundle)
+			writeFile(t, recovery.ReceiptsPath(e.l.Receipts, newHash), readFile(t, sidecar2(e)))
+			e.s.edit(2, func(be *definition.BatchEntry) { be.DaHash = newHash })
+		}
+	}
+
 	cases := []struct {
 		name    string
 		wantSub string
@@ -396,6 +423,10 @@ func TestChainTamper(t *testing.T) {
 		{"10 outbox root", "is not the bundle's outbox root", entry(func(be *definition.BatchEntry) { be.OutboxRoot = wrong })},
 		{"11 outbox count", "outboxCount", sidecarEdit(func(r []codec.Receipt) { r[0].OutboxCount = 0 })},
 		{"14 event count", "eventCount", sidecarEdit(func(r []codec.Receipt) { r[0].EventCount++ })},
+		{"15 record pre-state root", "preStateRoot", resultEdit(1, func(er *codec.ExecutionResult) { er.PreStateRoot = wrong })},
+		{"16 record post-state root", "postStateRoot", resultEdit(1, func(er *codec.ExecutionResult) { er.PostStateRoot = wrong })},
+		{"17 first record pre-state root", "preStateRoot", resultEdit(0, func(er *codec.ExecutionResult) { er.PreStateRoot = wrong })},
+		{"18 first record post-state root", "postStateRoot", resultEdit(0, func(er *codec.ExecutionResult) { er.PostStateRoot = wrong })},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -551,6 +582,82 @@ func TestChainStaleBaseRecord(t *testing.T) {
 	copyBatch(t, bdir, dir, csB[3])
 	requireTags(t, doPoll(t, r), 4, 1, -1, StatusOK)
 	requireVersionRoot(t, r.c, 4, csB[4].PostStateRoot)
+}
+
+func TestChainWaitsOnASidecarOfAnotherBatch(t *testing.T) {
+	pristine, cs := buildA(t)
+	setup := func(t *testing.T, acceptThrough int, edit func([]codec.Receipt)) (*rig, *fakeSettlement, string) {
+		t.Helper()
+		dir := t.TempDir()
+		copyDir(t, pristine, dir)
+		path := recovery.ReceiptsPath(layoutOf(dir).Receipts, cs[3].DAHash)
+		rewriteSidecar(t, path, edit)
+		s := newFakeSettlement()
+		s.height = 10
+		for i := 0; i <= acceptThrough; i++ {
+			s.accept(cs[i], 100)
+		}
+		return newTestChain(t, dir, s), s, path
+	}
+	restore := func(t *testing.T, path string) {
+		t.Helper()
+		writeFile(t, path, readFile(t, recovery.ReceiptsPath(layoutOf(pristine).Receipts, cs[3].DAHash)))
+	}
+	renumber := func(rs []codec.Receipt) {
+		for i := range rs {
+			rs[i].BatchID = 9
+		}
+	}
+	waitLine := []string{"batch 3", "batch 9", "re-cutting"}
+
+	t.Run("pending waits", func(t *testing.T) {
+		r, _, path := setup(t, 1, renumber)
+		for i := 0; i < 2; i++ {
+			requireTags(t, doPoll(t, r), 2, 1, -1, StatusSyncing)
+		}
+		if r.log.count(waitLine...) != 1 || r.log.count("ALARM") != 0 {
+			t.Fatalf("want one wait line naming batch 3 and batch 9 and no ALARM:\n%s", r.log.dump())
+		}
+		restore(t, path)
+		requireTags(t, doPoll(t, r), 4, 1, -1, StatusOK)
+	})
+
+	t.Run("accept waits", func(t *testing.T) {
+		r, _, path := setup(t, 3, renumber)
+		for i := 0; i < 2; i++ {
+			requireTags(t, doPoll(t, r), 2, 2, -1, StatusSyncing)
+		}
+		if r.log.count(waitLine...) != 1 || r.log.count("ALARM") != 0 {
+			t.Fatalf("want one wait line naming batch 3 and batch 9 and no ALARM:\n%s", r.log.dump())
+		}
+		restore(t, path)
+		requireTags(t, doPoll(t, r), 4, 3, -1, StatusOK)
+	})
+
+	t.Run("another change still fails", func(t *testing.T) {
+		r, _, _ := setup(t, 1, func(rs []codec.Receipt) {
+			renumber(rs)
+			rs[0].Status = codec.StatusRevert
+		})
+		requireTags(t, doPoll(t, r), 2, 1, -1, StatusInconsistent)
+		if r.log.count("ALARM", "batch 3") != 1 || r.log.count("re-cutting") != 0 {
+			t.Fatalf("want one ALARM for batch 3 and no wait line:\n%s", r.log.dump())
+		}
+	})
+
+	t.Run("the wait is bounded", func(t *testing.T) {
+		r, _, _ := setup(t, 1, renumber)
+		clk := &clock{t: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+		r.c.now = clk.now
+		requireTags(t, doPoll(t, r), 2, 1, -1, StatusSyncing)
+		clk.t = clk.t.Add(recutWait - time.Second)
+		requireTags(t, doPoll(t, r), 2, 1, -1, StatusSyncing)
+		clk.t = clk.t.Add(time.Second)
+		requireTags(t, doPoll(t, r), 2, 1, -1, StatusInconsistent)
+		if r.log.count("ALARM", "batch 3") != 1 {
+			t.Fatalf("want one ALARM for batch 3:\n%s", r.log.dump())
+		}
+	})
 }
 
 func TestChainIgnoresRecordOfAcceptedBatch(t *testing.T) {
@@ -770,13 +877,15 @@ func TestChainChangedEntry(t *testing.T) {
 		s.accept(cs[1], 21)
 		r := newTestChain(t, dir, s)
 		requireTags(t, doPoll(t, r), 4, 1, 0, StatusOK)
-		if s.reads[0] != 1 || s.reads[1] != 1 {
-			t.Fatalf("reads = %v, want one read each", s.reads)
+		// Accepting a batch reads its entry at the confirmed height and
+		// at the momentum that accepted it.
+		if s.reads[0] != 2 || s.reads[1] != 2 {
+			t.Fatalf("reads = %v, want two reads each", s.reads)
 		}
 		s.height = 21
 		requireTags(t, doPoll(t, r), 4, 1, 1, StatusOK)
-		if s.reads[0] != 1 || s.reads[1] != 2 {
-			t.Fatalf("reads = %v, want batch 0 once and batch 1 twice", s.reads)
+		if s.reads[0] != 2 || s.reads[1] != 3 {
+			t.Fatalf("reads = %v, want batch 0 twice and batch 1 three times", s.reads)
 		}
 	})
 
@@ -787,8 +896,8 @@ func TestChainChangedEntry(t *testing.T) {
 		requireTags(t, doPoll(t, r), 4, 1, 0, StatusOK)
 		s.height = 24
 		requireTags(t, doPoll(t, r), 4, 1, 0, StatusOK)
-		if s.reads[1] != 2 {
-			t.Fatalf("reads[1] = %d, want 2", s.reads[1])
+		if s.reads[1] != 3 {
+			t.Fatalf("reads[1] = %d, want 3", s.reads[1])
 		}
 		s.height = 25
 		requireTags(t, doPoll(t, r), 4, 1, 1, StatusOK)
@@ -877,8 +986,15 @@ func TestChainPendingBatchesFromRecords(t *testing.T) {
 	requireTags(t, doPoll(t, r), 4, -1, -1, StatusOK)
 }
 
-// readingDomain wraps a domain so the input at index reads n distinct
-// absent keys before it applies, which records one witness per key.
+// bigValueKey is the key of the i-th large value that
+// TestChainVerifiesBundleOver64MiB writes and then reads.
+func bigValueKey(i int) trie.Path {
+	return trie.Path{0x80, byte(i >> 16), byte(i >> 8), byte(i)}
+}
+
+// readingDomain wraps a domain so the input at index reads the n values
+// at bigValueKey(0) to bigValueKey(n-1) before it applies, which
+// records one form 1 witness per key.
 type readingDomain struct {
 	domain.Domain
 	index uint64
@@ -888,8 +1004,7 @@ type readingDomain struct {
 func (d readingDomain) Apply(acc domain.StateAccess, in domain.Input) (domain.Effects, error) {
 	if in.(uint64) == d.index {
 		for i := 0; i < d.n; i++ {
-			p := trie.Path{0x80, byte(i >> 16), byte(i >> 8), byte(i)}
-			if _, _, err := acc.Len(p); err != nil {
+			if _, _, err := acc.Read(bigValueKey(i)); err != nil {
 				return domain.Effects{}, err
 			}
 		}
@@ -897,23 +1012,63 @@ func (d readingDomain) Apply(acc domain.StateAccess, in domain.Input) (domain.Ef
 	return d.Domain.Apply(acc, in)
 }
 
+// observingDomain wraps a domain so the input at an index Reads each
+// path of reads[index], then Lens each path of lens[index], before it
+// applies.
+type observingDomain struct {
+	domain.Domain
+	reads, lens map[uint64][]trie.Path
+}
+
+func (d observingDomain) Apply(acc domain.StateAccess, in domain.Input) (domain.Effects, error) {
+	index := in.(uint64)
+	for _, p := range d.reads[index] {
+		if _, _, err := acc.Read(p); err != nil {
+			return domain.Effects{}, err
+		}
+	}
+	for _, p := range d.lens[index] {
+		if _, _, err := acc.Len(p); err != nil {
+			return domain.Effects{}, err
+		}
+	}
+	return d.Domain.Apply(acc, in)
+}
+
 // TestChainVerifiesBundleOver64MiB checks that a valid bundle larger
-// than 64 MiB loads and verifies through the production ceiling.
+// than 64 MiB loads and verifies through the production ceiling. The
+// last batch's one input reads 4 224 values of 16 KiB, which fits the
+// witness count and value bounds of its gas, and the batches before it
+// write them, 64 inputs of one value each.
 func TestChainVerifiesBundleOver64MiB(t *testing.T) {
+	const values = 66 * codec.MaxBatchInputs
 	dir := t.TempDir()
-	batches := [][]fixtureInput{{{index: 1, effects: success(put(pA, "a1"))}}}
+	big := string(make([]byte, 16<<10))
+	var batches [][]fixtureInput
+	for i := 0; i < values; i++ {
+		if i%codec.MaxBatchInputs == 0 {
+			batches = append(batches, nil)
+		}
+		last := len(batches) - 1
+		batches[last] = append(batches[last], fixtureInput{index: uint64(i + 1), effects: success(put(bigValueKey(i), big))})
+	}
+	reader := uint64(values + 1)
+	batches = append(batches, []fixtureInput{{index: reader, effects: success(put(pA, "a1"))}})
 	cs := buildHistoryWith(t, dir, nil, batches, func(d domain.Domain) domain.Domain {
-		return readingDomain{Domain: d, index: 1, n: 520000}
+		return readingDomain{Domain: d, index: reader, n: values}
 	})
-	if size := fileSize(t, recovery.BundlePath(layoutOf(dir).Bundles, cs[0].DAHash)); size <= 64<<20 || size > maxBundleBytes {
+	if size := fileSize(t, recovery.BundlePath(layoutOf(dir).Bundles, cs[len(cs)-1].DAHash)); size <= 64<<20 || size > maxBundleBytes {
 		t.Fatalf("bundle is %d bytes, want above 64 MiB and within the ceiling", size)
 	}
 	s := newFakeSettlement()
 	s.height = 10
-	s.accept(cs[0], 20)
+	for i, c := range cs {
+		s.accept(c, uint64(20+i))
+	}
 	r := newTestChain(t, dir, s)
-	requireTags(t, doPoll(t, r), 0, 0, -1, StatusOK)
-	requireVersionRoot(t, r.c, 0, cs[0].PostStateRoot)
+	last := int64(len(cs) - 1)
+	requireTags(t, doPoll(t, r), last, last, -1, StatusOK)
+	requireVersionRoot(t, r.c, uint64(last), cs[last].PostStateRoot)
 }
 
 func TestCheckBatchHeldCost(t *testing.T) {
@@ -941,32 +1096,32 @@ func TestCheckBatchHeldCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, err := codec.DecodeBundle(bundle, codec.Phase1RuntimeConfig)
+	records, err := codec.DecodeBundle(bundle, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
 	var want int64
 	for _, rec := range records {
-		er, err := codec.DecodeExecutionResult(rec.ExecutionResult, codec.Phase1RuntimeConfig)
+		er, err := codec.DecodeExecutionResult(rec.ExecutionResult, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
 		want += int64(len(rec.InputData) + len(rec.ExecutionResult) + len(er.StateDiff)*heldEntryCost)
 	}
 
-	ck, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, math.MaxInt64, codec.Phase1RuntimeConfig)
+	ck, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, math.MaxInt64, oneConfig(codec.Phase1RuntimeConfig()))
 	if err != nil || ck.held != want {
 		t.Fatalf("held = %d, %v; want %d", ck.held, err, want)
 	}
-	if _, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, want, codec.Phase1RuntimeConfig); err != nil {
+	if _, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, want, oneConfig(codec.Phase1RuntimeConfig())); err != nil {
 		t.Fatalf("limit equal to the cost: %v", err)
 	}
-	if _, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, want-1, codec.Phase1RuntimeConfig); !errors.Is(err, errOverBudget) {
+	if _, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, want-1, oneConfig(codec.Phase1RuntimeConfig())); !errors.Is(err, errOverBudget) {
 		t.Fatalf("limit below the cost: %v, want errOverBudget", err)
 	}
 	flipped := bytes.Clone(bundle)
 	flipped[len(flipped)-1] ^= 0xFF
-	_, err = checkBatch(base, commitmentExpect(cs[2]), flipped, sidecar, 0, codec.Phase1RuntimeConfig)
+	_, err = checkBatch(base, commitmentExpect(cs[2]), flipped, sidecar, 0, oneConfig(codec.Phase1RuntimeConfig()))
 	if err == nil || errors.Is(err, errOverBudget) || !strings.Contains(err.Error(), "check 1") {
 		t.Fatalf("tampered bundle at limit 0: %v, want the check 1 failure", err)
 	}
@@ -1095,7 +1250,7 @@ func TestChainCachesDomainRecord(t *testing.T) {
 	setRecord := func(s *fakeSettlement, h types.Hash) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.record = &definition.DomainRecord{StfSpecHash: h, RuntimeConfig: codec.Phase1RuntimeConfig.Encode()}
+		s.record = &definition.DomainRecord{StfSpecHash: h, RuntimeConfig: codec.Phase1RuntimeConfig().Encode()}
 	}
 
 	t.Run("refresh interval", func(t *testing.T) {
@@ -1120,6 +1275,17 @@ func TestChainCachesDomainRecord(t *testing.T) {
 	t.Run("invisible record", func(t *testing.T) {
 		r, s, _ := setup(t)
 		s.record = nil
+		// Only the confirmed height lacks a record, so the record cache
+		// reads nothing while batch 0's check reads its config lower
+		// down. A received counter of 0 keeps the pending pass, which
+		// reads the config at the confirmed height, from running.
+		s.received = new(uint64)
+		s.recordAt = func(h uint64) *definition.DomainRecord {
+			if h == s.height {
+				return s.record
+			}
+			return &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig().Encode()}
+		}
 		doPoll(t, r)
 		if rec := r.c.domainRecord(); rec != nil {
 			t.Fatalf("record = %+v, want nil", rec)
@@ -1131,6 +1297,33 @@ func TestChainCachesDomainRecord(t *testing.T) {
 		}
 	})
 
+	t.Run("invisible record under a pending batch", func(t *testing.T) {
+		dir, _ := buildA(t)
+		s := newFakeSettlement()
+		s.height = 10
+		s.recordAt = func(h uint64) *definition.DomainRecord {
+			if h == s.height {
+				return nil
+			}
+			return &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig().Encode()}
+		}
+		r := newIndexedChain(t, dir, s)
+		// The pending batch's config is read at the confirmed height,
+		// where the domain has no record: the poll fails and retries,
+		// and nothing is marked inconsistent.
+		err := r.c.Poll(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "not registered at height 10") {
+			t.Fatalf("Poll err = %v, want the domain is not registered at height 10", err)
+		}
+		if h := r.c.Head(); h.Status == StatusInconsistent || tagID(h.Pending) != -1 {
+			t.Fatalf("head = %+v, want nothing pending and not INCONSISTENT", h)
+		}
+		s.recordAt = nil
+		if h := doPoll(t, r); tagID(h.Pending) != 4 || h.Status != StatusOK {
+			t.Fatalf("head = %+v after the record became visible, want pending 4 and OK", h)
+		}
+	})
+
 	t.Run("read error", func(t *testing.T) {
 		r, s, _ := setup(t)
 		s.recordErr = errors.New("record boom")
@@ -1138,11 +1331,13 @@ func TestChainCachesDomainRecord(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "settlement") || !strings.Contains(err.Error(), "record boom") {
 			t.Fatalf("Poll err = %v, want a settlement error naming record boom", err)
 		}
-		if tagID(r.c.Head().Latest) != 0 {
-			t.Fatalf("latest = %d, want 0", tagID(r.c.Head().Latest))
+		if tagID(r.c.Head().Latest) != -1 {
+			t.Fatalf("latest = %d, want -1", tagID(r.c.Head().Latest))
 		}
 		s.recordErr = nil
-		doPoll(t, r)
+		if h := doPoll(t, r); tagID(h.Latest) != 0 {
+			t.Fatalf("latest = %d after the read recovered, want 0", tagID(h.Latest))
+		}
 		if r.c.domainRecord() == nil {
 			t.Fatal("record nil after the read recovered")
 		}
@@ -1189,19 +1384,19 @@ func TestFailPendingRereadsTheRecord(t *testing.T) {
 	}
 }
 
-func TestChainPinsRuntimeConfig(t *testing.T) {
+func TestChainFollowsRuntimeConfig(t *testing.T) {
 	dir, cs := buildA(t)
-	changed := codec.Phase1RuntimeConfig
+	changed := codec.Phase1RuntimeConfig()
 	changed.MaxCallPayload--
-	setup := func(t *testing.T, pinned bool) (*rig, *fakeSettlement, *clock, *Server) {
+	setup := func(t *testing.T, withConfig bool) (*rig, *fakeSettlement, *clock, *Server) {
 		s := newFakeSettlement()
 		s.height = 10
 		s.accept(cs[0], 20)
 		r := newIndexedChain(t, dir, s)
 		clk := &clock{t: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
 		r.c.now = clk.now
-		if !pinned {
-			r.c.pinned = nil
+		if !withConfig {
+			r.c.current = nil
 		}
 		srv, _, _ := newTestServer(t, nil, r.c)
 		return r, s, clk, srv
@@ -1214,19 +1409,19 @@ func TestChainPinsRuntimeConfig(t *testing.T) {
 		}
 	}
 
-	t.Run("pins on the first record read", func(t *testing.T) {
+	t.Run("reads the config on the first record read", func(t *testing.T) {
 		r, s, _, srv := setup(t, false)
 		s.record = nil
 		requireTags(t, doPoll(t, r), -1, -1, -1, StatusSyncing)
 		if r.log.count("accepted") != 0 || r.c.latestNext() != 0 {
-			t.Fatalf("a batch was checked while unpinned:\n%s", r.log.dump())
+			t.Fatalf("a batch was checked without a runtimeConfig:\n%s", r.log.dump())
 		}
 		requireNoRecord(t, srv)
 		s.mu.Lock()
-		s.record = &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig.Encode()}
+		s.record = &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig().Encode()}
 		s.mu.Unlock()
 		doPoll(t, r)
-		if cfg, ok := r.c.runtimeConfig(); !ok || cfg != codec.Phase1RuntimeConfig {
+		if cfg, ok := r.c.runtimeConfig(); !ok || cfg != codec.Phase1RuntimeConfig() {
 			t.Fatalf("runtimeConfig = %+v, %v, want the Phase 1 config", cfg, ok)
 		}
 		if r.c.latestNext() != 1 {
@@ -1234,24 +1429,26 @@ func TestChainPinsRuntimeConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("a changed record ends the advance", func(t *testing.T) {
+	t.Run("a changed record keeps the advance", func(t *testing.T) {
 		r, s, clk, _ := setup(t, true)
 		requireTags(t, doPoll(t, r), 4, 0, -1, StatusOK)
-		before := r.c.domainRecord()
 		s.mu.Lock()
 		s.record = &definition.DomainRecord{StfSpecHash: types.Hash{0xA9}, RuntimeConfig: changed.Encode()}
 		s.mu.Unlock()
 		clk.t = clk.t.Add(recordInterval)
-		doPoll(t, r)
-		if r.c.Head().Status != StatusInconsistent || r.log.count("across a runtimeConfig change") != 1 {
-			t.Fatalf("status %s, want INCONSISTENT across a runtimeConfig change:\n%s", r.c.Head().Status, r.log.dump())
+		requireTags(t, doPoll(t, r), 4, 0, -1, StatusOK)
+		if rec := r.c.domainRecord(); rec == nil || rec.StfSpecHash != (types.Hash{0xA9}) {
+			t.Fatalf("record = %+v, want the changed record", rec)
 		}
-		if r.c.domainRecord() != before {
-			t.Fatal("the record cache took the changed record")
+		if cfg, ok := r.c.runtimeConfig(); !ok || cfg != changed {
+			t.Fatalf("runtimeConfig = %+v, %v, want the changed config", cfg, ok)
+		}
+		if n := r.log.count("runtimeConfig is now"); n != 1 {
+			t.Fatalf("%d \"runtimeConfig is now\" lines, want 1:\n%s", n, r.log.dump())
 		}
 	})
 
-	t.Run("a changed record saves no snapshot", func(t *testing.T) {
+	t.Run("a changed record still saves a snapshot", func(t *testing.T) {
 		r, s, _, _ := setup(t, true)
 		doPoll(t, r)
 		s.mu.Lock()
@@ -1260,11 +1457,12 @@ func TestChainPinsRuntimeConfig(t *testing.T) {
 		s.height = 30
 		acceptFinal(s, cs, 4)
 		doPoll(t, r)
-		if infos, err := state.ListSnapshots(r.snaps); err != nil && !errors.Is(err, fs.ErrNotExist) || len(infos) != 0 {
-			t.Fatalf("snapshots = %v, %v, want none", infos, err)
+		infos, err := state.ListSnapshots(r.snaps)
+		if err != nil || len(infos) != 1 || infos[0].Header.STFSpecHash != (types.Hash{0xA9}) {
+			t.Fatalf("snapshots = %+v, %v, want one tagged 0xA9", infos, err)
 		}
-		if r.c.Head().Status != StatusInconsistent || r.log.count("across a runtimeConfig change") != 1 {
-			t.Fatalf("status %s, want INCONSISTENT across a runtimeConfig change:\n%s", r.c.Head().Status, r.log.dump())
+		if r.c.Head().Status != StatusOK {
+			t.Fatalf("status %s, want OK:\n%s", r.c.Head().Status, r.log.dump())
 		}
 	})
 
@@ -1278,5 +1476,539 @@ func TestChainPinsRuntimeConfig(t *testing.T) {
 			t.Fatalf("status %s, want INCONSISTENT with a refusal:\n%s", r.c.Head().Status, r.log.dump())
 		}
 		requireNoRecord(t, srv)
+	})
+
+	t.Run("a later record that does not decode", func(t *testing.T) {
+		r, s, clk, _ := setup(t, true)
+		requireTags(t, doPoll(t, r), 4, 0, -1, StatusOK)
+		s.mu.Lock()
+		s.record = &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: make([]byte, 39)}
+		s.mu.Unlock()
+		clk.t = clk.t.Add(recordInterval)
+		doPoll(t, r)
+		if r.c.Head().Status != StatusInconsistent || r.log.count("runtimeConfig is refused") != 1 {
+			t.Fatalf("status %s, want INCONSISTENT with a refusal:\n%s", r.c.Head().Status, r.log.dump())
+		}
+	})
+}
+
+func TestCheckBatchWitnessEntries(t *testing.T) {
+	cfg := codec.Phase1RuntimeConfig()
+	pE := trie.Path{0x50}
+	dir := t.TempDir()
+	batches := [][]fixtureInput{
+		{{index: 1, effects: success(put(pA, "a1"), put(pB, "b1"), put(pC, "c1"))}},
+		{{index: 2, effects: success(put(pD, "d1"))}},
+		{
+			{index: 3, effects: success(put(pA, "a3"), del(pB))},
+			{index: 4, effects: success(put(pC, "c4"))},
+		},
+	}
+	cs := buildHistoryWith(t, dir, nil, batches, func(d domain.Domain) domain.Domain {
+		return observingDomain{
+			Domain: d,
+			reads:  map[uint64][]trie.Path{3: {pC}, 4: {pA}},
+			lens:   map[uint64][]trie.Path{1: {pE}, 3: {pD, pE}, 4: {pB}},
+		}
+	})
+	s := newFakeSettlement()
+	s.height = 10
+	s.accept(cs[0], 100)
+	s.accept(cs[1], 100)
+	r := newTestChain(t, dir, s)
+	doPoll(t, r)
+	base, ok := r.c.VersionAt(1)
+	if !ok {
+		t.Fatal("VersionAt(1) is not held")
+	}
+
+	src := NewLocalSource(dir, 1)
+	load := func(t *testing.T, cm codec.BatchCommitment) ([]codec.BundleInputRecord, []byte) {
+		t.Helper()
+		bundle, err := src.Bundle(cm.DAHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sidecar, err := src.Receipts(cm.DAHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, err := codec.DecodeBundle(bundle, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return records, sidecar
+	}
+	entry := func(t *testing.T, rec *codec.BundleInputRecord, p trie.Path) *codec.WitnessEntry {
+		t.Helper()
+		for i := range rec.Witnesses {
+			if rec.Witnesses[i].DerivedKey == p {
+				return &rec.Witnesses[i]
+			}
+		}
+		t.Fatalf("no witness for %x", p)
+		return nil
+	}
+	remove := func(rec *codec.BundleInputRecord, p trie.Path) {
+		rec.Witnesses = slices.DeleteFunc(rec.Witnesses, func(w codec.WitnessEntry) bool { return w.DerivedKey == p })
+	}
+
+	forms := func(rec codec.BundleInputRecord) []codec.WitnessForm {
+		out := make([]codec.WitnessForm, len(rec.Witnesses))
+		for i, w := range rec.Witnesses {
+			out[i] = w.Form
+		}
+		return out
+	}
+	t.Run("the history's own forms", func(t *testing.T) {
+		records, _ := load(t, cs[2])
+		const (
+			abs, val, lh = codec.WitnessAbsent, codec.WitnessValue, codec.WitnessLengthAndHash
+		)
+		if got, want := forms(records[0]), []codec.WitnessForm{lh, lh, val, lh, abs}; !slices.Equal(got, want) {
+			t.Fatalf("record 0 forms %v, want %v", got, want)
+		}
+		if got, want := forms(records[1]), []codec.WitnessForm{val, abs, lh}; !slices.Equal(got, want) {
+			t.Fatalf("record 1 forms %v, want %v", got, want)
+		}
+	})
+
+	cases := []struct {
+		name string
+		edit func(t *testing.T, recs []codec.BundleInputRecord)
+		want string
+	}{
+		{"no edit", func(*testing.T, []codec.BundleInputRecord) {}, ""},
+		{"form 0 for a present key", func(t *testing.T, recs []codec.BundleInputRecord) {
+			entry(t, &recs[0], pC).Form = codec.WitnessAbsent
+		}, "is form 0 (absent), but its key is present"},
+		{"form 1 for an absent key", func(t *testing.T, recs []codec.BundleInputRecord) {
+			e := entry(t, &recs[0], pE)
+			e.Form, e.Value = codec.WitnessValue, []byte{}
+		}, "is form 1, but its key is absent"},
+		{"a flipped value byte", func(t *testing.T, recs []codec.BundleInputRecord) {
+			entry(t, &recs[0], pC).Value[0] ^= 1
+		}, "its value differs"},
+		{"a wrong length", func(t *testing.T, recs []codec.BundleInputRecord) {
+			entry(t, &recs[0], pD).ValueLen++
+		}, "its length or hash differs"},
+		{"a wrong hash", func(t *testing.T, recs []codec.BundleInputRecord) {
+			entry(t, &recs[0], pD).ValueHash[0] ^= 1
+		}, "its length or hash differs"},
+		{"a wrong proof", func(t *testing.T, recs []codec.BundleInputRecord) {
+			p := entry(t, &recs[0], pD).Proof
+			p[len(p)-1] ^= 1
+		}, "its proof is not the key's proof"},
+		{"a value in form 2", func(t *testing.T, recs []codec.BundleInputRecord) {
+			e := entry(t, &recs[0], pC)
+			e.Form, e.ValueLen, e.ValueHash, e.Value = codec.WitnessLengthAndHash, uint32(len(e.Value)), types.NewHash(e.Value), nil
+		}, ""},
+		{"a written key with no entry", func(t *testing.T, recs []codec.BundleInputRecord) {
+			remove(&recs[0], pB)
+		}, "state diff entry 1 writes a key with no witness entry"},
+		{"the last written key with no entry", func(t *testing.T, recs []codec.BundleInputRecord) {
+			remove(&recs[1], pC)
+		}, "state diff entry 0 writes a key with no witness entry"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			records, sidecar := load(t, cs[2])
+			tc.edit(t, records)
+			bundle, err := codec.EncodeBundle(records, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := commitmentExpect(cs[2])
+			want.daHash = types.NewHash(bundle)
+			_, err = checkBatch(base, want, bundle, sidecar, math.MaxInt64, oneConfig(cfg))
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("checkBatch: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("checkBatch = %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("batch 0 failure is a seeded genesis", func(t *testing.T) {
+		records, sidecar := load(t, cs[0])
+		e := entry(t, &records[0], pE)
+		e.Form, e.Value = codec.WitnessValue, []byte{}
+		bundle, err := codec.EncodeBundle(records, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := commitmentExpect(cs[0])
+		want.daHash = types.NewHash(bundle)
+		if _, err := checkBatch(state.Version{}, want, bundle, sidecar, math.MaxInt64, oneConfig(cfg)); !errors.Is(err, errGenesisNotEmpty) {
+			t.Fatalf("checkBatch = %v, want errGenesisNotEmpty", err)
+		}
+	})
+}
+
+func TestCheckWitnessesHashMemo(t *testing.T) {
+	store := state.OpenEmpty()
+	t.Cleanup(func() { store.Close() })
+	v := bytes.Repeat([]byte{0x44}, 16384)
+	if _, err := store.Apply([]domain.StateDiffEntry{{Path: pD, Value: v}}); err != nil {
+		t.Fatal(err)
+	}
+	pre := store.Version()
+	_, _, proof := pre.Prove(pD)
+	w := codec.WitnessEntry{DerivedKey: pD, Form: codec.WitnessLengthAndHash, ValueLen: 16384, ValueHash: types.NewHash(v), Proof: proof}
+
+	t.Run("a miss hashes and records", func(t *testing.T) {
+		hashes := map[trie.Path]types.Hash{}
+		if err := checkWitnesses(pre, []codec.WitnessEntry{w}, hashes); err != nil {
+			t.Fatalf("checkWitnesses: %v", err)
+		}
+		if got := hashes[pD]; got != types.NewHash(v) {
+			t.Fatalf("hashes[pD] = %s, want %s", got, types.NewHash(v))
+		}
+	})
+
+	t.Run("a hit is not hashed again", func(t *testing.T) {
+		hashes := map[trie.Path]types.Hash{pD: {1}}
+		err := checkWitnesses(pre, []codec.WitnessEntry{w}, hashes)
+		if err == nil || !strings.Contains(err.Error(), "its length or hash differs") {
+			t.Fatalf("checkWitnesses = %v, want a length or hash failure", err)
+		}
+	})
+
+	t.Run("a wrong length hashes nothing", func(t *testing.T) {
+		bad := w
+		bad.ValueLen++
+		hashes := map[trie.Path]types.Hash{}
+		err := checkWitnesses(pre, []codec.WitnessEntry{bad}, hashes)
+		if err == nil || !strings.Contains(err.Error(), "its length or hash differs") {
+			t.Fatalf("checkWitnesses = %v, want a length or hash failure", err)
+		}
+		if len(hashes) != 0 {
+			t.Fatalf("hashes = %v, want it empty", hashes)
+		}
+	})
+}
+
+func TestCheckBatchDropsTheHashOfAWrittenKey(t *testing.T) {
+	cfg := codec.Phase1RuntimeConfig()
+	dir := t.TempDir()
+	batches := [][]fixtureInput{
+		{{index: 1, effects: success(put(pD, "d1"))}},
+		{
+			{index: 2, effects: success()},
+			{index: 3, effects: success(put(pD, "d3"))},
+			{index: 4, effects: success()},
+		},
+	}
+	cs := buildHistoryWith(t, dir, nil, batches, func(d domain.Domain) domain.Domain {
+		return observingDomain{Domain: d, lens: map[uint64][]trie.Path{2: {pD}, 3: {pD}, 4: {pD}}}
+	})
+	s := newFakeSettlement()
+	s.height = 10
+	s.accept(cs[0], 100)
+	r := newTestChain(t, dir, s)
+	doPoll(t, r)
+	base, ok := r.c.VersionAt(0)
+	if !ok {
+		t.Fatal("VersionAt(0) is not held")
+	}
+
+	src := NewLocalSource(dir, 1)
+	bundle, err := src.Bundle(cs[1].DAHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidecar, err := src.Receipts(cs[1].DAHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("no edit", func(t *testing.T) {
+		if _, err := checkBatch(base, commitmentExpect(cs[1]), bundle, sidecar, math.MaxInt64, oneConfig(cfg)); err != nil {
+			t.Fatalf("checkBatch: %v", err)
+		}
+	})
+
+	t.Run("a stale hash after a write", func(t *testing.T) {
+		records, err := codec.DecodeBundle(bundle, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(records[2].Witnesses) == 0 || records[2].Witnesses[0].DerivedKey != pD {
+			t.Fatalf("record 2 witnesses = %+v, want pD first", records[2].Witnesses)
+		}
+		records[2].Witnesses[0].ValueHash = types.NewHash([]byte("d1"))
+		edited, err := codec.EncodeBundle(records, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := commitmentExpect(cs[1])
+		want.daHash = types.NewHash(edited)
+		_, err = checkBatch(base, want, edited, sidecar, math.MaxInt64, oneConfig(cfg))
+		if err == nil || !strings.Contains(err.Error(), "record 2: witness 0: its length or hash differs") {
+			t.Fatalf("checkBatch = %v, want a stale-hash failure at record 2", err)
+		}
+	})
+}
+
+func TestCheckBatchHashMemoAcrossWriteDeleteAndWrite(t *testing.T) {
+	cfg := codec.Phase1RuntimeConfig()
+	dir := t.TempDir()
+	batches := [][]fixtureInput{
+		{{index: 1, effects: success(put(pD, "d1"))}},
+		{
+			{index: 2, effects: success()},
+			{index: 3, effects: success(del(pD))},
+			{index: 4, effects: success()},
+			{index: 5, effects: success(put(pD, "d5"))},
+			{index: 6, effects: success()},
+		},
+	}
+	cs := buildHistoryWith(t, dir, nil, batches, func(d domain.Domain) domain.Domain {
+		return observingDomain{Domain: d, lens: map[uint64][]trie.Path{2: {pD}, 3: {pD}, 4: {pD}, 5: {pD}, 6: {pD}}}
+	})
+	s := newFakeSettlement()
+	s.height = 10
+	s.accept(cs[0], 100)
+	r := newTestChain(t, dir, s)
+	doPoll(t, r)
+	base, ok := r.c.VersionAt(0)
+	if !ok {
+		t.Fatal("VersionAt(0) is not held")
+	}
+
+	src := NewLocalSource(dir, 1)
+	bundle, err := src.Bundle(cs[1].DAHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidecar, err := src.Receipts(cs[1].DAHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("no edit", func(t *testing.T) {
+		if _, err := checkBatch(base, commitmentExpect(cs[1]), bundle, sidecar, math.MaxInt64, oneConfig(cfg)); err != nil {
+			t.Fatalf("checkBatch: %v", err)
+		}
+	})
+
+	t.Run("a hash from before the delete and the later write", func(t *testing.T) {
+		records, err := codec.DecodeBundle(bundle, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := &records[4].Witnesses
+		if len(*last) == 0 || (*last)[0].DerivedKey != pD || (*last)[0].Form != codec.WitnessLengthAndHash {
+			t.Fatalf("record 4 witnesses = %+v, want a form 2 pD first", *last)
+		}
+		(*last)[0].ValueHash = types.NewHash([]byte("d1"))
+		edited, err := codec.EncodeBundle(records, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := commitmentExpect(cs[1])
+		want.daHash = types.NewHash(edited)
+		_, err = checkBatch(base, want, edited, sidecar, math.MaxInt64, oneConfig(cfg))
+		if err == nil || !strings.Contains(err.Error(), "record 4: witness 0: its length or hash differs") {
+			t.Fatalf("checkBatch = %v, want a stale-hash failure at record 4", err)
+		}
+	})
+}
+
+func TestRecutSidecarIsExact(t *testing.T) {
+	receipt := func(index, batchID uint64, status codec.Status) codec.Receipt {
+		return codec.Receipt{Version: codec.ReceiptVersion, InputIndex: index, BatchID: batchID, Status: status}
+	}
+	encode := func(rs ...codec.Receipt) []byte {
+		t.Helper()
+		out, err := codec.EncodeReceiptSidecar(rs)
+		if err != nil {
+			t.Fatalf("encode sidecar: %v", err)
+		}
+		return out
+	}
+	root := func(rs ...codec.Receipt) types.Hash {
+		t.Helper()
+		leaves := make([][]byte, len(rs))
+		for i, r := range rs {
+			leaf, err := r.Encode()
+			if err != nil {
+				t.Fatalf("encode receipt: %v", err)
+			}
+			leaves[i] = leaf
+		}
+		return codec.MerkleRoot(leaves)
+	}
+	at3 := []codec.Receipt{receipt(0, 3, codec.StatusSuccess), receipt(1, 3, codec.StatusSuccess)}
+	at9 := []codec.Receipt{receipt(0, 9, codec.StatusSuccess), receipt(1, 9, codec.StatusSuccess)}
+	want := root(at3...)
+
+	if other, ok := recutSidecar(encode(at9...), 3, want); !ok || other != 9 {
+		t.Fatalf("recutSidecar over a sidecar of batch 9 = %d, %v, want 9, true", other, ok)
+	}
+	for _, tc := range []struct {
+		name    string
+		sidecar []byte
+		root    types.Hash
+	}{
+		{"a sidecar that names the batch itself", encode(at3...), want},
+		{"receipts naming two other batches", encode(at9[0], receipt(1, 8, codec.StatusSuccess)), want},
+		{"a receipt of the batch among others", encode(at9[0], at3[1]), want},
+		{"a receipt with another status", encode(at9[0], receipt(1, 9, codec.StatusRevert)), want},
+		{"an empty sidecar", encode(), want},
+		{"bytes that do not decode", []byte{1, 2, 3}, want},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if other, ok := recutSidecar(tc.sidecar, 3, tc.root); ok {
+				t.Fatalf("recutSidecar = %d, true, want false", other)
+			}
+		})
+	}
+}
+
+func TestChainStaysInconsistentPastTheRecutWait(t *testing.T) {
+	pristine, cs := buildA(t)
+	dir := t.TempDir()
+	copyDir(t, pristine, dir)
+	path := recovery.ReceiptsPath(layoutOf(dir).Receipts, cs[3].DAHash)
+	rewriteSidecar(t, path, func(rs []codec.Receipt) {
+		for i := range rs {
+			rs[i].BatchID = 9
+		}
+	})
+	s := newFakeSettlement()
+	s.height = 10
+	s.accept(cs[0], 100)
+	s.accept(cs[1], 100)
+	r := newTestChain(t, dir, s)
+	clk := &clock{t: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	r.c.now = clk.now
+
+	requireTags(t, doPoll(t, r), 2, 1, -1, StatusSyncing)
+	clk.t = clk.t.Add(recutWait)
+	for i := 0; i < 3; i++ {
+		requireTags(t, doPoll(t, r), 2, 1, -1, StatusInconsistent)
+		clk.t = clk.t.Add(time.Hour)
+	}
+}
+
+func TestChainRecutWaitRestartsForAnotherBatch(t *testing.T) {
+	pristine, cs := buildA(t)
+	dir := t.TempDir()
+	copyDir(t, pristine, dir)
+	path := func(id int) string { return recovery.ReceiptsPath(layoutOf(dir).Receipts, cs[id].DAHash) }
+	renumber := func(rs []codec.Receipt) {
+		for i := range rs {
+			rs[i].BatchID = 9
+		}
+	}
+	rewriteSidecar(t, path(3), renumber)
+	s := newFakeSettlement()
+	s.height = 10
+	s.accept(cs[0], 100)
+	s.accept(cs[1], 100)
+	r := newTestChain(t, dir, s)
+	clk := &clock{t: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	r.c.now = clk.now
+
+	requireTags(t, doPoll(t, r), 2, 1, -1, StatusSyncing)
+	writeFile(t, path(3), readFile(t, recovery.ReceiptsPath(layoutOf(pristine).Receipts, cs[3].DAHash)))
+	rewriteSidecar(t, path(4), renumber)
+	clk.t = clk.t.Add(recutWait + time.Minute)
+	requireTags(t, doPoll(t, r), 3, 1, -1, StatusSyncing)
+}
+
+// A domain runtimeConfig that does not decode at a height the timeline
+// reads marks the domain INCONSISTENT, whether its batch is accepted
+// or pending.
+func TestChainRefusesAnUndecodableHistoricConfig(t *testing.T) {
+	setup := func(t *testing.T) (*rig, *fakeSettlement, []codec.BatchCommitment) {
+		dir, cs := buildA(t)
+		s := newFakeSettlement()
+		s.height = 10
+		s.recordAt = func(h uint64) *definition.DomainRecord {
+			rc := codec.Phase1RuntimeConfig().Encode()
+			if h == 1 {
+				rc = make([]byte, 39)
+			}
+			return &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: rc}
+		}
+		return newIndexedChain(t, dir, s), s, cs
+	}
+	for _, name := range []string{"accepted", "pending"} {
+		t.Run(name, func(t *testing.T) {
+			r, s, cs := setup(t)
+			if name == "accepted" {
+				s.accept(cs[0], 20)
+			}
+			h := doPoll(t, r)
+			if h.Status != StatusInconsistent || h.InconsistentAt == nil || *h.InconsistentAt != 0 {
+				t.Fatalf("head = %s at %v, want INCONSISTENT at 0\n%s", h.Status, h.InconsistentAt, r.log.dump())
+			}
+			if r.log.count("ALARM", "runtimeConfig at height 1 is refused") != 1 {
+				t.Fatalf("want one alarm naming height 1:\n%s", r.log.dump())
+			}
+		})
+	}
+}
+
+// A runtimeConfig change marks nothing: each batch is checked under the
+// runtimeConfig its inputs ran under.
+func TestChainAcrossARuntimeConfigChange(t *testing.T) {
+	dir, cs := buildA(t)
+	lowered := codec.Phase1RuntimeConfig()
+	lowered.MaxReturnData = 1
+	setup := func(t *testing.T, admitAt uint64) (*rig, *fakeSettlement) {
+		s := newFakeSettlement()
+		s.height = 30
+		s.recordAt = func(h uint64) *definition.DomainRecord {
+			rc := codec.Phase1RuntimeConfig()
+			if h >= 10 {
+				rc = lowered
+			}
+			return &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: rc.Encode()}
+		}
+		s.admittedAt = map[uint64]uint64{}
+		for _, in := range s.inputs() {
+			s.admittedAt[in.gidx] = admitAt
+		}
+		return newIndexedChain(t, dir, s), s
+	}
+
+	t.Run("inputs admitted before the change", func(t *testing.T) {
+		r, s := setup(t, 0)
+		s.accept(cs[0], 40)
+		h := doPoll(t, r)
+		if tagID(h.Latest) != 0 || h.Status != StatusOK {
+			t.Fatalf("head = %+v, want latest 0 and OK\n%s", h, r.log.dump())
+		}
+		if cfg, ok := r.c.runtimeConfig(); !ok || cfg != lowered {
+			t.Fatalf("runtimeConfig = %+v, %v, want the lowered config", cfg, ok)
+		}
+		if n := r.log.count("runtimeConfig is now"); n != 1 || r.log.count("ALARM") != 0 {
+			t.Fatalf("log has %d change lines and %d alarms, want 1 and 0:\n%s", n, r.log.count("ALARM"), r.log.dump())
+		}
+	})
+
+	t.Run("inputs admitted after the change", func(t *testing.T) {
+		r, s := setup(t, 12)
+		s.acceptAt = map[uint64]uint64{0: 20}
+		s.accept(cs[0], 40)
+		h := doPoll(t, r)
+		if h.Status != StatusInconsistent || h.InconsistentAt == nil || *h.InconsistentAt != 0 || r.log.count("ALARM", "record 1") != 1 {
+			t.Fatalf("head = %s at %v, want INCONSISTENT at 0 naming record 1\n%s", h.Status, h.InconsistentAt, r.log.dump())
+		}
+	})
+
+	t.Run("a pending batch admitted before the change", func(t *testing.T) {
+		r, _ := setup(t, 5)
+		h := doPoll(t, r)
+		if tagID(h.Pending) != 4 || h.Status != StatusOK {
+			t.Fatalf("head = %+v, want pending 4 and OK\n%s", h, r.log.dump())
+		}
 	})
 }

@@ -2,6 +2,7 @@ package batch
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/big"
 	"sort"
@@ -16,10 +17,10 @@ import (
 // and withdrawalDebit mirror the committed AssetFlowSummary fields;
 // capTotal is the MaxBatchWithdrawal aggregate, which excludes
 // runtime-emitted refunds, and capLimit is the highest cap among the
-// batch's records holding a contract withdrawal in the asset, which
-// bounds capTotal. All four are unbounded math/big values; conversion
-// to codec.U256 happens only once a candidate has been admitted
-// (breach) or the batch is assembled (assetFlowSummary).
+// batch's records holding a capped message in the asset (debitOf),
+// which bounds capTotal. All four are unbounded math/big values;
+// conversion to codec.U256 happens only once a candidate has been
+// admitted (breach) or the batch is assembled (assetFlowSummary).
 type assetTotals struct {
 	depositCredit   *big.Int
 	withdrawalDebit *big.Int
@@ -55,13 +56,27 @@ func (bt batchTotals) clone() batchTotals {
 	return out
 }
 
+// debitOf returns the asset and amount a relay of m debits from
+// custody, and whether MaxBatchWithdrawal bounds it. Every burn is
+// capped. A withdrawal is capped unless it is a refund, one with a
+// zero SourceContract, which Settlement bounds by the batch's
+// depositCredit instead. ok is false for a message no relay debits.
+func debitOf(m codec.OutboxMessage) (asset codec.AssetID, amount codec.U256, capped, ok bool) {
+	switch t := m.Target.(type) {
+	case codec.L1Withdrawal:
+		return t.Asset, t.Amount, m.SourceContract != (types.Hash{}), true
+	case codec.L1Burn:
+		return t.Asset, t.Amount, true, true
+	}
+	return codec.AssetID{}, codec.U256{}, false, false
+}
+
 // apply folds rec's contribution into bt: its own deposit (regardless
 // of status) into depositCredit only (MaxBatchWithdrawal bounds
-// withdrawals, not inbound deposits) and every codec.L1Withdrawal in
-// its committed ExecutionResult into withdrawalDebit (including
-// refunds) and, when its SourceContract is non-zero, into capTotal too
-// (refunds excluded). It also raises capLimit to the cap rec's Ctx.Caps
-// answered for that asset when that is higher.
+// withdrawals, not inbound deposits), and every message debitOf
+// debits into withdrawalDebit. A capped one also goes into capTotal
+// and raises capLimit to the cap rec's Ctx.Caps answered for its
+// asset when that is higher.
 func (bt batchTotals) apply(rec *applied) {
 	if rec.depositAmount != (codec.U256{}) {
 		t := bt.entry(rec.depositAsset)
@@ -69,16 +84,16 @@ func (bt batchTotals) apply(rec *applied) {
 		t.depositCredit.Add(t.depositCredit, amt)
 	}
 	for _, m := range rec.eff.OutboxMessages {
-		w, ok := m.Target.(codec.L1Withdrawal)
+		asset, amount, capped, ok := debitOf(m)
 		if !ok {
 			continue
 		}
-		t := bt.entry(w.Asset)
-		amt := new(big.Int).SetBytes(w.Amount[:])
+		t := bt.entry(asset)
+		amt := new(big.Int).SetBytes(amount[:])
 		t.withdrawalDebit.Add(t.withdrawalDebit, amt)
-		if m.SourceContract != (types.Hash{}) {
+		if capped {
 			t.capTotal.Add(t.capTotal, amt)
-			c := rec.caps[w.Asset]
+			c := rec.caps[asset]
 			if limit := new(big.Int).SetBytes(c[:]); limit.Cmp(t.capLimit) > 0 {
 				t.capLimit = limit
 			}
@@ -226,11 +241,12 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 
 	totals := batchTotals{}
 	feeTotal := new(big.Int)
+	var fees map[uint64]codec.U256
 
 	for i := range records {
 		rec := records[i]
 
-		receipt, err := assembleReceipt(rec, d.batchID, d.cfg.RuntimeConfig)
+		receipt, err := assembleReceipt(rec, d.batchID, rec.input.Ctx.RuntimeConfig)
 		if err != nil {
 			return Batch{}, err
 		}
@@ -250,6 +266,12 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 
 		totals.apply(&rec)
 		feeTotal.Add(feeTotal, new(big.Int).SetBytes(rec.input.Fee[:]))
+		if rec.input.Fee != (codec.U256{}) {
+			if fees == nil {
+				fees = map[uint64]codec.U256{}
+			}
+			fees[rec.input.Ctx.GlobalInputIndex] = rec.input.Fee
+		}
 
 		var chunkData []byte
 		if codec.HasChunkData(rec.inputData) {
@@ -274,7 +296,7 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 		return Batch{}, fmt.Errorf("batch: fee total: %w", err)
 	}
 
-	bundle, err := codec.EncodeBundle(bundleRecords, d.cfg.RuntimeConfig)
+	bundle, err := codec.EncodeBundle(bundleRecords, codec.WidestRuntimeConfig())
 	if err != nil {
 		return Batch{}, fmt.Errorf("batch: encode bundle: %w", err)
 	}
@@ -290,7 +312,7 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 		return Batch{}, fmt.Errorf("batch: encode receipt sidecar: %w", err)
 	}
 	if err := d.cfg.Receipts.Put(daHash, receiptRoot, sidecar); err != nil {
-		return Batch{}, fmt.Errorf("batch: receipt store put: %w", err)
+		return Batch{}, fmt.Errorf("%w: receipt store put: %w", ErrStore, err)
 	}
 
 	first, last := records[0], records[len(records)-1]
@@ -318,25 +340,28 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 		ProofData:         nil,
 	}
 
-	return Batch{Commitment: commitment, Receipts: receipts, Bundle: bundle}, nil
+	return Batch{Commitment: commitment, Receipts: receipts, Bundle: bundle, Fees: fees}, nil
 }
 
-// verifyBundleRoundTrip runs the Put/Get/decode/re-encode/re-hash check that keeps NextBatch
-// from ever returning an unverified batch: a decode error, a re-encoded byte difference, or a
-// hash difference is ErrDAHashMismatch. A BundleStore I/O failure is a separate, generic halt.
+// verifyBundleRoundTrip runs the Put/Get/decode/re-encode/re-hash
+// check that keeps NextBatch from ever returning an unverified batch:
+// a decode error, a re-encoded byte difference, or a hash difference
+// is ErrDAHashMismatch. A BundleStore failure is ErrStore. It decodes
+// and re-encodes under codec.WidestRuntimeConfig, since the bundle's
+// records may sit under different configs.
 func (d *Driver) verifyBundleRoundTrip(daHash types.Hash, bundle []byte) error {
 	if err := d.cfg.Bundles.Put(daHash, bundle); err != nil {
-		return fmt.Errorf("batch: bundle store put: %w", err)
+		return fmt.Errorf("%w: bundle store put: %w", ErrStore, err)
 	}
 	stored, err := d.cfg.Bundles.Get(daHash)
 	if err != nil {
-		return fmt.Errorf("batch: bundle store get: %w", err)
+		return fmt.Errorf("%w: bundle store get: %w", ErrStore, err)
 	}
-	decoded, err := codec.DecodeBundle(stored, d.cfg.RuntimeConfig)
+	decoded, err := codec.DecodeBundle(stored, codec.WidestRuntimeConfig())
 	if err != nil {
 		return fmt.Errorf("%w: decode: %v", ErrDAHashMismatch, err)
 	}
-	reencoded, err := codec.EncodeBundle(decoded, d.cfg.RuntimeConfig)
+	reencoded, err := codec.EncodeBundle(decoded, codec.WidestRuntimeConfig())
 	if err != nil {
 		return fmt.Errorf("%w: re-encode: %v", ErrDAHashMismatch, err)
 	}
@@ -347,4 +372,37 @@ func (d *Driver) verifyBundleRoundTrip(daHash types.Hash, bundle []byte) error {
 		return fmt.Errorf("%w: hash differs", ErrDAHashMismatch)
 	}
 	return nil
+}
+
+// checkBytes returns the bytes a gateway's check hashes in proportion
+// to the bundle record br under cfg: br's encoding, which the bundle's
+// hash covers, with an execution result of cfg.MaxExecutionResult
+// bytes, since br has none before Store.Apply; the value of each form
+// 2 witness, which the gateway hashes to compare; and, for each form 0
+// witness, the value of the leaf its proof ends at, which proving the
+// key hashes. A present key's value, which the gateway's proof copies,
+// is no larger than the bytes already counted for it. The check's
+// per-record work, which MaxBatchCheckBytes names, is not counted.
+func checkBytes(br codec.BundleInputRecord, cfg codec.RuntimeConfig) uint64 {
+	n := codec.BundleRecordSize(br) + uint64(cfg.MaxExecutionResult)
+	for _, w := range br.Witnesses {
+		switch w.Form {
+		case codec.WitnessLengthAndHash:
+			n += uint64(w.ValueLen)
+		case codec.WitnessAbsent:
+			n += uint64(absenceLeafLen(w.Proof))
+		}
+	}
+	return n
+}
+
+// absenceLeafLen returns the value length of the leaf an smt-v2
+// absence proof ends at: a kind 2 proof ends with that leaf's path,
+// its value length (u32, big-endian) and its value hash. Any other
+// proof returns 0.
+func absenceLeafLen(proof []byte) uint32 {
+	if len(proof) == 0 || proof[0] != 2 {
+		return 0
+	}
+	return binary.BigEndian.Uint32(proof[len(proof)-36:])
 }

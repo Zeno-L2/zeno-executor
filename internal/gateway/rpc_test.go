@@ -344,12 +344,75 @@ func TestRPCResponseCap(t *testing.T) {
 
 	t.Run("batch after a full response", func(t *testing.T) {
 		rec := post(t, s, `[{"jsonrpc":"2.0","method":"test_fill","id":1},{"jsonrpc":"2.0","method":"test_count","id":2}]`)
-		overflow := errResp("2", -32600, "batch response exceeds 16 MiB; send this request alone")
-		if rec.Body.Len() != maxResponseBytes+len(overflow)+1 || !strings.HasSuffix(rec.Body.String(), ","+overflow+"]") {
-			t.Fatalf("body = %d bytes, want %d", rec.Body.Len(), maxResponseBytes+len(overflow)+1)
+		var rs []rpcResp
+		if rec.Body.Len() != maxResponseBytes || !json.Valid(rec.Body.Bytes()) || json.Unmarshal(rec.Body.Bytes(), &rs) != nil || len(rs) != 1 || string(rs[0].ID) != "1" {
+			t.Fatalf("body = %d bytes, %d responses, want %d bytes and one response with id 1", rec.Body.Len(), len(rs), maxResponseBytes)
 		}
 		if tm.count.Load() != 0 {
 			t.Fatal("test_count ran with no room left")
+		}
+	})
+
+	t.Run("error responses count against the cap", func(t *testing.T) {
+		s.methods["test_leave"] = func(_ *Server, _ []json.RawMessage, b *budget) (any, error) {
+			return stringOf(b.left - 25000), nil
+		}
+		long := strings.Repeat("a", 10240)
+		errReq := `{"jsonrpc":"2.0","method":"nope","id":"` + long + `"}`
+		body := `[{"jsonrpc":"2.0","method":"test_leave","id":1},` + strings.Repeat(errReq+",", 5) + `{"jsonrpc":"2.0","method":"test_count","id":9}]`
+		tm.count.Store(0)
+		rec := post(t, s, body)
+		out := rec.Body.Bytes()
+		var rs []rpcResp
+		if len(out) > maxResponseBytes || !json.Valid(out) || out[len(out)-1] != ']' || json.Unmarshal(out, &rs) != nil || len(rs) != 3 {
+			t.Fatalf("body = %d bytes, %d responses, want a valid array of 3 within %d bytes", len(out), len(rs), maxResponseBytes)
+		}
+		for _, r := range rs[1:] {
+			if r.Error == nil || r.Error.Code != -32601 || string(r.ID) != `"`+long+`"` {
+				t.Fatalf("response = %+v id %.20s, want -32601 with the long id", r.Error, r.ID)
+			}
+		}
+		if tm.count.Load() != 0 {
+			t.Fatal("test_count ran after the cap was full")
+		}
+	})
+
+	t.Run("error response at the cap", func(t *testing.T) {
+		var k atomic.Int64
+		s.methods["test_edge"] = func(_ *Server, _ []json.RawMessage, b *budget) (any, error) {
+			return stringOf(b.left - int(k.Load())), nil
+		}
+		pair := `{"jsonrpc":"2.0","method":"test_edge","id":1},{"jsonrpc":"2.0","method":"nope","id":2}`
+		body := `[` + pair + `]`
+		run := func(slack int) (int, []rpcResp) {
+			k.Store(int64(slack))
+			rec := post(t, s, body)
+			var rs []rpcResp
+			if err := json.Unmarshal(rec.Body.Bytes(), &rs); err != nil {
+				t.Fatalf("slack %d: invalid body: %v", slack, err)
+			}
+			return rec.Body.Len(), rs
+		}
+		// The second response is an error response of known size, so
+		// the slack that makes the body exactly maxResponseBytes is
+		// found from one run.
+		n, rs := run(1000)
+		if len(rs) != 2 || rs[1].Error == nil {
+			t.Fatalf("%d responses, want a result and an error", len(rs))
+		}
+		exact := 1000 - (maxResponseBytes - n)
+		n, rs = run(exact)
+		if n != maxResponseBytes || len(rs) != 2 || rs[1].Error == nil || string(rs[1].ID) != "2" {
+			t.Fatalf("slack %d: %d bytes, %d responses, want %d bytes and 2 responses", exact, n, len(rs), maxResponseBytes)
+		}
+		body = `[` + pair + `,{"jsonrpc":"2.0","method":"test_count","id":3}]`
+		tm.count.Store(0)
+		n, rs = run(exact - 1)
+		if n > maxResponseBytes || len(rs) != 1 || string(rs[0].ID) != "1" {
+			t.Fatalf("slack %d: %d bytes, %d responses, want one response with id 1 within the cap", exact-1, n, len(rs))
+		}
+		if tm.count.Load() != 0 {
+			t.Fatal("test_count ran after the cap was full")
 		}
 	})
 
@@ -438,6 +501,31 @@ func TestRPCHeaderCap(t *testing.T) {
 	if code := do(t, 0); code != 200 {
 		t.Fatalf("request after the oversized one: status %d, want 200", code)
 	}
+
+	t.Run("16 KiB boundary", func(t *testing.T) {
+		_, addr := serveHTTP(t, s, nil)
+		for n, want := range map[int]int{16384: http.StatusNotFound, 16385: http.StatusRequestHeaderFieldsTooLarge} {
+			const head = "GET /h HTTP/1.1\r\nHost: x\r\nX-Pad: "
+			const tail = "\r\n\r\n"
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.WriteString(conn, head+strings.Repeat("a", n-len(head)-len(tail))+tail); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("%d bytes: %v", n, err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != want {
+				t.Fatalf("%d bytes: status %d, want %d", n, resp.StatusCode, want)
+			}
+		}
+	})
 }
 
 func TestRPCBodyReadDeadline(t *testing.T) {

@@ -17,16 +17,24 @@ import (
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 )
 
 // withdrawalStoreVersion is the file-format version this build writes
 // and reads.
 const withdrawalStoreVersion = 1
 
-// StoredWithdrawal is one L1 withdrawal in the arguments RelayMessage
-// takes.
+// maxWithdrawalFileSize bounds one withdrawal store file. The largest
+// holds ipc.MaxHandOffWithdrawals (16,384) withdrawals and burns, each
+// a message of at most 133 bytes and a proof of at most 730 bytes (22
+// steps, the depth bound), both base64 in JSON: under 1,200 bytes
+// each, about 19.4 MB in all.
+const maxWithdrawalFileSize = 32 << 20
+
+// StoredWithdrawal is one L1 withdrawal or burn in the arguments
+// RelayMessage takes.
 type StoredWithdrawal struct {
-	Message []byte `json:"message"` // canonical kind 1 OutboxMessage
+	Message []byte `json:"message"` // canonical kind 1 or kind 2 OutboxMessage
 	Proof   []byte `json:"proof"`   // MerkleProof of Message
 }
 
@@ -133,11 +141,13 @@ func (s *withdrawalStore) path(batchID uint64) string {
 }
 
 // read loads, decodes and checks batchID's file. The caller holds s.mu
-// or owns s.
+// or owns s. It reads through recovery.ReadRegularFile, so a symlink,
+// a FIFO, any other file that is not regular, or a file above
+// maxWithdrawalFileSize is damaged.
 func (s *withdrawalStore) read(batchID uint64) (StoredBatch, error) {
 	path := s.path(batchID)
 	b, err := func() (StoredBatch, error) {
-		data, err := os.ReadFile(path)
+		data, err := recovery.ReadRegularFile(path, maxWithdrawalFileSize)
 		if err != nil {
 			return StoredBatch{}, err
 		}
@@ -228,14 +238,15 @@ func (s *withdrawalStore) lowestUnverified() (uint64, bool) {
 	return id, found
 }
 
-// lowestVerified returns the lowest verified BatchID below limit.
-func (s *withdrawalStore) lowestVerified(limit uint64) (uint64, bool) {
+// lowestVerified returns the lowest verified BatchID below limit that
+// skip does not hold. A nil skip holds nothing.
+func (s *withdrawalStore) lowestVerified(limit uint64, skip map[uint64]bool) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var id uint64
 	found := false
 	for batchID, verified := range s.ids {
-		if verified && batchID < limit && (!found || batchID < id) {
+		if verified && batchID < limit && !skip[batchID] && (!found || batchID < id) {
 			id, found = batchID, true
 		}
 	}
@@ -279,8 +290,8 @@ func checkStoredBatch(b StoredBatch, domainID uint32, batchID uint64) error {
 		if err != nil {
 			return fmt.Errorf("withdrawal %d: %w", i, err)
 		}
-		if _, ok := m.Target.(codec.L1Withdrawal); !ok {
-			return fmt.Errorf("withdrawal %d is not a kind 1 outbox message", i)
+		if _, _, ok := handOffAmount(m); !ok {
+			return fmt.Errorf("withdrawal %d is not a kind 1 or kind 2 outbox message", i)
 		}
 		if i > 0 && !after(m.InputIndex, m.OutboxIndex, prevInput, prevOutbox) {
 			return fmt.Errorf("withdrawal %d (%d, %d) is not after (%d, %d)", i, m.InputIndex, m.OutboxIndex, prevInput, prevOutbox)

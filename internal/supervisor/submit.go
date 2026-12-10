@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -26,9 +27,27 @@ const submitPoll = time.Second
 // whose Settlement cursor stays below the supervisor's mark, needs the operator.
 const alertDepths = 10
 
-// rejectAlert is the number of consecutive rejections of one batch after which the domain's
-// status shows an error.
+// rejectAlert is the number of consecutive rejections of one batch
+// after which the domain's status shows an error, and of one
+// withdrawal's relay after which the withdrawal is skipped.
 const rejectAlert = 5
+
+// The submitter's lanes. Each holds at most one unresolved send:
+// laneBatch the SubmitBatch sends, laneWithdrawal the RelayMessage and
+// ReleaseWithdrawals sends. A record whose method this build cannot
+// read is in laneBatch.
+const (
+	laneBatch = iota
+	laneWithdrawal
+)
+
+// lane returns the lane of r's send.
+func lane(r SendRecord) int {
+	if r.Method == definition.SettlementRelayMessageMethodName || r.Method == definition.SettlementReleaseWithdrawalsMethodName {
+		return laneWithdrawal
+	}
+	return laneBatch
+}
 
 // SendNode is the node the submitter builds, publishes and follows sends through. *znnd.Client
 // implements it.
@@ -45,24 +64,29 @@ var _ SendNode = (*znnd.Client)(nil)
 type Outcome string
 
 const (
-	OutcomeAccepted   Outcome = "accepted"
-	OutcomeRejected   Outcome = "rejected"
-	OutcomeDropped    Outcome = "dropped"
-	OutcomeSuperseded Outcome = "superseded"
-	OutcomeReceived   Outcome = "received"                 // a ReleaseWithdrawals send Settlement received, whatever its result
-	OutcomeAbandoned  Outcome = "abandoned: domain halted" // the domain halted before the outcome was known
+	OutcomeAccepted           Outcome = "accepted"
+	OutcomeRejected           Outcome = "rejected"
+	OutcomeDropped            Outcome = "dropped"
+	OutcomeSuperseded         Outcome = "superseded"
+	OutcomeSupersededByMember Outcome = "superseded: another member's batch" // a batch send whose batchId Settlement filled with another pillar's batch
+	OutcomeReceived           Outcome = "received"                           // a ReleaseWithdrawals send Settlement received, whatever its result
+	OutcomeAbandoned          Outcome = "abandoned: domain halted"           // the domain halted before the outcome was known
+
+	OutcomeRelayPaused Outcome = "rejected: relay paused" // a relay Settlement did not register while a relay pause overlapped its send
 )
 
 // SendRecord is one send from the executor address.
 type SendRecord struct {
-	DomainID uint32     `json:"domainId"`
-	Method   string     `json:"method"`            // definition.SettlementSubmitBatchMethodName, SettlementRelayMessageMethodName or SettlementReleaseWithdrawalsMethodName
-	BatchID  uint64     `json:"batchId"`           // the batch a SubmitBatch or RelayMessage send names; 0 for ReleaseWithdrawals
-	Height   uint64     `json:"accountHeight"`     // the block's height on the executor address's account chain
-	Hash     types.Hash `json:"hash"`              // names the block built or adopted; not authoritative for which copy Settlement accepted
-	DataHash types.Hash `json:"dataHash"`          // types.NewHash (SHA3-256) of the block's Data
-	OutboxID types.Hash `json:"outboxId"`          // the withdrawal a RelayMessage send registers; zero otherwise
-	Outcome  Outcome    `json:"outcome,omitempty"` // empty while unresolved
+	DomainID    uint32     `json:"domainId"`
+	Method      string     `json:"method"`                 // definition.SettlementSubmitBatchMethodName, SettlementRelayMessageMethodName or SettlementReleaseWithdrawalsMethodName
+	BatchID     uint64     `json:"batchId"`                // the batch a SubmitBatch or RelayMessage send names; 0 for ReleaseWithdrawals
+	Height      uint64     `json:"accountHeight"`          // the block's height on the executor address's account chain
+	Hash        types.Hash `json:"hash"`                   // names the block built or adopted; not authoritative for which copy Settlement accepted
+	DataHash    types.Hash `json:"dataHash"`               // types.NewHash (SHA3-256) of the block's Data
+	OutboxID    types.Hash `json:"outboxId"`               // the withdrawal a RelayMessage send registers; zero otherwise
+	DataHex     string     `json:"data,omitempty"`         // the block's Data as hex; a re-priced copy is built from it
+	PreviousHex string     `json:"previousHash,omitempty"` // the block's PreviousHash as hex, which a re-priced copy keeps
+	Outcome     Outcome    `json:"outcome,omitempty"`      // empty while unresolved
 }
 
 // SubmitterStatus is the submitter's state for an operator.
@@ -76,28 +100,41 @@ type sendLog interface {
 	Sent(r SendRecord) error
 	Resolved(r SendRecord) error // r.Outcome is set (OutcomeAbandoned included); r.Hash names the send
 	Last() (SendRecord, bool)
+	// Unresolved returns each lane's latest record when it has no outcome,
+	// laneBatch first.
+	Unresolved() []SendRecord
 }
 
-// memLog is a sendLog that keeps only the latest send in memory. It never returns an error.
+// memLog is a sendLog that keeps in memory the latest record and each
+// lane's latest record. It never returns an error.
 type memLog struct {
-	mu   sync.Mutex
-	last SendRecord
-	ok   bool
+	mu     sync.Mutex
+	last   SendRecord
+	ok     bool
+	lanes  [2]SendRecord
+	inLane [2]bool
 }
 
 func (l *memLog) Sent(r SendRecord) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.last, l.ok = r, true
+	l.lanes[lane(r)], l.inLane[lane(r)] = r, true
 	return nil
 }
 
-// Resolved replaces the latest record only when its hash is r's.
+// Resolved replaces the latest record, and each lane's, whose hash is
+// r's.
 func (l *memLog) Resolved(r SendRecord) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.ok && l.last.Hash == r.Hash {
 		l.last = r
+	}
+	for i := range l.lanes {
+		if l.inLane[i] && l.lanes[i].Hash == r.Hash {
+			l.lanes[i] = r
+		}
 	}
 	return nil
 }
@@ -108,6 +145,25 @@ func (l *memLog) Last() (SendRecord, bool) {
 	return l.last, l.ok
 }
 
+func (l *memLog) Unresolved() []SendRecord {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []SendRecord
+	for i := range l.lanes {
+		if l.inLane[i] && l.lanes[i].Outcome == "" {
+			out = append(out, l.lanes[i])
+		}
+	}
+	return out
+}
+
+// laneRecord returns lane i's latest record and whether it has one.
+func (l *memLog) laneRecord(i int) (SendRecord, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lanes[i], l.inLane[i]
+}
+
 // unresolvedSend is the submitter's pending send for a domain, as workerState holds it.
 type unresolvedSend struct {
 	batchID   uint64
@@ -116,22 +172,24 @@ type unresolvedSend struct {
 
 // sendCheck is what one check of a send found.
 type sendCheck struct {
-	Outcome     Outcome    // empty while the send is pending
-	Other       types.Hash // the block at the send's height; set with OutcomeSuperseded
-	Unconfirmed bool       // the send or its Settlement receive is not yet in a momentum
-	Age         uint64     // momenta from the send's acknowledged momentum to the node's frontier; set with Unconfirmed
-	Fault       error      // wraps ErrInconsistent: a contradiction for r.DomainID
+	Outcome     Outcome           // empty while the send is pending
+	Other       types.Hash        // the block at the send's height; set with OutcomeSuperseded
+	Unconfirmed bool              // the send or its Settlement receive is not yet in a momentum
+	Age         uint64            // momenta from the send's acknowledged momentum to the node's frontier; set with Unconfirmed
+	Pooled      *nom.AccountBlock // the block holding the send's height, the send or a copy, while no momentum holds it; set with Unconfirmed
+	Frontier    *nom.Momentum     // the node's frontier momentum; set with Unconfirmed
+	Fault       error             // wraps ErrInconsistent: a contradiction for r.DomainID
 }
 
 // resolveSend checks the send r names, from r and reads of the node and Settlement alone. An
 // error is an outage or an inconsistent read, and the send stays pending.
-func resolveSend(node SendNode, anchors AnchorSource, executor types.Address, r SendRecord) (sendCheck, error) {
+func resolveSend(node SendNode, anchors AnchorSource, executor types.Address, pillarName string, r SendRecord) (sendCheck, error) {
 	ss, err := node.SendStatus(r.Hash)
 	if err != nil {
 		return sendCheck{}, err
 	}
 
-	var blk *nom.AccountBlock
+	var blk, pooled *nom.AccountBlock
 	unconfirmed := false
 	switch {
 	case ss.Block != nil && !ss.Received:
@@ -161,7 +219,7 @@ func resolveSend(node SendNode, anchors AnchorSource, executor types.Address, r 
 
 		switch {
 		case blk.Hash == r.Hash:
-			unconfirmed = true
+			unconfirmed, pooled = true, blk
 		case blk.ToAddress == types.SettlementContract && types.NewHash(blk.Data) == r.DataHash:
 			// A copy of the send holds the account height. It is followed through its own status.
 			cs, err := node.SendStatus(blk.Hash)
@@ -172,6 +230,9 @@ func resolveSend(node SendNode, anchors AnchorSource, executor types.Address, r 
 				ss = cs
 			} else {
 				unconfirmed = true
+				if cs.Block == nil {
+					pooled = blk
+				}
 			}
 		default:
 			return sendCheck{Outcome: OutcomeSuperseded, Other: blk.Hash}, nil
@@ -187,14 +248,14 @@ func resolveSend(node SendNode, anchors AnchorSource, executor types.Address, r 
 		if m.Height > blk.MomentumAcknowledged.Height {
 			age = m.Height - blk.MomentumAcknowledged.Height
 		}
-		return sendCheck{Unconfirmed: true, Age: age}, nil
+		return sendCheck{Unconfirmed: true, Age: age, Pooled: pooled, Frontier: m}, nil
 	}
-	return readOutcome(anchors, r, ss)
+	return readOutcome(anchors, pillarName, r, ss)
 }
 
 // readOutcome decides a send whose receive is in a momentum, by comparing the commitment in the
 // send's Data with what Settlement holds at the confirmed height.
-func readOutcome(anchors AnchorSource, r SendRecord, ss znnd.SendStatus) (sendCheck, error) {
+func readOutcome(anchors AnchorSource, pillarName string, r SendRecord, ss znnd.SendStatus) (sendCheck, error) {
 	if h := types.NewHash(ss.Block.Data); h != r.DataHash {
 		return sendCheck{}, fmt.Errorf("supervisor: znnd returned send %s whose data hash %s differs from the record's %s", ss.Block.Hash, h, r.DataHash)
 	}
@@ -240,6 +301,11 @@ func readOutcome(anchors AnchorSource, r SendRecord, ss znnd.SendStatus) (sendCh
 			return sendCheck{}, err
 		}
 	}
+	// Settlement took another pillar's batch at this batchId, so this
+	// send was not the one accepted, whatever its content.
+	if e.ExecutorPillar != pillarName {
+		return sendCheck{Outcome: OutcomeSupersededByMember}, nil
+	}
 	if undecodable != nil {
 		log.Printf("supervisor: domain %d INFO: batch %d: send %s carries a commitment this build cannot decode (%v); recorded accepted from Settlement's nextBatchId %d without comparing its accepted entry", r.DomainID, r.BatchID, ss.Block.Hash, undecodable, t.NextBatchID)
 		return sendCheck{Outcome: OutcomeAccepted}, nil
@@ -257,20 +323,23 @@ type retryState struct {
 	until   time.Time
 	dropped uint64 // the account height of this batch's latest dropped send; 0 when none
 
-	rejections int // consecutive rejected outcomes of batchID
+	rejections int  // consecutive rejected outcomes of batchID
+	plasma     bool // the latest backoff followed a build that lacked plasma
 }
 
-// pendingSend is the one unresolved send across all domains.
+// pendingSend is a lane's unresolved send.
 type pendingSend struct {
 	slot       int // -1 when the send's domain is not configured
 	r          SendRecord
 	alerted    bool
-	unreadable error // why this build cannot read the restored record; nil for every other send
+	unreadable error  // why this build cannot read the restored record; nil for every other send
+	pricedAt   uint64 // the frontier momentum height reprice last checked this send at; 0 before the first check
 }
 
-// submitter sends each domain's held batches from the executor address, one unresolved send at a
-// time, and follows each send to its outcome. Only its own goroutine calls step; mu guards the
-// status texts and the log that SubmitterStatus reads.
+// submitter sends each domain's held batches and withdrawal work from
+// the executor address, with at most one unresolved send per lane, and
+// follows each send to its outcome. Only its own goroutine calls step;
+// mu guards the status texts and the log that SubmitterStatus reads.
 type submitter struct {
 	s         *Supervisor
 	log       sendLog
@@ -278,22 +347,41 @@ type submitter struct {
 	warnEvery time.Duration
 	now       func() time.Time
 
-	pending *pendingSend
-	next    int // the slot a pick pass starts at
+	pending [2]*pendingSend // each lane's unresolved send; nil when the lane has none
+	next    int             // the slot a pick pass starts at
 	retry   map[uint32]*retryState
 	below   map[uint32]uint64    // the view height at which a domain's cursor was first seen below its mark
 	warned  map[string]time.Time // when each rate-limited line was last logged
 
-	turnWait map[uint32]uint64 // the Settlement height at which each domain last waited for its proposer turn
+	// waitAt is the Settlement height at which each domain's last
+	// pass waited: on a pause, on its standing, or for its proposer
+	// turn. The wait for the worker to follow is recorded in following.
+	waitAt map[uint32]uint64
 
-	withdrawalTurn bool                   // the latest send was a batch send, so the next pick tries the withdrawal pass first
-	wnext          int                    // the slot the withdrawal pass starts at
-	relays         map[uint32]*relayBatch // each domain's cached relay batch
-	relayRetry     map[uint32]*relayRetry // each domain's relay backoff
-	releaseRetry   map[uint32]*relayRetry // each domain's release backoff after a failed build; id is zero
+	// leftAt is the Settlement height at which each domain's relay walk
+	// last left a batch. stalled names, per domain, the pillar whose
+	// batch this executor last took over; its later batches are taken
+	// over once overdue from finality.
+	leftAt  map[uint32]uint64
+	stalled map[uint32]string
+
+	// following holds, per domain, the batch visit waits on for the
+	// worker to follow another member's accepted batch, the Settlement
+	// height at which that wait began and the height of its latest
+	// pass, and whether its status was logged.
+	following map[uint32]*followWait
+
+	plasmaHeld bool                           // the current pick's batch pass found a batch waiting out a backoff after its build lacked plasma
+	skipped    map[uint32]map[types.Hash]bool // each domain's withdrawals whose relay this executor skips; kept until the executor restarts
+	passed     map[uint32]map[uint64]bool     // each domain's batches whose relay walk ended with a skipped withdrawal; their files are kept, and the walk passes over them until the executor restarts
+
+	wnext        int                    // the slot the withdrawal pass starts at
+	relays       map[uint32]*relayBatch // each domain's cached relay batch
+	relayRetry   map[uint32]*relayRetry // each domain's relay backoff
+	releaseRetry map[uint32]*relayRetry // each domain's release backoff after a failed build; id is zero
 
 	mu         sync.Mutex
-	alertText  string
+	alertText  [2]string // each lane's unconfirmed-send alert, indexed by lane
 	plasmaText string
 	logText    string // why sending stopped after a log write failed; empty otherwise
 }
@@ -308,7 +396,13 @@ func newSubmitter(s *Supervisor) *submitter {
 		retry:     make(map[uint32]*retryState),
 		below:     make(map[uint32]uint64),
 		warned:    make(map[string]time.Time),
-		turnWait:  make(map[uint32]uint64),
+		waitAt:    make(map[uint32]uint64),
+		following: make(map[uint32]*followWait),
+		leftAt:    make(map[uint32]uint64),
+		stalled:   make(map[uint32]string),
+
+		skipped: make(map[uint32]map[types.Hash]bool),
+		passed:  make(map[uint32]map[uint64]bool),
 
 		relays:       make(map[uint32]*relayBatch),
 		relayRetry:   make(map[uint32]*relayRetry),
@@ -330,14 +424,23 @@ func (u *submitter) run(ctx context.Context) {
 	}
 }
 
-// step checks the pending send when there is one, else picks a domain and sends its batch. It
-// stops at the next slot visit, or before recording a send, once ctx is done.
+// step checks each lane's unresolved send once, lower account height
+// first, then picks a new send for the lanes that had none at the
+// step's start. A send an earlier check in the step ended is not
+// checked. It stops at the next slot visit, or before recording a
+// send, once ctx is done.
 func (u *submitter) step(ctx context.Context) {
-	if u.pending != nil {
-		u.check()
-		return
+	busy := u.pending
+	ps := busy
+	if ps[0] != nil && ps[1] != nil && ps[1].r.Height < ps[0].r.Height {
+		ps[0], ps[1] = ps[1], ps[0]
 	}
-	u.pick(ctx)
+	for _, p := range ps {
+		if p != nil && u.pending[lane(p.r)] == p {
+			u.check(p)
+		}
+	}
+	u.pick(ctx, busy)
 }
 
 func (u *submitter) threshold() uint64 {
@@ -373,28 +476,26 @@ func (u *submitter) halt(st *workerState, domainID uint32, err error) {
 	}
 }
 
-// pick runs the batch pass and the withdrawal pass, the one that did
-// not send last first, and stops at the first send. A pass with nothing
-// ready never blocks the other.
-func (u *submitter) pick(ctx context.Context) {
+// pick sends at most one new block. The batch pass runs first when the
+// batch lane had no unresolved send at the step's start. The withdrawal
+// pass runs only when the batch pass sent nothing, the withdrawal lane
+// had no unresolved send at the step's start, and no batch waits out a
+// backoff because its build lacked plasma.
+func (u *submitter) pick(ctx context.Context, busy [2]*pendingSend) {
 	if u.stopped() {
 		return
 	}
-	if u.withdrawalTurn {
-		u.withdrawalPass(ctx)
-	} else {
+	u.plasmaHeld = false
+	if busy[laneBatch] == nil {
 		u.batchPass(ctx)
-	}
-	if u.pending == nil && ctx.Err() == nil && !u.stopped() {
-		if u.withdrawalTurn {
-			u.batchPass(ctx)
-		} else {
-			u.withdrawalPass(ctx)
+		if u.pending[laneBatch] != nil {
+			return
 		}
 	}
-	if u.pending != nil {
-		u.withdrawalTurn = u.pending.r.Method == definition.SettlementSubmitBatchMethodName
+	if busy[laneWithdrawal] != nil || u.plasmaHeld || ctx.Err() != nil || u.stopped() {
+		return
 	}
+	u.withdrawalPass(ctx)
 }
 
 // stopped reports whether sending stopped after a log write failed.
@@ -450,9 +551,10 @@ func (u *submitter) visit(ctx context.Context, i int) bool {
 		return false
 	}
 
-	// The Tip read raises the mark like any confirmed-height read, so a later read below it is
-	// a lagging node and fails the guard. No send is pending here, so the raise cannot prune a
-	// batch whose outcome is unresolved.
+	// The Tip read raises the mark like any confirmed-height read, so a
+	// later read below it is a lagging node and fails the guard. No
+	// batch send is pending here, so the raise cannot prune a batch
+	// whose outcome is unresolved.
 	n := t.NextBatchID
 	st.mu.Lock()
 	mark := raiseNext(st, n)
@@ -473,19 +575,51 @@ func (u *submitter) visit(ctx context.Context, i int) bool {
 		u.dropRetry(st, d)
 	}
 	if r := u.retry[d]; r != nil && u.now().Before(r.until) {
+		if r.plasma {
+			u.plasmaHeld = true
+		}
 		return false
 	}
 
 	if !ok || !t.HaveInput {
 		return false
 	}
-	if t.FirstInput != c.FirstInputSeq {
-		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d starts at input %d, but Settlement's next input is %d", ErrInconsistent, d, n, c.FirstInputSeq, t.FirstInput))
-		return false
-	}
 	prev := types.ZeroHash
 	if t.Prev != nil {
 		prev = t.Prev.PostStateRoot
+	}
+	// Another member's accepted batch replaced this executor's held
+	// batches, or the worker re-cut from a view that lacked it. The
+	// worker follows Settlement's batches and retracts the held ones,
+	// so the supervisor waits for it. A wait at one confirmed height
+	// is not read again.
+	if (t.FirstInput != c.FirstInputSeq || c.PreStateRoot != prev) && t.Prev != nil {
+		follow := t.Prev.ExecutorPillar != s.cfg.PillarName
+		if w := u.following[d]; !follow && w != nil && w.batch == n && w.at == t.Height {
+			follow = true
+		}
+		if !follow {
+			var err error
+			follow, err = foreignBelow(s.src.Anchors, d, n, uint64(st.maxHeld), s.cfg.PillarName)
+			if err != nil {
+				if errors.Is(err, recovery.ErrHalted) {
+					u.halt(st, d, fmt.Errorf("%w: domain %d: Settlement read for submission: %w", ErrInconsistent, d, err))
+				} else {
+					u.outage(err)
+				}
+				return false
+			}
+		}
+		if follow {
+			u.waitFollow(st, d, n, t.Height)
+			u.warnf(fmt.Sprintf("follow-%d", d), "supervisor: domain %d batch %d waits (Settlement at height %d): the held batch does not extend Settlement's batch %d, and another member's batch was accepted at or below it; waiting for the worker to follow it", d, n, t.Height, n-1)
+			return false
+		}
+	}
+	delete(u.following, d)
+	if t.FirstInput != c.FirstInputSeq {
+		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d starts at input %d, but Settlement's next input is %d", ErrInconsistent, d, n, c.FirstInputSeq, t.FirstInput))
+		return false
 	}
 	if c.PreStateRoot != prev {
 		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d preStateRoot %s differs from Settlement's previous postStateRoot %s", ErrInconsistent, d, n, c.PreStateRoot, prev))
@@ -501,9 +635,17 @@ func (u *submitter) visit(ctx context.Context, i int) bool {
 		return false
 	}
 
-	if w, ok := u.turnWait[d]; ok && w == t.Height {
+	// A pause, standing or turn answer read at one confirmed height
+	// cannot change, so a domain that waited at this height is not
+	// read again until the height moves. A pass that reads drops the
+	// entry first, so only a gate or turn wait in this pass records
+	// one. An ownership block or a failed read records nothing: the
+	// next pass reads again, and an ownership block sets the submit
+	// error again after the clear above.
+	if w, ok := u.waitAt[d]; ok && w == t.Height {
 		return false
 	}
+	delete(u.waitAt, d)
 	g, err := s.src.Anchors.Gates(d, s.cfg.PillarName, s.cfg.ExecutorAddress)
 	if err != nil {
 		u.outage(err)
@@ -517,6 +659,7 @@ func (u *submitter) visit(ctx context.Context, i int) bool {
 		return false
 	}
 	if why := gateBlock(g, d, s.cfg.ExecutorAddress, s.cfg.PillarName); why != "" {
+		u.waitAt[d] = g.Height
 		u.warnf(fmt.Sprintf("gate-%d", d), "supervisor: WARN: submitter: domain %d batch %d not sent (Settlement at height %d): %s; checking again", d, n, g.Height, why)
 		return false
 	}
@@ -524,11 +667,10 @@ func (u *submitter) visit(ctx context.Context, i int) bool {
 		u.warnf(fmt.Sprintf("budget-%d", d), "supervisor: domain %d WARN: confirmationDepth %d leaves no time to submit in a turn: Settlement's fallback delay is %d momenta; lower confirmationDepth well below it", d, s.cfg.ConfirmationDepth, g.FallbackDelay)
 	}
 	if why := turnBlock(g, s.cfg.PillarName); why != "" {
-		u.turnWait[d] = g.Height
+		u.waitAt[d] = g.Height
 		u.warnf(fmt.Sprintf("turn-%d", d), "supervisor: domain %d batch %d waits (Settlement at height %d): %s; checking again", d, n, g.Height, why)
 		return false
 	}
-	delete(u.turnWait, d)
 	if g.Primary != s.cfg.PillarName {
 		log.Printf("supervisor: domain %d batch %d: sending in the fallback (Settlement at height %d); the primary is %q", d, n, g.Height, g.Primary)
 	}
@@ -594,6 +736,37 @@ func (u *submitter) stall(st *workerState, d uint32, height, n, mark uint64) {
 	u.warnf(fmt.Sprintf("stall-%d", d), "supervisor: domain %d ERROR: %s", d, text)
 }
 
+// followWait is a domain's wait for the worker to follow another
+// member's accepted batch.
+type followWait struct {
+	batch, since uint64
+	at           uint64 // the height of the latest pass that waited
+	logged       bool
+}
+
+// waitFollow records that domain d's batch n waits at height for the
+// worker to follow, and sets the domain's submit error once the wait
+// has lasted the threshold.
+func (u *submitter) waitFollow(st *workerState, d uint32, n, height uint64) {
+	w := u.following[d]
+	if w == nil || w.batch != n {
+		u.following[d] = &followWait{batch: n, since: height, at: height}
+		return
+	}
+	w.at = height
+	if height < w.since+u.threshold() {
+		return
+	}
+	text := fmt.Sprintf("batch %d has waited %d momenta for the worker to follow another member's accepted batch: the held batch does not extend Settlement's batch %d; check the worker's log for a halt or a re-cut, then restart the executor", n, height-w.since, n-1)
+	st.mu.Lock()
+	st.submitError = text
+	st.mu.Unlock()
+	if !w.logged {
+		w.logged = true
+		log.Printf("supervisor: domain %d ERROR: %s", d, text)
+	}
+}
+
 // send adopts or builds the block that carries c, records it and publishes it. It reports whether
 // the pass ends.
 func (u *submitter) send(ctx context.Context, i int, t settlement.Tip, c codec.BatchCommitment, data []byte) bool {
@@ -635,7 +808,7 @@ func (u *submitter) send(ctx context.Context, i int, t settlement.Tip, c codec.B
 
 	if !adopted {
 		var err error
-		b, err = buildSend(s.src.Node, s.key, data)
+		b, err = buildSend(s.src.Node, s.key, s.cfg.NetworkName, data)
 		if err != nil {
 			if errors.Is(err, errInsufficientPlasma) {
 				u.mu.Lock()
@@ -647,7 +820,11 @@ func (u *submitter) send(ctx context.Context, i int, t settlement.Tip, c codec.B
 			}
 			// The domain waits out its batch backoff and the pass moves on, so a build
 			// that keeps failing cannot starve the other domains.
-			u.backoff(d, n)
+			rs := u.backoff(d, n)
+			rs.plasma = errors.Is(err, errInsufficientPlasma)
+			if rs.plasma {
+				u.plasmaHeld = true
+			}
 			u.next = (i + 1) % len(s.slots)
 			return false
 		}
@@ -663,6 +840,10 @@ func (u *submitter) send(ctx context.Context, i int, t settlement.Tip, c codec.B
 				u.outage(fmt.Errorf("supervisor: account frontier of %s moved from height %d to %d while building", executor, want-1, b.Height-1))
 				return true
 			}
+		}
+		if o := u.pending[laneWithdrawal]; o != nil && b.Height <= o.r.Height {
+			u.laneFrontier(b, o)
+			return true
 		}
 	}
 
@@ -688,12 +869,14 @@ func (u *submitter) send(ctx context.Context, i int, t settlement.Tip, c codec.B
 	st.mu.Unlock()
 
 	r := SendRecord{
-		DomainID: d,
-		Method:   definition.SettlementSubmitBatchMethodName,
-		BatchID:  n,
-		Height:   b.Height,
-		Hash:     b.Hash,
-		DataHash: dh,
+		DomainID:    d,
+		Method:      definition.SettlementSubmitBatchMethodName,
+		BatchID:     n,
+		Height:      b.Height,
+		Hash:        b.Hash,
+		DataHash:    dh,
+		DataHex:     hex.EncodeToString(data),
+		PreviousHex: b.PreviousHash.String(),
 	}
 	if err := u.log.Sent(r); err != nil {
 		st.mu.Lock()
@@ -716,15 +899,21 @@ func (u *submitter) send(ctx context.Context, i int, t settlement.Tip, c codec.B
 		}
 	}
 
-	u.pending = &pendingSend{slot: i, r: r}
+	u.pending[laneBatch] = &pendingSend{slot: i, r: r}
 	u.next = (i + 1) % len(s.slots)
 	return true
 }
 
-// check follows the pending send one step.
-func (u *submitter) check() {
+// laneFrontier logs that a build at b's height lands at or below the
+// other lane's unresolved send o, as a znnd node that has not seen o
+// reports.
+func (u *submitter) laneFrontier(b *nom.AccountBlock, o *pendingSend) {
+	u.warnf("lane-frontier", "supervisor: WARN: submitter: znnd node at %s reports account height %d for %s, below the unresolved send at height %d; building again", redactEndpoint(u.s.cfg.ZnndEndpoint), b.Height-1, u.s.cfg.ExecutorAddress, o.r.Height)
+}
+
+// check follows p, a lane's unresolved send, one step.
+func (u *submitter) check(p *pendingSend) {
 	s := u.s
-	p := u.pending
 	var st *workerState
 	if p.slot >= 0 {
 		st = s.slots[p.slot].st
@@ -734,7 +923,7 @@ func (u *submitter) check() {
 	var ck sendCheck
 	var err error
 	if p.unreadable == nil {
-		ck, err = resolveSend(s.src.Node, s.src.Anchors, s.cfg.ExecutorAddress, p.r)
+		ck, err = resolveSend(s.src.Node, s.src.Anchors, s.cfg.ExecutorAddress, s.cfg.PillarName, p.r)
 	} else {
 		ck = sendCheck{Fault: fmt.Errorf("%w: domain %d %s: send %s in the submission log cannot be read by this build: %w; it is recorded abandoned and not followed", ErrInconsistent, d, sendLabel(p.r), p.r.Hash, p.unreadable)}
 	}
@@ -754,10 +943,13 @@ func (u *submitter) check() {
 		u.finish(p, st, ck.Outcome, ck.Other)
 
 	case ck.Unconfirmed:
+		if ck.Pooled != nil && u.reprice(p, ck.Pooled, ck.Frontier) {
+			return
+		}
 		if ck.Age >= u.threshold() && !p.alerted {
-			text := fmt.Sprintf("send %s for domain %d %s has not been received by Settlement after %d momenta (confirmationDepth x 10 is %d); it is not replaced automatically", p.r.Hash, d, sendLabel(p.r), ck.Age, u.threshold())
+			text := fmt.Sprintf("send %s for domain %d %s has not been received by Settlement after %d momenta (confirmationDepth x 10 is %d)", p.r.Hash, d, sendLabel(p.r), ck.Age, u.threshold())
 			u.mu.Lock()
-			u.alertText = text
+			u.alertText[lane(p.r)] = text
 			u.mu.Unlock()
 			p.alerted = true
 			log.Printf("supervisor: WARN: %s", text)
@@ -766,6 +958,76 @@ func (u *submitter) check() {
 	case ck.Outcome != "":
 		u.finish(p, st, ck.Outcome, ck.Other)
 	}
+}
+
+// reprice replaces p's pooled send old with a copy that pays the fusion
+// price after the frontier momentum m. It acts only once dynamic plasma
+// is active at m, when old acknowledges a momentum below m and p was
+// not checked at m's height yet. It records the copy before publishing
+// it, as every send is, ends the other lane's send above old when the
+// publish succeeds, and reports whether it replaced p's send.
+func (u *submitter) reprice(p *pendingSend, old *nom.AccountBlock, m *nom.Momentum) bool {
+	if m.Version < nom.DynamicPlasmaMomentumVersion || m.Height <= old.MomentumAcknowledged.Height || p.pricedAt == m.Height {
+		return false
+	}
+	p.pricedAt = m.Height
+
+	r := p.r
+	d := r.DomainID
+	label := sendLabel(r)
+	b, err := repriceSend(u.s.src.Node, u.s.key, u.s.cfg.NetworkName, r, old, m)
+	if err != nil {
+		if errors.Is(err, errForeignSend) {
+			// Nothing is signed; the next frontier momentum checks again.
+			u.warnf("foreign-send", "supervisor: WARN: submitter: domain %d %s: not replacing send %s: %s", d, label, r.Hash, err.Error())
+		} else if errors.Is(err, errInsufficientPlasma) {
+			u.mu.Lock()
+			u.plasmaText = err.Error()
+			u.mu.Unlock()
+			u.warnf("plasma", "supervisor: WARN: submitter: domain %d %s: replacing send %s: %s; retrying", d, label, old.Hash, err.Error())
+		} else {
+			u.outage(err)
+		}
+		return false
+	}
+	if b == nil {
+		return false
+	}
+
+	r.Hash = b.Hash
+	if err := u.log.Sent(r); err != nil {
+		u.logFailed(err)
+		return false
+	}
+	published := true
+	if err := u.s.src.Node.PublishRawTransaction(b); err != nil {
+		// The failed publish may still have reached the pool, so the
+		// replacement is followed anyway.
+		published = false
+		log.Printf("supervisor: domain %d %s: publishing replacement %s failed: %q; following it", d, label, b.Hash, u.redactErr(err))
+	} else {
+		log.Printf("supervisor: domain %d %s: send %s at account height %d pays %d fused plasma, below the fusion price after momentum %d; replaced by %s paying %d", d, label, old.Hash, old.Height, old.FusedPlasma, m.Height, b.Hash, b.FusedPlasma)
+	}
+
+	p.r = r
+	if p.alerted {
+		p.alerted = false
+		u.mu.Lock()
+		u.alertText[lane(r)] = ""
+		u.mu.Unlock()
+	}
+	u.mu.Lock()
+	u.plasmaText = ""
+	u.mu.Unlock()
+
+	if q := u.pending[1-lane(r)]; published && q != nil && q.r.Height > old.Height && q.unreadable == nil {
+		if q.slot < 0 {
+			u.dropRemoved(q, sendCheck{Outcome: OutcomeDropped})
+		} else {
+			u.finish(q, u.s.slots[q.slot].st, OutcomeDropped, b.Hash)
+		}
+	}
+	return true
 }
 
 // abandon closes the pending send of a domain that halted before the send's outcome was known.
@@ -815,10 +1077,11 @@ func (u *submitter) logFailed(err error) {
 	log.Printf("supervisor: ERROR: submitter: %s", text)
 }
 
-// resume makes lg the submitter's log, raises each configured domain's mark to one above its
-// batchId in accepted, and makes lg's last send the pending send when it has no outcome;
-// unreadable is why that send's record cannot be read, or nil. Run calls it before any worker
-// or the submitter starts.
+// resume makes lg the submitter's log, raises each configured domain's
+// mark to one above its batchId in accepted, and makes each lane's
+// unresolved send in lg that lane's pending send; unreadable is why the
+// laneBatch record cannot be read, or nil. Run calls it before any
+// worker or the submitter starts.
 func (u *submitter) resume(lg sendLog, accepted map[uint32]uint64, unreadable error) {
 	u.mu.Lock()
 	u.log = lg
@@ -835,39 +1098,52 @@ func (u *submitter) resume(lg sendLog, accepted map[uint32]uint64, unreadable er
 		log.Printf("supervisor: domain %d: observed nextBatchId %d from the submission log", sl.w.DomainID, mark)
 	}
 
-	r, ok := lg.Last()
-	if !ok || r.Outcome != "" {
-		return
+	for _, r := range lg.Unresolved() {
+		u.restore(r, unreadable)
+	}
+}
+
+// restore makes r, a lane's unresolved record from the submission log,
+// that lane's pending send. unreadable is why a laneBatch record cannot
+// be read; a laneWithdrawal record is always readable.
+func (u *submitter) restore(r SendRecord, unreadable error) {
+	l := lane(r)
+	if l != laneBatch {
+		unreadable = nil
 	}
 	for i, sl := range u.s.slots {
 		if sl.w.DomainID != r.DomainID {
 			continue
 		}
-		if r.Method != definition.SettlementRelayMessageMethodName && r.Method != definition.SettlementReleaseWithdrawalsMethodName {
+		if l == laneBatch {
 			sl.st.mu.Lock()
 			sl.st.unresolved = &unresolvedSend{batchID: r.BatchID}
 			sl.st.mu.Unlock()
 		}
-		u.pending = &pendingSend{slot: i, r: r, unreadable: unreadable}
+		u.pending[l] = &pendingSend{slot: i, r: r, unreadable: unreadable}
 		if unreadable == nil {
 			log.Printf("supervisor: domain %d %s: following send %s at account height %d from the submission log", r.DomainID, sendLabel(r), r.Hash, r.Height)
 		}
 		return
 	}
-	u.pending = &pendingSend{slot: -1, r: r, unreadable: unreadable}
+	u.pending[l] = &pendingSend{slot: -1, r: r, unreadable: unreadable}
 	if unreadable == nil {
-		log.Printf("supervisor: WARN: submitter: domain %d is not configured; following its send %s for %s from the submission log to its outcome before sending anything", r.DomainID, r.Hash, sendLabel(r))
+		next := "another batch"
+		if l == laneWithdrawal {
+			next = "another relay or release"
+		}
+		log.Printf("supervisor: WARN: submitter: domain %d is not configured; following its send %s for %s from the submission log to its outcome before sending %s", r.DomainID, r.Hash, sendLabel(r), next)
 	}
 }
 
-// release ends the pending send and clears its alert.
+// release ends p, its lane's unresolved send, and clears its alert.
 func (u *submitter) release(p *pendingSend) {
 	if p.alerted {
 		u.mu.Lock()
-		u.alertText = ""
+		u.alertText[lane(p.r)] = ""
 		u.mu.Unlock()
 	}
-	u.pending = nil
+	u.pending[lane(p.r)] = nil
 }
 
 // backoff doubles the batch's delay, or starts it at the restart backoff's minimum, and returns
@@ -881,6 +1157,7 @@ func (u *submitter) backoff(d uint32, batchID uint64) *retryState {
 		u.retry[d] = r
 	}
 	r.until = u.now().Add(r.delay)
+	r.plasma = false
 	return r
 }
 
@@ -892,7 +1169,8 @@ func (u *submitter) dropRetry(st *workerState, d uint32) {
 	st.mu.Unlock()
 }
 
-// finish closes the pending send with outcome o. other names the block that superseded it.
+// finish closes the pending send with outcome o. other names the block
+// that superseded it, or the replacement below it that dropped it.
 func (u *submitter) finish(p *pendingSend, st *workerState, o Outcome, other types.Hash) {
 	switch p.r.Method {
 	case definition.SettlementRelayMessageMethodName:
@@ -905,20 +1183,30 @@ func (u *submitter) finish(p *pendingSend, st *workerState, o Outcome, other typ
 	r := p.r
 	d, b := r.DomainID, r.BatchID
 
+	// The worker's report of a batch it retracted after Settlement
+	// accepted it is compared with the entry. It equals the entry when
+	// the worker's re-cut saw every entry below it, and otherwise it is
+	// a re-cut report, which the comparison drops and the worker
+	// rebuilds.
 	st.mu.Lock()
 	retracted := st.unresolved != nil && st.unresolved.retracted
 	st.unresolved = nil
 	if o == OutcomeAccepted {
+		if retracted {
+			if held, ok := st.commitments[b]; ok {
+				st.owed = &held
+			} else {
+				id := b
+				st.recheck = &id
+			}
+		}
 		raiseNext(st, b+1)
 	}
 	st.mu.Unlock()
 
-	if retracted {
-		if o == OutcomeAccepted {
-			u.halt(st, d, fmt.Errorf("%w: domain %d batch %d was retracted by its worker after Settlement accepted it", ErrInconsistent, d, b))
-		} else {
-			o = OutcomeSuperseded
-		}
+	if retracted && o != OutcomeAccepted && o != OutcomeSupersededByMember {
+		o = OutcomeSuperseded
+		other = types.Hash{}
 	}
 
 	r.Outcome = o
@@ -930,7 +1218,11 @@ func (u *submitter) finish(p *pendingSend, st *workerState, o Outcome, other typ
 	switch o {
 	case OutcomeAccepted:
 		u.dropRetry(st, d)
-		log.Printf("supervisor: domain %d batch %d accepted (send %s)", d, b, r.Hash)
+		if retracted {
+			log.Printf("supervisor: domain %d batch %d accepted (send %s) after its worker retracted it; the worker's report of the batch is compared with Settlement's entry", d, b, r.Hash)
+		} else {
+			log.Printf("supervisor: domain %d batch %d accepted (send %s)", d, b, r.Hash)
+		}
 
 	case OutcomeRejected:
 		rs := u.backoff(d, b)
@@ -950,9 +1242,16 @@ func (u *submitter) finish(p *pendingSend, st *workerState, o Outcome, other typ
 		}
 
 	case OutcomeDropped:
+		if other != (types.Hash{}) {
+			log.Printf("supervisor: domain %d batch %d: send %s at account height %d was dropped by the replacement %s below it; rebuilding", d, b, r.Hash, r.Height, other)
+			break
+		}
 		rs := u.backoff(d, b)
 		rs.dropped = r.Height
 		log.Printf("supervisor: domain %d batch %d: send %s at account height %d is unknown to the node; rebuilding in %s", d, b, r.Hash, r.Height, rs.delay)
+
+	case OutcomeSupersededByMember:
+		log.Printf("supervisor: domain %d batch %d: send %s superseded: Settlement accepted another member's batch %d", d, b, r.Hash, b)
 
 	case OutcomeSuperseded:
 		u.backoff(d, b).dropped = 0

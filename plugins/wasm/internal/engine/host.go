@@ -22,7 +22,9 @@ type HostContext struct {
 	ContractID types.Hash
 	witnessed  map[domain.Path]struct{} // set by Run; callers leave it nil
 
-	maxReturnData uint32 // set by Run from its Engine; callers leave it zero
+	// MaxReturnData is the input's max_return_data, the longest
+	// revert data env.abort may pass.
+	MaxReturnData uint32
 }
 
 type hostContextKey struct{}
@@ -160,7 +162,11 @@ func storageRead(ctx context.Context, mod api.Module, stack []uint64) {
 	hc := hostContext(ctx)
 	path := keys.Derive(hc.ContractID, key)
 	chargeWitness(ctx, mod, hc, path)
-	value, present, err := hc.State.Read(path)
+	// The lookup witnesses the key with its length and hash, and the Read
+	// after the value charge witnesses its value, so a storage_read that
+	// cannot pay the value charge leaves the key in its length-and-hash
+	// form.
+	l, present, err := hc.State.Len(path)
 	if err != nil {
 		panic(&internalFault{err})
 	}
@@ -169,8 +175,11 @@ func storageRead(ctx context.Context, mod api.Module, stack []uint64) {
 		return
 	}
 
-	l := len(value)
 	chargeGas(ctx, mod, module.HostCost(module.HostStorageRead, l)-module.HostCost(module.HostStorageRead, 0))
+	value, _, err := hc.State.Read(path)
+	if err != nil {
+		panic(&internalFault{err})
+	}
 
 	if uint64(outLen) < uint64(l) {
 		stack[0] = api.EncodeI64(-2)
@@ -185,17 +194,19 @@ func storageRead(ctx context.Context, mod api.Module, stack []uint64) {
 	stack[0] = api.EncodeI64(int64(l))
 }
 
-// abortFn implements env.abort(code, data_ptr, data_len); it never returns. The charge comes
-// first, so an unaffordable data_len is OUT_OF_GAS before the size check or any memory read.
-// A data_len above the Engine's max_return_data raises the too-large abort without touching memory; a
-// data_len of 0 never reads memory, so any data_ptr is accepted with it.
+// abortFn implements env.abort(code, data_ptr, data_len); it never
+// returns. The charge comes first, so an unaffordable data_len is
+// OUT_OF_GAS before the size check or any memory read. A data_len
+// above the input's max_return_data raises the too-large abort
+// without touching memory; a data_len of 0 never reads memory, so any
+// data_ptr is accepted with it.
 func abortFn(ctx context.Context, mod api.Module, stack []uint64) {
 	code := api.DecodeI32(stack[0])
 	dataPtr := api.DecodeU32(stack[1])
 	dataLen := api.DecodeU32(stack[2])
 
 	chargeGas(ctx, mod, module.HostCostU32(module.HostAbort, dataLen))
-	if dataLen > hostContext(ctx).maxReturnData {
+	if dataLen > hostContext(ctx).MaxReturnData {
 		panic(&abortError{tooLarge: true})
 	}
 	if dataLen == 0 {

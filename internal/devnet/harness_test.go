@@ -42,27 +42,43 @@ const (
 	confirmationDepth  = 3
 	domainID           = uint32(1)
 	pillarName         = "dev1"
+	pillar2Name        = "dev2"
 	libp2pHeight       = uint64(10) // go-zenon's docker/devnet/genesis.json enforces offchain-execution at height 0 and switches to libp2p here; a block published before the switch can be lost
 	momentum           = 10 * time.Second
 	poll               = 500 * time.Millisecond
 	depositAmount      = 100  // ZNN base units per deposit
 	maxBatchWithdrawal = 1000 // ZNN base units
 	inputGas           = uint64(5000)
-	withdrawalDelay    = uint64(30) // go-zenon's devnet WithdrawalDelayMin (vm/constants/embedded_devnet.go); domain 1 registers with it
+	payloadPrice       = 1                 // ZNN base units per payload byte of a chunked input, the Core floor
+	statePrice         = 1                 // ZNN base units per byte of purchased contract state, the Core floor
+	contractGas        = uint64(1_000_000) // the L2 gas of the contract's deploy and call
+	quotaBytes         = uint64(1024)      // the state bytes bought for the contract
+	withdrawalDelay    = uint64(30)        // go-zenon's devnet WithdrawalDelayMin (vm/constants/embedded_devnet.go); domain 1 registers with it
 
-	// Seeds of dev address indexes 1 and 3 (paths m/44'/73404'/1' and /3' of the devnet mnemonic
-	// in go-zenon's docker/devnet/README.md). Both are public and for the devnet only.
-	adminSeed    = "de28dac8ecd697dfbc195076f6d4d7a4ec49adf8936f6444b44d446c2d725d81"
-	executorSeed = "bd2b1f4b42334f923064f466ed5590379498585b2dd4e42152db0e5ddbe2023e"
+	// Seeds of dev address indexes 0, 1, 3, 4 and 8 (paths
+	// m/44'/73404'/<i>' of the devnet mnemonic in go-zenon's
+	// docker/devnet/README.md). All are public and for the devnet
+	// only. Index 0 is pillar dev1's block-producing address; the
+	// dev1 node also sends its embedded-contract Update blocks from
+	// it. Index 4 is pillar dev2's block-producing address, and the
+	// dev2 node sends its Update blocks from it once it has plasma.
+	producerSeed  = "f58cb2e1add0382c2004fa8e04895a65a3c755553e60187d697c2e5ab9df67ea"
+	adminSeed     = "de28dac8ecd697dfbc195076f6d4d7a4ec49adf8936f6444b44d446c2d725d81"
+	executorSeed  = "bd2b1f4b42334f923064f466ed5590379498585b2dd4e42152db0e5ddbe2023e"
+	producer2Seed = "d76eace343fc76eb0d925675a30746aafaf37a03cb61a6634af6535d7596997c"
+	executor2Seed = "b0bb62956fc33531f4e7feba271c3836de9dc4e77c8a9446eb20370d2634101b"
 )
 
 var (
-	adminAddress    = types.ParseAddressPanic("z1qq6eg8n43g032hanpsfp02qcdmv7zfj3y2lt5d")
-	executorAddress = types.ParseAddressPanic("z1qp3yph55qgresyytz83anynr2f4z39x2z3ej3e")
-	stfSpecHash     = types.HexToHashPanic("0000000000000000000000000000000000000000000000000000000000000001")
-	depositTarget   = types.Hash{0x07}                                              // no contract lives there, so the domain refunds every deposit
-	callTarget      = types.Hash{0x08}                                              // a hash with no contract, the target of the CallL2
-	fuseAmount      = new(big.Int).Mul(big.NewInt(10_000), big.NewInt(100_000_000)) // 10,000 QSR
+	producerAddress  = types.ParseAddressPanic("z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq")
+	adminAddress     = types.ParseAddressPanic("z1qq6eg8n43g032hanpsfp02qcdmv7zfj3y2lt5d")
+	executorAddress  = types.ParseAddressPanic("z1qp3yph55qgresyytz83anynr2f4z39x2z3ej3e")
+	producer2Address = types.ParseAddressPanic("z1qz9zr5c7a0p8qljvrwt2cy5j99w98c5myrn2un")
+	executor2Address = types.ParseAddressPanic("z1qpeet8dcjg0m6x6m3tg437wnc42aa2nez2fzth")
+	stfSpecHash      = types.HexToHashPanic("0000000000000000000000000000000000000000000000000000000000000001")
+	depositTarget    = types.Hash{0x07}                                              // no contract lives there, so the domain refunds every deposit
+	callTarget       = types.Hash{0x08}                                              // a hash with no contract, the target of the CallL2
+	fuseAmount       = new(big.Int).Mul(big.NewInt(10_000), big.NewInt(100_000_000)) // 10,000 QSR
 )
 
 // devnet drives the live devnet from the test goroutine only.
@@ -72,7 +88,7 @@ type devnet struct {
 	r     *settlement.Reader
 	admin *wallet.KeyPair
 	dir   string         // the artifact directory; removed when the test passes
-	exec  *executor      // the running executor, checked on every poll; nil when none runs
+	execs []*executor    // the running executors, checked on every poll
 	gws   []*gatewayProc // the running gateways, checked on every poll
 }
 
@@ -84,11 +100,15 @@ func newDevnet(t *testing.T) *devnet {
 	}
 	admin := keyPair(t, adminSeed, adminAddress)
 	keyPair(t, executorSeed, executorAddress)
+	keyPair(t, executor2Seed, executor2Address)
 	if types.NetworkAdmin != adminAddress {
 		t.Fatalf("types.NetworkAdmin is %s, not the devnet admin %s: the go-zenon checkout lacks the devnet build (common/types/address_devnet.go)", types.NetworkAdmin, adminAddress)
 	}
 	if constants.WithdrawalDelayMin != withdrawalDelay {
 		t.Fatalf("constants.WithdrawalDelayMin is %d, not the devnet's %d: the go-zenon checkout lacks the devnet withdrawal delay (vm/constants/embedded_devnet.go)", constants.WithdrawalDelayMin, withdrawalDelay)
+	}
+	if constants.FeeEpochMomentums != 60 || constants.FallbackDelayMax != 15 {
+		t.Fatalf("the go-zenon checkout lacks the devnet fee epoch and fallback bounds (vm/constants/embedded_devnet.go): fee epoch %d momenta, maximum fallback delay %d", constants.FeeEpochMomentums, constants.FallbackDelayMax)
 	}
 
 	c := znnd.NewClient(endpoint)
@@ -152,8 +172,8 @@ func (d *devnet) waitFor(what string, timeout time.Duration, cond func() (done b
 	var last string
 	var lastErr error
 	for {
-		if d.exec != nil {
-			d.exec.alive()
+		for _, e := range d.execs {
+			e.alive()
 		}
 		for _, g := range d.gws {
 			g.alive()
@@ -201,9 +221,25 @@ func (d *devnet) waitHeight(h uint64) {
 	})
 }
 
+// l1Send is one user send of publishChain.
+type l1Send struct {
+	to     types.Address
+	zts    types.ZenonTokenStandard
+	amount *big.Int
+	data   []byte
+}
+
 // send signs and publishes a user send from kp, built as the supervisor builds its sends, and
 // returns once a momentum holds it.
 func (d *devnet) send(kp *wallet.KeyPair, to types.Address, zts types.ZenonTokenStandard, amount *big.Int, data []byte) types.Hash {
+	d.t.Helper()
+	return d.publishChain(kp, []l1Send{{to, zts, amount, data}})[0]
+}
+
+// publishChain signs sends as consecutive blocks of kp's account chain
+// from one frontier read, publishes them in order, and returns their
+// hashes once a momentum holds each.
+func (d *devnet) publishChain(kp *wallet.KeyPair, sends []l1Send) []types.Hash {
 	d.t.Helper()
 	prev, err := d.c.FrontierAccountBlock(kp.Address)
 	if err != nil {
@@ -213,7 +249,30 @@ func (d *devnet) send(kp *wallet.KeyPair, to types.Address, zts types.ZenonToken
 	if err != nil {
 		d.t.Fatalf("frontier momentum: %v", err)
 	}
-	req, err := d.c.RequiredPlasma(kp.Address, to, data)
+	var hashes []types.Hash
+	for _, s := range sends {
+		b := d.signSend(kp, prev, m, s)
+		if err := d.c.PublishRawTransaction(b); err != nil {
+			d.t.Fatalf("publish send %s from %s: %v", b.Hash, kp.Address, err)
+		}
+		prev = b
+		hashes = append(hashes, b.Hash)
+	}
+	for _, h := range hashes {
+		d.waitFor(fmt.Sprintf("send %s in a momentum", h), momenta(3), func() (bool, string, error) {
+			s, err := d.c.SendStatus(h)
+			return err == nil && s.Block != nil, "send not in a momentum", err
+		})
+	}
+	return hashes
+}
+
+// signSend returns the signed block of send s from kp's account chain
+// after prev (nil for an empty chain), acknowledging momentum m. It
+// fails the test when kp lacks the plasma.
+func (d *devnet) signSend(kp *wallet.KeyPair, prev *nom.AccountBlock, m *nom.Momentum, s l1Send) *nom.AccountBlock {
+	d.t.Helper()
+	req, err := d.c.RequiredPlasma(kp.Address, s.to, s.data)
 	if err != nil {
 		d.t.Fatalf("required plasma for %s: %v", kp.Address, err)
 	}
@@ -239,10 +298,10 @@ func (d *devnet) send(kp *wallet.KeyPair, to types.Address, zts types.ZenonToken
 		PreviousHash:         types.ZeroHash,
 		MomentumAcknowledged: m.Identifier(),
 		Address:              kp.Address,
-		ToAddress:            to,
-		TokenStandard:        zts,
-		Amount:               amount,
-		Data:                 data,
+		ToAddress:            s.to,
+		TokenStandard:        s.zts,
+		Amount:               s.amount,
+		Data:                 s.data,
 		FusedPlasma:          fused,
 	}
 	if prev != nil {
@@ -252,14 +311,62 @@ func (d *devnet) send(kp *wallet.KeyPair, to types.Address, zts types.ZenonToken
 	b.Hash = b.ComputeHash()
 	b.PublicKey = kp.Public
 	b.Signature = kp.Sign(b.Hash.Bytes())
-	if err := d.c.PublishRawTransaction(b); err != nil {
-		d.t.Fatalf("publish send %s from %s: %v", b.Hash, kp.Address, err)
+	return b
+}
+
+// producerSend publishes one zero-value send from a pillar's
+// block-producing address and returns its hash once a momentum
+// holds it. The pillar's node also publishes Update blocks from
+// that address, so a send whose account height an Update takes is
+// signed again on the new frontier, at most three times. A failed
+// attempt waits for the next momentum before the next one.
+func (d *devnet) producerSend(kp *wallet.KeyPair, to types.Address, data []byte) types.Hash {
+	d.t.Helper()
+	const attempts = 3
+	var causes []string
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			d.waitHeight(d.height() + 1)
+		}
+		prev, err := d.c.FrontierAccountBlock(kp.Address)
+		if err != nil {
+			d.t.Fatalf("frontier account block of %s: %v", kp.Address, err)
+		}
+		m, err := d.c.FrontierMomentum()
+		if err != nil {
+			d.t.Fatalf("frontier momentum: %v", err)
+		}
+		b := d.signSend(kp, prev, m, l1Send{to, types.ZeroTokenStandard, big.NewInt(0), data})
+		if err := d.c.PublishRawTransaction(b); err != nil {
+			causes = append(causes, fmt.Sprintf("publish: %v", err))
+			continue
+		}
+		var lost types.Hash
+		d.waitFor(fmt.Sprintf("send %s in a momentum or its height taken", b.Hash), momenta(3), func() (bool, string, error) {
+			s, err := d.c.SendStatus(b.Hash)
+			if err != nil {
+				return false, "", err
+			}
+			if s.Block != nil {
+				return true, "", nil
+			}
+			at, err := d.c.AccountBlockAtHeight(kp.Address, b.Height)
+			if err != nil {
+				return false, "", err
+			}
+			if at != nil && at.Hash != b.Hash {
+				lost = at.Hash
+				return true, "", nil
+			}
+			return false, "send not in a momentum", nil
+		})
+		if lost == (types.Hash{}) {
+			return b.Hash
+		}
+		causes = append(causes, fmt.Sprintf("height %d taken by %s", b.Height, lost))
 	}
-	d.waitFor(fmt.Sprintf("send %s in a momentum", b.Hash), momenta(3), func() (bool, string, error) {
-		s, err := d.c.SendStatus(b.Hash)
-		return err == nil && s.Block != nil, "send not in a momentum", err
-	})
-	return b.Hash
+	d.t.Fatalf("send from %s failed %d attempts: %s", kp.Address, attempts, strings.Join(causes, "; "))
+	return types.Hash{}
 }
 
 // received waits for the receive of the send hash and returns the receiving momentum's height.
@@ -295,8 +402,15 @@ func (d *devnet) view(minHeight uint64, what string, cond func(v *settlement.Vie
 	if f := d.height(); minHeight+confirmationDepth > f {
 		n = minHeight + confirmationDepth - f + 3
 	}
+	return d.viewWithin(momenta(n), minHeight, what, cond)
+}
+
+// viewWithin is view with an explicit timeout, for conditions that
+// wait on the executor as well as on the chain.
+func (d *devnet) viewWithin(timeout time.Duration, minHeight uint64, what string, cond func(v *settlement.View) (done bool, last string, err error)) *settlement.View {
+	d.t.Helper()
 	var out *settlement.View
-	d.waitFor(what, momenta(n), func() (bool, string, error) {
+	d.waitFor(what, timeout, func() (bool, string, error) {
 		h, err := d.r.ConfirmedHeight(confirmationDepth)
 		if err != nil {
 			return false, "", err
@@ -323,23 +437,24 @@ func domainParams(status uint8) []any {
 		domainID,
 		definition.DomainClassExecution,
 		definition.RuntimeKindWASM,
-		stfSpecHash,
+		types.ZeroHash, // genesisStateRoot: the WASM plugin's empty-state root
+		codec.Phase1RuntimeConfig().Encode(),
 		definition.InputSourceL1Native,
 		definition.ExecProfileAttestation,
 		definition.ForeignProfileNone,
 		[]byte{},
 		[]byte{},
-		uint8(1),
 		definition.ProposerPolicySingle,
 		definition.FinalityModelDelay,
 		status,
 		constants.WithdrawalDelayMin,
-		constants.WithdrawalDelayMin,
+		max(constants.MinRuntimeUpgradeDelay, constants.WithdrawalDelayMin),
 	}
 }
 
-// setup waits for the libp2p switch, then registers domain 1, the executor and the asset
-// as the network admin, and fuses plasma to the executor address.
+// setup waits for the libp2p switch, registers domain 1 and its asset as the network admin,
+// registers the executor from pillar dev1's block-producing address, and fuses plasma to the
+// executor address.
 func (d *devnet) setup() {
 	d.t.Helper()
 	d.t.Logf("waiting for momentum %d, after the libp2p switch", libp2pHeight+1)
@@ -359,32 +474,35 @@ func (d *devnet) setup() {
 
 	d.settlementCall(definition.SettlementRegisterDomainMethodName, domainParams(definition.DomainStatusActive)...)
 
-	assetID := definition.AssetIdFromZTS(types.ZnnTokenStandard)
-	registerExecutor := func() uint64 {
-		return d.settlementCall(definition.SettlementRegisterExecutorMethodName, pillarName, executorAddress)
+	producer := keyPair(d.t, producerSeed, producerAddress)
+	reg, err := definition.ABISettlement.PackMethod(definition.SettlementRegisterExecutorMethodName, executorAddress)
+	if err != nil {
+		d.t.Fatalf("pack %s: %v", definition.SettlementRegisterExecutorMethodName, err)
 	}
+	d.received(d.send(producer, types.SettlementContract, types.ZeroTokenStandard, big.NewInt(0), reg))
+
+	assetID := definition.AssetIdFromZTS(types.ZnnTokenStandard)
 	setDAModes := func() uint64 {
 		return d.settlementCall(definition.SettlementSetApprovedDAModesMethodName, domainID, []byte{definition.DAModeBestEffort})
 	}
 	setAsset := func() uint64 {
 		return d.settlementCall(definition.SettlementSetAssetConfigMethodName, domainID, assetID, big.NewInt(maxBatchWithdrawal))
 	}
-	rExec := registerExecutor()
+	setPeriphery := func() uint64 {
+		return d.settlementCall(definition.SettlementSetPeripheryConfigMethodName, big.NewInt(payloadPrice), big.NewInt(statePrice), constants.FallbackDelayMax)
+	}
 	rDA := setDAModes()
 	rAsset := setAsset()
+	rPeriphery := setPeriphery()
 
-	fuse, err := definition.ABIPlasma.PackMethod(definition.FuseMethodName, executorAddress)
-	if err != nil {
-		d.t.Fatalf("pack %s: %v", definition.FuseMethodName, err)
-	}
-	d.received(d.send(d.admin, types.PlasmaContract, types.QsrTokenStandard, fuseAmount, fuse))
+	d.fuse(executorAddress)
 
 	d.waitHeight(rDA + constants.MinSoftDelay + 1)
 	setDAModes()
 	d.waitHeight(rAsset + constants.MinSoftDelay + 1)
 	setAsset()
-	d.waitHeight(rExec + constants.MinAdministratorDelay + 1)
-	rLast := registerExecutor()
+	d.waitHeight(rPeriphery + constants.MinSoftDelay + 1)
+	rLast := setPeriphery()
 
 	d.view(rLast, "setup state", func(v *settlement.View) (bool, string, error) {
 		rec, domainOK, err := v.DomainRecord(domainID)
@@ -392,6 +510,10 @@ func (d *devnet) setup() {
 			return false, "", err
 		}
 		asset, assetOK, err := v.AssetConfig(domainID, assetID)
+		if err != nil {
+			return false, "", err
+		}
+		periphery, peripheryOK, err := v.PeripheryConfig()
 		if err != nil {
 			return false, "", err
 		}
@@ -407,24 +529,46 @@ func (d *devnet) setup() {
 		if err != nil {
 			return false, "", err
 		}
-		last := fmt.Sprintf("domain present %v; asset config present %v; executor-set member present %v; pillar active %v; executor plasma %d",
-			domainOK, assetOK, memberOK, active, req.AvailablePlasma)
+		last := fmt.Sprintf("domain present %v; asset config present %v; periphery present %v; executor-set member present %v; pillar active %v; executor plasma %d; fallback delay %d",
+			domainOK, assetOK, peripheryOK, memberOK, active, req.AvailablePlasma, periphery.FallbackDelay)
 		done := domainOK && rec.Status == definition.DomainStatusActive &&
 			assetOK && asset.MaxBatchWithdrawal != nil && asset.MaxBatchWithdrawal.Cmp(big.NewInt(maxBatchWithdrawal)) == 0 &&
+			peripheryOK && periphery.ZnnPerByteOfPayload != nil && periphery.ZnnPerByteOfPayload.Cmp(big.NewInt(payloadPrice)) == 0 &&
+			periphery.ZnnPerByteOfState != nil && periphery.ZnnPerByteOfState.Cmp(big.NewInt(statePrice)) == 0 &&
+			periphery.FallbackDelay == constants.FallbackDelayMax &&
 			memberOK && member.ExecutorAddress == executorAddress && member.Status == definition.ExecutorStatusActive &&
 			active && req.AvailablePlasma > 0
 		return done, last, nil
 	})
 }
 
-// deposit sends one deposit into domain 1 and waits until its input counter is count.
-func (d *devnet) deposit(count uint64) uint64 {
+// fuse sends the admin's Fuse of fuseAmount QSR to the address and
+// waits for its receive.
+func (d *devnet) fuse(to types.Address) {
+	d.t.Helper()
+	data, err := definition.ABIPlasma.PackMethod(definition.FuseMethodName, to)
+	if err != nil {
+		d.t.Fatalf("pack %s: %v", definition.FuseMethodName, err)
+	}
+	d.received(d.send(d.admin, types.PlasmaContract, types.QsrTokenStandard, fuseAmount, data))
+}
+
+// sendDeposit sends one deposit into domain 1 and returns the send
+// hash without waiting.
+func (d *devnet) sendDeposit() types.Hash {
 	d.t.Helper()
 	data, err := definition.ABISettlement.PackMethod(definition.SettlementDepositMethodName, domainID, depositTarget, inputGas)
 	if err != nil {
 		d.t.Fatalf("pack %s: %v", definition.SettlementDepositMethodName, err)
 	}
-	h := d.received(d.send(d.admin, types.SettlementContract, types.ZnnTokenStandard, big.NewInt(depositAmount), data))
+	return d.send(d.admin, types.SettlementContract, types.ZnnTokenStandard, big.NewInt(depositAmount), data)
+}
+
+// deposit sends one deposit into domain 1 and waits until its input
+// counter is count.
+func (d *devnet) deposit(count uint64) uint64 {
+	d.t.Helper()
+	h := d.received(d.sendDeposit())
 	d.view(h, fmt.Sprintf("input counter %d", count), func(v *settlement.View) (bool, string, error) {
 		n, err := v.DomainInputCounter(domainID)
 		return err == nil && n == count, fmt.Sprintf("input counter %d", n), err
@@ -432,11 +576,11 @@ func (d *devnet) deposit(count uint64) uint64 {
 	return h
 }
 
-// callL2 sends a zero-deposit CallL2 into domain 1, waits until its
-// input counter is count and returns the send hash.
-func (d *devnet) callL2(count uint64) types.Hash {
+// callL2 sends a zero-deposit CallL2 of gas to target into domain 1,
+// waits until its input counter is count and returns the send hash.
+func (d *devnet) callL2(count uint64, target types.Hash, gas uint64) types.Hash {
 	d.t.Helper()
-	data, err := definition.ABISettlement.PackMethod(definition.SettlementCallL2MethodName, domainID, callTarget, inputGas, []byte{})
+	data, err := definition.ABISettlement.PackMethod(definition.SettlementCallL2MethodName, domainID, target, gas, []byte{})
 	if err != nil {
 		d.t.Fatalf("pack %s: %v", definition.SettlementCallL2MethodName, err)
 	}
@@ -449,24 +593,47 @@ func (d *devnet) callL2(count uint64) types.Hash {
 	return send
 }
 
-// setDomainPause sets or clears domain 1's submit pause.
+// setDomainPause sets or clears domain 1's submit pause. A set waits until the pause is in
+// force at the confirmed height; a lift waits until the flag is clear, which Settlement does
+// only for a pause still in force.
 func (d *devnet) setDomainPause(active bool) uint64 {
 	d.t.Helper()
 	h := d.settlementCall(definition.SettlementPauseMethodName, domainID, false, definition.PauseScopeSubmit, active)
 	d.view(h, fmt.Sprintf("submit pause %v", active), func(v *settlement.View) (bool, string, error) {
 		p, err := v.DomainPauseState(domainID)
-		return err == nil && p.SubmitPaused == active, fmt.Sprintf("submit paused %v", p.SubmitPaused), err
+		if active {
+			return err == nil && p.InForce(definition.PauseScopeSubmit, v.Height), fmt.Sprintf("submit pause in force: %v", p.InForce(definition.PauseScopeSubmit, v.Height)), err
+		}
+		return err == nil && !p.SubmitPaused, fmt.Sprintf("submit paused flag %v", p.SubmitPaused), err
 	})
 	return h
 }
 
-// setRelayPause sets or clears domain 1's relay pause.
+// setGlobalPause sets or clears the global submit pause, waiting as
+// setDomainPause does, and returns the receive height.
+func (d *devnet) setGlobalPause(active bool) uint64 {
+	d.t.Helper()
+	h := d.settlementCall(definition.SettlementPauseMethodName, domainID, true, definition.PauseScopeSubmit, active)
+	d.view(h, fmt.Sprintf("global submit pause %v", active), func(v *settlement.View) (bool, string, error) {
+		p, err := v.GlobalPauseState()
+		if active {
+			return err == nil && p.InForce(definition.PauseScopeSubmit, v.Height), fmt.Sprintf("global submit pause in force: %v", p.InForce(definition.PauseScopeSubmit, v.Height)), err
+		}
+		return err == nil && !p.SubmitPaused, fmt.Sprintf("global submit paused flag %v", p.SubmitPaused), err
+	})
+	return h
+}
+
+// setRelayPause sets or clears domain 1's relay pause, waiting as setDomainPause does.
 func (d *devnet) setRelayPause(active bool) {
 	d.t.Helper()
 	h := d.settlementCall(definition.SettlementPauseMethodName, domainID, false, definition.PauseScopeRelay, active)
 	d.view(h, fmt.Sprintf("relay pause %v", active), func(v *settlement.View) (bool, string, error) {
 		p, err := v.DomainPauseState(domainID)
-		return err == nil && p.RelayPaused == active, fmt.Sprintf("relay paused %v", p.RelayPaused), err
+		if active {
+			return err == nil && p.InForce(definition.PauseScopeRelay, v.Height), fmt.Sprintf("relay pause in force: %v", p.InForce(definition.PauseScopeRelay, v.Height)), err
+		}
+		return err == nil && !p.RelayPaused, fmt.Sprintf("relay paused flag %v", p.RelayPaused), err
 	})
 }
 
@@ -488,17 +655,7 @@ func (d *devnet) setDomainStatus(status uint8) uint64 {
 // the commitment in the account block of r. It returns the view that holds the entry.
 func (d *devnet) checkAccepted(batchID uint64, r supervisor.SendRecord) *settlement.View {
 	d.t.Helper()
-	v := d.view(0, fmt.Sprintf("batch %d accepted", batchID), func(v *settlement.View) (bool, string, error) {
-		cur, err := v.InputSequenceCursor(domainID)
-		if err != nil {
-			return false, "", err
-		}
-		return cur.NextBatchId > batchID, fmt.Sprintf("next batch id %d", cur.NextBatchId), nil
-	})
-	entry, ok, err := v.BatchEntry(domainID, batchID)
-	if err != nil || !ok {
-		d.t.Fatalf("batch entry %d of domain %d: present %v, error %v", batchID, domainID, ok, err)
-	}
+	v, entry := d.acceptedEntry(batchID)
 	b, err := d.c.AccountBlockAtHeight(executorAddress, r.Height)
 	if err != nil || b == nil {
 		d.t.Fatalf("account block of %s at height %d: %v, error %v", executorAddress, r.Height, b, err)
@@ -523,13 +680,38 @@ func (d *devnet) checkAccepted(batchID uint64, r supervisor.SendRecord) *settlem
 	return v
 }
 
+// acceptedEntry waits until Settlement has accepted batch batchID and
+// returns the view that holds its entry, and the entry.
+func (d *devnet) acceptedEntry(batchID uint64) (*settlement.View, *definition.BatchEntry) {
+	d.t.Helper()
+	v := d.view(0, fmt.Sprintf("batch %d accepted", batchID), func(v *settlement.View) (bool, string, error) {
+		cur, err := v.InputSequenceCursor(domainID)
+		if err != nil {
+			return false, "", err
+		}
+		return cur.NextBatchId > batchID, fmt.Sprintf("next batch id %d", cur.NextBatchId), nil
+	})
+	entry, ok, err := v.BatchEntry(domainID, batchID)
+	if err != nil || !ok {
+		d.t.Fatalf("batch entry %d of domain %d: present %v, error %v", batchID, domainID, ok, err)
+	}
+	return v, entry
+}
+
 // executorHeight returns the height of the executor address's frontier account block: 1, its
 // genesis block, before any send.
 func (d *devnet) executorHeight() uint64 {
 	d.t.Helper()
-	b, err := d.c.FrontierAccountBlock(executorAddress)
+	return d.accountHeight(executorAddress)
+}
+
+// accountHeight returns the height of the address's frontier account
+// block.
+func (d *devnet) accountHeight(address types.Address) uint64 {
+	d.t.Helper()
+	b, err := d.c.FrontierAccountBlock(address)
 	if err != nil || b == nil {
-		d.t.Fatalf("frontier account block of %s: %v, error %v", executorAddress, b, err)
+		d.t.Fatalf("frontier account block of %s: %v, error %v", address, b, err)
 	}
 	return b.Height
 }
@@ -546,11 +728,12 @@ type executor struct {
 }
 
 // buildBinaries builds the executor, the wasm worker and the gateway
-// without build tags, as a deployment does.
+// with the devnet tag, as a devnet deployment does, so that they read
+// the devnet node's constants.
 func buildBinaries(t *testing.T, dir string) (executorBin, workerBin, gatewayBin string) {
 	t.Helper()
 	bin := filepath.Join(dir, "bin") + string(filepath.Separator)
-	cmd := exec.Command("go", "build", "-o", bin, "github.com/Zeno-L2/zeno-executor/cmd/executor", "github.com/Zeno-L2/zeno-executor/cmd/worker-wasm", "github.com/Zeno-L2/zeno-executor/cmd/gateway")
+	cmd := exec.Command("go", "build", "-tags", "devnet", "-o", bin, "github.com/Zeno-L2/zeno-executor/cmd/executor", "github.com/Zeno-L2/zeno-executor/cmd/worker-wasm", "github.com/Zeno-L2/zeno-executor/cmd/gateway")
 	cmd.Env = append(os.Environ(), "GOFLAGS=")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build the executor, worker and gateway: %v\n%s", err, out)
@@ -558,23 +741,26 @@ func buildBinaries(t *testing.T, dir string) (executorBin, workerBin, gatewayBin
 	return filepath.Join(bin, "executor"), filepath.Join(bin, "worker-wasm"), filepath.Join(bin, "gateway")
 }
 
-// writeConfig writes the executor's key and configuration under dir.
-func writeConfig(t *testing.T, dir, workerBin string) (configPath, storagePath string) {
+// writeConfig writes the key and configuration of the executor at
+// address, a member of pillar, under dir.
+func writeConfig(t *testing.T, dir, workerBin, seed string, address types.Address, pillar string) (configPath, storagePath string) {
 	t.Helper()
 	keyPath := filepath.Join(dir, "executor.key")
-	if err := os.WriteFile(keyPath, []byte(executorSeed+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(keyPath, []byte(seed+"\n"), 0o600); err != nil {
 		t.Fatalf("write the key: %v", err)
 	}
 	storagePath = filepath.Join(dir, "storage")
 	cfg := map[string]any{
-		"executorAddress":     executorAddress.String(),
+		"executorAddress":     address.String(),
 		"networkName":         "devnet",
-		"pillarName":          pillarName,
+		"pillarName":          pillar,
 		"znndEndpoint":        endpoint,
 		"confirmationDepth":   confirmationDepth,
 		"storagePath":         storagePath,
 		"submissionKeySource": map[string]any{"kind": "FILE", "path": keyPath},
 		"workerBinaries":      map[string]any{"0": workerBin},
+
+		"allowUnisolatedWorkers": true,
 		"workers": []any{
 			map[string]any{
 				"domainId":    domainID,
@@ -595,7 +781,8 @@ func writeConfig(t *testing.T, dir, workerBin string) (configPath, storagePath s
 	return configPath, storagePath
 }
 
-// startExecutor starts the supervisor binary and registers it as the running executor.
+// startExecutor starts the supervisor binary and adds it to the
+// running executors.
 func (d *devnet) startExecutor(name, bin, configPath string) *executor {
 	d.t.Helper()
 	logPath := filepath.Join(d.dir, name+".log")
@@ -630,7 +817,7 @@ func (d *devnet) startExecutor(name, bin, configPath string) *executor {
 			<-e.exited
 		}
 	})
-	d.exec = e
+	d.execs = append(d.execs, e)
 	return e
 }
 
@@ -663,7 +850,12 @@ func (e *executor) stop() {
 	if e.err != nil {
 		e.t.Fatalf("executor %s exited with an error after SIGTERM: %v\n%s", e.name, e.err, e.tail(50))
 	}
-	e.d.exec = nil
+	for i, o := range e.d.execs {
+		if o == e {
+			e.d.execs = append(e.d.execs[:i], e.d.execs[i+1:]...)
+			break
+		}
+	}
 }
 
 // logHas reports whether the executor's log contains s.
@@ -675,6 +867,16 @@ func (e *executor) logHas(s string) bool {
 func logHas(path, s string) bool {
 	b, err := os.ReadFile(path)
 	return err == nil && bytes.Contains(b, []byte(s))
+}
+
+// logCount returns how many times s occurs in the file at path, 0
+// when it cannot be read.
+func logCount(path, s string) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	return bytes.Count(b, []byte(s))
 }
 
 // tail returns the last n lines of the executor's log.
@@ -695,11 +897,19 @@ func logTail(path string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// sendLog reads the executor address's submission log under storagePath. It ignores the bytes
-// after the last newline, a line still being written, and returns no records for a missing file.
+// sendLog reads the executor address's submission log under
+// storagePath.
 func sendLog(t *testing.T, storagePath string) []supervisor.SendRecord {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(storagePath, "supervisor", executorAddress.String()+".submissions.jsonl"))
+	return sendLogOf(t, storagePath, executorAddress)
+}
+
+// sendLogOf reads the submission log of the executor at address under
+// storagePath. It ignores the bytes after the last newline, a line
+// still being written, and returns no records for a missing file.
+func sendLogOf(t *testing.T, storagePath string, address types.Address) []supervisor.SendRecord {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(storagePath, "supervisor", address.String()+".submissions.jsonl"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -726,7 +936,14 @@ func sendLog(t *testing.T, storagePath string) []supervisor.SendRecord {
 // withdrawal store for domain 1 holds under storagePath.
 func withdrawalFiles(t *testing.T, storagePath string) int {
 	t.Helper()
-	dir := filepath.Join(storagePath, "supervisor", executorAddress.String()+".withdrawals", "1")
+	return withdrawalFilesOf(t, storagePath, executorAddress)
+}
+
+// withdrawalFilesOf returns how many batch files the withdrawal store
+// of the executor at address holds for domain 1 under storagePath.
+func withdrawalFilesOf(t *testing.T, storagePath string, address types.Address) int {
+	t.Helper()
+	dir := filepath.Join(storagePath, "supervisor", address.String()+".withdrawals", "1")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("read the withdrawals store: %v", err)

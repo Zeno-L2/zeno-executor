@@ -111,19 +111,22 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 	rt := runtime.New(runtime.Config{
 		DomainID:          cfg.DomainID,
 		ExecutorID:        cfg.ExecutorAddress.String(),
+		PillarName:        cfg.PillarName,
 		StoragePath:       cfg.StoragePath,
 		STFSpecHash:       cfg.STFSpecHash,
-		RuntimeConfig:     cfg.RuntimeConfig,
 		ConfirmationDepth: cfg.ConfirmationDepth,
 		MaxPendingBatches: cfg.MaxPendingBatches,
+		RollbackReorg:     cfg.RollbackReorg,
 		Momenta:           client,
 		Assignments:       client,
+		Configs:           client,
 		Caps:              client,
 		Anchors:           client,
 		Cursor:            client,
 		Retry:             retry,
 		OnCommit:          client.ReportCommitted,
 		OnRecover:         client.ReportRecovered,
+		OnProgress:        client.ReportProgress,
 	})
 	rt.Register(plugin)
 	err = rt.Run(ctx)

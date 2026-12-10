@@ -1,8 +1,9 @@
 package state
 
-// Conformance test against go-zenon's smt-v1-test-vectors.json (SMT-001…SMT-014): proves
-// this package's Store/Accessor reproduce the pinned go-zenon dependency's roots and proof
-// bytes byte-for-byte through the path-native API alone.
+// Conformance test against go-zenon's smt-v2-test-vectors.json
+// (SMT-001…SMT-022 and the CV-* vectors): proves this package's
+// Store/Accessor reproduce the pinned go-zenon dependency's roots and
+// proof bytes byte-for-byte through the path-native API alone.
 //
 // KEY DISTINCTION: vector "key" fields are already the 32-byte derived SMT path, not a raw
 // application key — they are fed to Store.Apply/Prove directly, with no hashing.
@@ -51,7 +52,7 @@ type smtStep struct {
 	IncrementalRoot string `json:"incremental_root"`
 }
 
-// vectorsFilePath locates the smt-v1-test-vectors.json shipped inside the pinned go-zenon
+// vectorsFilePath locates the smt-v2-test-vectors.json shipped inside the pinned go-zenon
 // module dependency, so this test always exercises whatever version go.mod currently points
 // at rather than a copy that could drift out of sync.
 func vectorsFilePath(t *testing.T) string {
@@ -61,7 +62,7 @@ func vectorsFilePath(t *testing.T) string {
 		t.Fatalf("locate go-zenon module dir: %v", err)
 	}
 	dir := strings.TrimSpace(string(out))
-	return filepath.Join(dir, "common", "trie", "testdata", "smt-v1-test-vectors.json")
+	return filepath.Join(dir, "common", "trie", "testdata", "smt-v2-test-vectors.json")
 }
 
 func loadVectors(t *testing.T) smtVectorFile {
@@ -119,9 +120,9 @@ func TestSMTConformanceVectors(t *testing.T) {
 	for _, vec := range vf.Vectors {
 		vec := vec
 		if vec.ExpectedRoot == "" {
-			// CV-PATH-2 (a coverage declaration over the SMT-* vectors, gated by go-zenon's
-			// own conformance suite) and CV-APPLY-2 (a diff_steps sequence, not a single
-			// resulting_state) carry no independent leaf data in this shape; skip them here.
+			// A vector with no expected_root (invalid proofs, applies_to
+			// declarations, diff_steps sequences, stateless witnesses) is
+			// go-zenon's conformance suite to run; skip it here.
 			continue
 		}
 		t.Run(vec.ID, func(t *testing.T) {

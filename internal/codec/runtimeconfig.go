@@ -2,6 +2,7 @@ package codec
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/zenon-network/go-zenon/vm/constants"
 )
@@ -34,23 +35,48 @@ type RuntimeConfig struct {
 	StorageFees           uint8
 }
 
-// Phase1RuntimeConfig is the runtimeConfig of the attested WASM test
-// domain: the WASM domain defaults with max_input_gas = 10^8, the value
-// metering_version = 1 is sized for. The Phase 1 execution and
-// serialization conformance vectors assume these bounds. Nothing
-// assigns to it; a caller that needs other bounds changes a copy.
-var Phase1RuntimeConfig = RuntimeConfig{
-	MaxCallPayload:        MaxCallPayload,
-	MaxInputGas:           100_000_000,
-	MaxReturnData:         MaxReturnData,
-	MaxExecutionResult:    32 << 10,
-	MaxStateValueSize:     MaxStateValueSize,
-	MaxEventsPerExecution: MaxEventsPerExecution,
-	MaxEventDataSize:      MaxEventDataSize,
-	MaxTopicsPerEvent:     MaxTopicsPerEvent,
-	MaxOutboxPerExecution: MaxOutboxPerExecution,
-	MaxChunkedPayload:     256 << 10,
-	StorageFees:           StorageFeesSettlementQuota,
+// Phase1RuntimeConfig returns the runtimeConfig of the attested WASM
+// test domain: the WASM domain defaults with max_input_gas = 10^8, the
+// value metering_version = 1 is sized for. The Phase 1 execution and
+// serialization conformance vectors assume these bounds. Each call
+// returns a new value, so a caller that needs other bounds changes its
+// own copy.
+func Phase1RuntimeConfig() RuntimeConfig {
+	return RuntimeConfig{
+		MaxCallPayload:        MaxCallPayload,
+		MaxInputGas:           100_000_000,
+		MaxReturnData:         MaxReturnData,
+		MaxExecutionResult:    32 << 10,
+		MaxStateValueSize:     MaxStateValueSize,
+		MaxEventsPerExecution: MaxEventsPerExecution,
+		MaxEventDataSize:      MaxEventDataSize,
+		MaxTopicsPerEvent:     MaxTopicsPerEvent,
+		MaxOutboxPerExecution: MaxOutboxPerExecution,
+		MaxChunkedPayload:     256 << 10,
+		StorageFees:           StorageFeesSettlementQuota,
+	}
+}
+
+// WidestRuntimeConfig returns the runtimeConfig whose every bound is
+// the widest DecodeRuntimeConfig accepts, so no accepted config
+// bounds a field more loosely. A worker decodes the bundles and
+// results it stored under it: each record was encoded under its own
+// input's config, and a wider bound decodes the same bytes to the
+// same values.
+func WidestRuntimeConfig() RuntimeConfig {
+	return RuntimeConfig{
+		MaxCallPayload:        constants.MaxOnChainCommitmentSize,
+		MaxInputGas:           math.MaxInt64 - 1,
+		MaxReturnData:         constants.MaxRuntimeValueCeiling,
+		MaxExecutionResult:    constants.MaxRuntimeValueCeiling,
+		MaxStateValueSize:     constants.MaxRuntimeValueCeiling,
+		MaxEventsPerExecution: math.MaxUint16,
+		MaxEventDataSize:      constants.MaxRuntimeValueCeiling,
+		MaxTopicsPerEvent:     math.MaxUint8,
+		MaxOutboxPerExecution: math.MaxUint16,
+		MaxChunkedPayload:     constants.MaxRuntimeValueCeiling,
+		StorageFees:           StorageFeesSettlementQuota,
+	}
 }
 
 // maxOutboxPerResult is the ExecutionResult outbox bound: the
@@ -142,6 +168,7 @@ func DecodeRuntimeConfig(b []byte) (RuntimeConfig, error) {
 		!constants.IsRuntimeValueInBounds(c.MaxExecutionResult) ||
 		!constants.IsRuntimeValueInBounds(c.MaxStateValueSize) ||
 		!constants.IsRuntimeValueInBounds(c.MaxEventDataSize) ||
+		!constants.IsRuntimeValueInBounds(c.MaxChunkedPayload) ||
 		(c.StorageFees != StorageFeesSettlementQuota && c.StorageFees != StorageFeesRuntime) {
 		return RuntimeConfig{}, fmt.Errorf("codec: decode runtime config: %w", ErrRuntimeConfigOutOfBounds)
 	}

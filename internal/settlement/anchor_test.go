@@ -1000,6 +1000,58 @@ func TestGates(t *testing.T) {
 			t.Fatal("fallback open with the maximum delay")
 		}
 	})
+	t.Run("a submit pause lapses MaxPauseDuration after it is set", func(t *testing.T) {
+		const set = 10
+		lapse := uint64(set + constants.MaxPauseDuration)
+		pause := definition.PauseState{SubmitPaused: true, SubmitHeight: set}
+		for name, mk := range map[string]func() *fakeGates{
+			"global": func() *fakeGates { return &fakeGates{global: pause} },
+			"domain": func() *fakeGates { return &fakeGates{domain: pause} },
+		} {
+			in, err := gates(mk(), lapse-1, 3, "p", addr, nil)
+			if err != nil || !(in.GlobalPause || in.DomainPause) {
+				t.Fatalf("%s: gates at %d = %+v, %v; want the pause in force", name, lapse-1, in, err)
+			}
+			out, err := gates(mk(), lapse, 3, "p", addr, nil)
+			if err != nil || out.GlobalPause || out.DomainPause {
+				t.Fatalf("%s: gates at %d = %+v, %v; want the pause lapsed", name, lapse, out, err)
+			}
+		}
+	})
+	t.Run("the fallback counts from the end of a submit pause", func(t *testing.T) {
+		const b, delay = 50, 20
+		run := func(height uint64, global, domain definition.PauseState) bool {
+			f := &fakeGates{
+				members:   map[string]*definition.ExecutorSetMember{"o": activeMember("o", types.Address{0x01})},
+				active:    map[string]bool{"o": true},
+				global:    global,
+				domain:    domain,
+				record:    &definition.DomainRecord{BacklogSinceHeight: b, Status: definition.DomainStatusPaused},
+				periphery: &definition.PeripheryConfig{FallbackDelay: delay},
+			}
+			g, err := gates(f, height, 3, "p", addr, []string{"o"})
+			if err != nil || g.Primary != "o" {
+				t.Fatalf("gates = %+v, %v", g, err)
+			}
+			return g.FallbackOpen
+		}
+		none := definition.PauseState{}
+		lifted := definition.PauseState{SubmitHeight: 100}
+		if run(119, none, lifted) || !run(120, none, lifted) {
+			t.Fatal("a domain submit pause lifted at 100 must close the fallback at 119 and open it at 120")
+		}
+		end := uint64(60 + constants.MaxPauseDuration)
+		lapsed := definition.PauseState{SubmitPaused: true, SubmitHeight: 60}
+		if run(end+delay-1, lapsed, none) || !run(end+delay, lapsed, none) {
+			t.Fatalf("a global submit pause lapsed at %d must close the fallback at %d and open it at %d", end, end+delay-1, end+delay)
+		}
+		if !run(b+delay, none, definition.PauseState{SubmitHeight: 40}) {
+			t.Fatal("a submit pause that ended before the backlog must leave the fallback at B+T")
+		}
+		if !run(b+delay, none, definition.PauseState{RelayHeight: 100}) {
+			t.Fatal("a relay pause must not move the fallback")
+		}
+	})
 }
 
 // TestGatesEpochBoundaryAndEligibility checks the primary at the last height of an epoch and
@@ -1145,6 +1197,103 @@ func TestGatesReadAtTheConfirmedHeight(t *testing.T) {
 	}
 }
 
+// TestGatesKeepAMemberTheNodeStopsListing checks that a member an
+// earlier read proved present stays in the member list when the node
+// stops listing it.
+func TestGatesKeepAMemberTheNodeStopsListing(t *testing.T) {
+	addr := types.Address{0x42}
+	n := constants.FeeEpochMomentums
+	build := func() *fakeGates {
+		return &fakeGates{
+			members: map[string]*definition.ExecutorSetMember{
+				"p": activeMember("p", addr),
+				"a": activeMember("a", types.Address{0x01}),
+				"b": activeMember("b", types.Address{0x02}),
+			},
+			active: map[string]bool{"p": true, "a": true, "b": true},
+		}
+	}
+
+	t.Run("the primary", func(t *testing.T) {
+		height := uint64(0)
+		for e := uint64(1); e < 12; e++ {
+			full, err := gates(build(), e*n, 0, "p", addr, []string{"a", "b"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			short, err := gates(build(), e*n, 0, "p", addr, []string{"a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if full.Primary != short.Primary {
+				height = e * n
+				break
+			}
+		}
+		if height == 0 {
+			t.Fatal("no epoch gives the lists {a, b} and {a} different primaries")
+		}
+		want, err := gates(build(), height, 0, "p", addr, []string{"a", "b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := NewAnchorSource(nil, 10)
+		f := build()
+		first, err := a.gatesAt(f, height, 0, "p", addr, []string{"a", "b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := a.gatesAt(f, height, 0, "p", addr, []string{"a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first.Primary != want.Primary || second.Primary != want.Primary {
+			t.Fatalf("primaries %q and %q, want %q from the full set", first.Primary, second.Primary, want.Primary)
+		}
+	})
+	t.Run("the holder", func(t *testing.T) {
+		f := build()
+		f.members["o"] = &definition.ExecutorSetMember{PillarName: "o", ExecutorAddress: addr, Status: definition.ExecutorStatusActive}
+		delete(f.members, "p")
+		a := NewAnchorSource(nil, 10)
+		for _, listed := range [][]string{{"o"}, nil} {
+			g, err := a.gatesAt(f, 5, 0, "p", addr, listed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g.Holder != "o" {
+				t.Fatalf("holder with listed %v = %q, want o", listed, g.Holder)
+			}
+		}
+	})
+	t.Run("a name proved absent is not kept", func(t *testing.T) {
+		a := NewAnchorSource(nil, 10)
+		if _, err := a.gatesAt(build(), 5, 0, "p", addr, []string{"ghost"}); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, name := range a.members.list() {
+			got[name] = true
+		}
+		if !got["p"] || got["ghost"] {
+			t.Fatalf("known members %v, want p and not ghost", a.members.list())
+		}
+	})
+	t.Run("through Gates", func(t *testing.T) {
+		fx := znndtest.Load(t)
+		srv := znndtest.NewServer(t, fx, fx.ReadHeight+10)
+		src := NewAnchorSource(NewReader(znnd.NewClient(srv.URL)), 10)
+		_, _ = src.Gates(fx.DomainID, fx.PillarName, fx.ExecutorAddress)
+		found := false
+		for _, name := range src.members.list() {
+			found = found || name == fx.PillarName
+		}
+		if !found {
+			t.Fatalf("known members %v, want %q", src.members.list(), fx.PillarName)
+		}
+	})
+}
+
 // fakeRelay is a relayReader. Its cursor and entry reads come from the
 // embedded fakeBatches; flags lists the processed ids.
 type fakeRelay struct {
@@ -1205,6 +1354,49 @@ func TestRelay(t *testing.T) {
 		} {
 			if rs, err := relay(f, anchorHeight, 3, nil); err != nil || rs.Paused {
 				t.Fatalf("relay = %+v, %v; want a submit pause to leave relay unpaused", rs, err)
+			}
+		}
+	})
+
+	t.Run("a relay pause lapses MaxPauseDuration after it is set", func(t *testing.T) {
+		const set = 10
+		lapse := uint64(set + constants.MaxPauseDuration)
+		pause := definition.PauseState{RelayPaused: true, RelayHeight: set}
+		for name, mk := range map[string]func() *fakeRelay{
+			"global": func() *fakeRelay { return &fakeRelay{global: pause} },
+			"domain": func() *fakeRelay { return &fakeRelay{domain: pause} },
+		} {
+			if rs, err := relay(mk(), lapse-1, 3, nil); err != nil || !rs.Paused {
+				t.Fatalf("%s: relay at %d = %+v, %v; want paused", name, lapse-1, rs, err)
+			}
+			if rs, err := relay(mk(), lapse, 3, nil); err != nil || rs.Paused {
+				t.Fatalf("%s: relay at %d = %+v, %v; want the pause lapsed", name, lapse, rs, err)
+			}
+		}
+	})
+
+	t.Run("the relay pause end height", func(t *testing.T) {
+		const set, lift = 10, 30
+		end := uint64(set + constants.MaxPauseDuration)
+		pausedAt := func(h uint64) definition.PauseState {
+			return definition.PauseState{RelayPaused: true, RelayHeight: h}
+		}
+		for name, tc := range map[string]struct {
+			f    *fakeRelay
+			want uint64
+		}{
+			"no pause":       {&fakeRelay{}, 0},
+			"global set":     {&fakeRelay{global: pausedAt(set)}, end},
+			"domain set":     {&fakeRelay{domain: pausedAt(set)}, end},
+			"global lifted":  {&fakeRelay{global: definition.PauseState{RelayHeight: lift}}, lift},
+			"domain lifted":  {&fakeRelay{domain: definition.PauseState{RelayHeight: lift}}, lift},
+			"the later one":  {&fakeRelay{global: pausedAt(set), domain: definition.PauseState{RelayHeight: lift}}, end},
+			"the later lift": {&fakeRelay{global: definition.PauseState{RelayHeight: 5}, domain: definition.PauseState{RelayHeight: lift}}, lift},
+			"a submit pause": {&fakeRelay{global: definition.PauseState{SubmitPaused: true, SubmitHeight: set}}, 0},
+		} {
+			rs, err := relay(tc.f, anchorHeight, 3, nil)
+			if err != nil || rs.PauseEnd != tc.want {
+				t.Fatalf("%s: PauseEnd = %d, %v; want %d", name, rs.PauseEnd, err, tc.want)
 			}
 		}
 	})

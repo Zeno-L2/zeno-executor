@@ -28,9 +28,15 @@ const (
 	// maxFetchBytes is the most bytes one bundle fetch reads: the
 	// same ceiling as a LOCAL bundle read.
 	maxFetchBytes = maxBundleBytes
-	// fetchStallWait cancels an upstream attempt that makes no
-	// progress for this long.
+	// fetchStallWait cancels an upstream attempt whose body makes no
+	// progress for this long, or whose receipt sidecar headers take
+	// this long.
 	fetchStallWait = 10 * time.Second
+	// fetchHeaderWait cancels a bundle attempt whose response headers
+	// take this long: an upstream gateway hashes the whole bundle
+	// before it answers. It is under the poll slice, so a stalled
+	// upstream is skipped within the poll and the transfer keeps room.
+	fetchHeaderWait = 20 * time.Second
 	// maxResponseHeader caps an upstream response's headers.
 	maxResponseHeader = 64 << 10
 	// tmpPrefix starts the name of a download in progress.
@@ -59,6 +65,7 @@ type RemoteSource struct {
 	logf         func(format string, args ...any)
 	maxBundle    int64         // maxFetchBytes; tests lower it
 	stallWait    time.Duration // fetchStallWait; tests lower it
+	headerWait   time.Duration // fetchHeaderWait; tests lower it
 	// first is the upstream the next file tries first. Only Poll
 	// calls fetch, so first and skipLogged need no lock.
 	first int
@@ -188,6 +195,7 @@ func NewRemoteSource(storagePath string, domainID uint32, upstreams []string, lo
 		logf:       logf,
 		maxBundle:  maxFetchBytes,
 		stallWait:  fetchStallWait,
+		headerWait: fetchHeaderWait,
 		skipLogged: make(map[skipKey]string),
 	}, nil
 }
@@ -262,16 +270,17 @@ func (s *RemoteSource) fetch(ctx context.Context, batchID uint64, daHash, receip
 		kind, seg, dir, final string
 		have                  bool
 		limit                 int64
+		headerWait            time.Duration
 		verify                func(tmp string, sum []byte) error
 	}{
-		{"bundle", "bundles", s.bundles, recovery.BundlePath(s.bundles, daHash), haveBundle, s.maxBundle,
+		{"bundle", "bundles", s.bundles, recovery.BundlePath(s.bundles, daHash), haveBundle, s.maxBundle, s.headerWait,
 			func(_ string, sum []byte) error {
 				if !bytes.Equal(sum, daHash[:]) {
 					return errors.New("the bytes do not hash to daHash")
 				}
 				return nil
 			}},
-		{"receipt sidecar", "receipts", s.receipts, recovery.ReceiptsPath(s.receipts, daHash), haveSidecar, maxSidecarSize,
+		{"receipt sidecar", "receipts", s.receipts, recovery.ReceiptsPath(s.receipts, daHash), haveSidecar, maxSidecarSize, s.stallWait,
 			func(tmp string, _ []byte) error {
 				data, err := recovery.ReadRegularFile(tmp, maxSidecarSize)
 				if err != nil {
@@ -299,7 +308,7 @@ func (s *RemoteSource) fetch(ctx context.Context, batchID uint64, daHash, receip
 			i := (start + k) % n
 			firstAttempt := firstInPoll && !attempted
 			attempted = true
-			err := s.download(ctx, i, f.seg, daHash, f.dir, f.final, f.limit, f.verify)
+			err := s.download(ctx, i, f.seg, daHash, f.dir, f.final, f.limit, f.headerWait, f.verify)
 			if err == nil {
 				s.first = i
 				delete(s.skipLogged, skipKey{i, f.kind})
@@ -341,23 +350,25 @@ func (s *RemoteSource) logSkip(batchID uint64, i int, kind string, daHash types.
 	s.logf("gateway: domain %d: batch %d: skipped upstreams[%d] %s for %s %s: %q", s.domainID, batchID, i, redactEndpoint(s.raw[i]), kind, daHash, reason)
 }
 
-// stalledOr returns the stall error in place of err when the attempt's
-// own stall timer, not the poll's context, ended the attempt.
-func (s *RemoteSource) stalledOr(ctx, actx context.Context, err error) error {
+// stalledOr returns the stall error for wait in place of err when the
+// attempt's own timer, not the poll's context, ended the attempt.
+func (s *RemoteSource) stalledOr(ctx, actx context.Context, wait time.Duration, err error) error {
 	if ctx.Err() == nil && context.Cause(actx) == errStalled {
-		return fmt.Errorf("%w for %s", errStalled, s.stallWait)
+		return fmt.Errorf("%w for %s", errStalled, wait)
 	}
 	return err
 }
 
 // download fetches seg/<daHash> from upstreams[i] into dir, checks it
 // with verify (given the file's path and its SHA3-256) and moves it to
-// final. It returns a *cacheFault for a disk error in dir and any
-// other error for a fault of the upstream.
-func (s *RemoteSource) download(ctx context.Context, i int, seg string, daHash types.Hash, dir, final string, limit int64, verify func(tmp string, sum []byte) error) (err error) {
+// final. It cancels the attempt when the response headers take longer
+// than headerWait, or the body brings no bytes for stallWait. It
+// returns a *cacheFault for a disk error in dir and any other error
+// for a fault of the upstream.
+func (s *RemoteSource) download(ctx context.Context, i int, seg string, daHash types.Hash, dir, final string, limit int64, headerWait time.Duration, verify func(tmp string, sum []byte) error) (err error) {
 	actx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	stall := time.AfterFunc(s.stallWait, func() { cancel(errStalled) })
+	stall := time.AfterFunc(headerWait, func() { cancel(errStalled) })
 	defer stall.Stop()
 
 	u := s.upstreams[i].JoinPath(seg, hex.EncodeToString(daHash[:]))
@@ -367,7 +378,7 @@ func (s *RemoteSource) download(ctx context.Context, i int, seg string, daHash t
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return s.stalledOr(ctx, actx, err)
+		return s.stalledOr(ctx, actx, headerWait, err)
 	}
 	defer resp.Body.Close()
 	stall.Reset(s.stallWait)
@@ -400,7 +411,7 @@ func (s *RemoteSource) download(ctx context.Context, i int, seg string, daHash t
 		if pr.err == nil {
 			return &cacheFault{op: "write", dir: dir, err: err}
 		}
-		return s.stalledOr(ctx, actx, pr.err)
+		return s.stalledOr(ctx, actx, s.stallWait, pr.err)
 	}
 	if n > limit {
 		return fmt.Errorf("the body passed the %d byte limit", limit)

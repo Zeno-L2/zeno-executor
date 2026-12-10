@@ -52,12 +52,12 @@ func loadUndeployedRows(t *testing.T) map[string]vectorJSON {
 // withResult returns vec with its execution result blob rewritten by edit.
 func withResult(t *testing.T, vec vectorJSON, edit func(*codec.ExecutionResult)) vectorJSON {
 	t.Helper()
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeExecutionResult: %v", err)
 	}
 	edit(&er)
-	blob, err := er.Encode(codec.Phase1RuntimeConfig)
+	blob, err := er.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}

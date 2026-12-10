@@ -75,17 +75,17 @@ func TestLocalsEntryCharge(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Instrument: %v", err)
 			}
-			frame, err := buildFrame(types.Hash{}, domain.InputContext{}, callArgs{}, types.Hash{}).Encode()
+			frame, err := buildFrame(types.Hash{}, domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig()}, callArgs{}, types.Hash{}).Encode()
 			if err != nil {
 				t.Fatalf("Encode: %v", err)
 			}
-			eng, err := engine.New(codec.MaxReturnData)
+			eng, err := engine.New()
 			if err != nil {
 				t.Fatalf("engine.New: %v", err)
 			}
 			t.Cleanup(func() { _ = eng.Close() })
 
-			out, err := eng.Run(engine.HostContext{State: &mapState{}}, CodeHash(inst), inst, frame, callPlasmaLimit)
+			out, err := eng.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, State: &mapState{}}, CodeHash(inst), inst, frame, callPlasmaLimit)
 			if err != nil {
 				t.Fatalf("Run: %v", err)
 			}

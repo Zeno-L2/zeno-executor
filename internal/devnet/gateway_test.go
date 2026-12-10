@@ -46,13 +46,24 @@ type rpcError struct {
 }
 
 type receiptView struct {
-	BatchID  uint64 `json:"batchId"`
-	Verified bool   `json:"verified"`
-	Tag      string `json:"tag"`
-	Sender   string `json:"sender"`
-	Receipt  struct {
-		Status string `json:"status"`
+	BatchID          uint64 `json:"batchId"`
+	Verified         bool   `json:"verified"`
+	Tag              string `json:"tag"`
+	GlobalInputIndex uint64 `json:"globalInputIndex"`
+	SendHash         string `json:"sendHash"`
+	Sender           string `json:"sender"`
+	Receipt          struct {
+		InputIndex    uint64 `json:"inputIndex"`
+		ContractID    string `json:"contractId"`
+		CodeHash      string `json:"codeHash"`
+		Status        string `json:"status"`
+		GasUsed       uint64 `json:"gasUsed"`
+		AbortCode     int32  `json:"abortCode"`
+		StateDiffHash string `json:"stateDiffHash"`
 	} `json:"receipt"`
+	ReturnData string          `json:"returnData"`
+	Events     json.RawMessage `json:"events"`
+	Outbox     json.RawMessage `json:"outbox"`
 }
 
 type batchView struct {
@@ -63,7 +74,10 @@ type batchView struct {
 }
 
 type headView struct {
-	Status string `json:"status"`
+	Status  string `json:"status"`
+	Pending *struct {
+		BatchID uint64 `json:"batchId"`
+	} `json:"pending"`
 	Latest *struct {
 		BatchID uint64 `json:"batchId"`
 	} `json:"latest"`
@@ -108,11 +122,11 @@ func tagRank(tag string) int {
 	return -1
 }
 
-// checkReceipt compares a receipt with the tag the test waits for. It
-// reports done once the receipt holds that tag with the expected
-// content, and an error when the tag was skipped or the content
-// differs.
-func checkReceipt(got receiptView, want string) (done bool, err error) {
+// checkReceipt compares a receipt with the tag the test waits for and
+// the status it must hold. It reports done once the receipt holds that
+// tag with the expected content, and an error when the tag was skipped
+// or the content differs.
+func checkReceipt(got receiptView, want, status string) (done bool, err error) {
 	rank, wantRank := tagRank(got.Tag), tagRank(want)
 	if wantRank < 0 {
 		return false, fmt.Errorf("unknown tag %q to wait for", want)
@@ -129,8 +143,8 @@ func checkReceipt(got receiptView, want string) (done bool, err error) {
 	if wantVerified := want != "pending"; got.Verified != wantVerified {
 		return false, fmt.Errorf("the receipt at tag %s has verified %v, want %v", want, got.Verified, wantVerified)
 	}
-	if got.Receipt.Status != "VALIDATION_FAILED" {
-		return false, fmt.Errorf("the receipt at tag %s has status %q, want VALIDATION_FAILED", want, got.Receipt.Status)
+	if got.Receipt.Status != status {
+		return false, fmt.Errorf("the receipt at tag %s has status %q, want %s", want, got.Receipt.Status, status)
 	}
 	if got.Sender != adminAddress.String() {
 		return false, fmt.Errorf("the receipt at tag %s has sender %q, want %s", want, got.Sender, adminAddress)
@@ -265,7 +279,7 @@ func writeGatewayConfig(t *testing.T, dir, name string, dom map[string]any) stri
 		"storagePath":       filepath.Join(dir, name+"-storage"),
 		"listenAddress":     "127.0.0.1:0",
 		"domains":           []any{dom},
-		"simulation":        map[string]any{"maxConcurrent": 1},
+		"simulation":        map[string]any{"maxConcurrent": 1, "allowUnisolated": true},
 	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
@@ -414,8 +428,8 @@ func (g *gatewayProc) get(path string) (status int, body []byte) {
 }
 
 // waitReceipt waits until the gateway serves the receipt of send at tag
-// want and returns it.
-func (d *devnet) waitReceipt(g *gatewayProc, send types.Hash, want string, timeout time.Duration) receiptView {
+// want, with the given status, and returns it.
+func (d *devnet) waitReceipt(g *gatewayProc, send types.Hash, want, status string, timeout time.Duration) receiptView {
 	d.t.Helper()
 	var out receiptView
 	d.waitFor(fmt.Sprintf("the receipt of %s at tag %s", send, want), timeout, func() (bool, string, error) {
@@ -426,7 +440,7 @@ func (d *devnet) waitReceipt(g *gatewayProc, send types.Hash, want string, timeo
 			}
 			return false, fmt.Sprintf("rpc error %d: %s", rerr.Code, rerr.Message), fmt.Errorf("rpc error %d: %s", rerr.Code, rerr.Message)
 		}
-		done, err := checkReceipt(rv, want)
+		done, err := checkReceipt(rv, want, status)
 		if err != nil {
 			d.t.Fatalf("receipt of %s: %v", send, err)
 		}
@@ -556,24 +570,26 @@ func TestGatewayHelpers(t *testing.T) {
 		for _, c := range []struct {
 			name    string
 			want    string
+			status  string
 			got     receiptView
 			done    bool
 			errPart string
 		}{
-			{"pending", "pending", mk("pending", false, failed, admin), true, ""},
-			{"latest", "latest", mk("latest", true, failed, admin), true, ""},
-			{"finalized", "finalized", mk("finalized", true, failed, admin), true, ""},
-			{"not yet latest", "latest", mk("pending", false, failed, admin), false, ""},
-			{"not yet finalized", "finalized", mk("latest", true, failed, admin), false, ""},
-			{"skipped pending", "pending", mk("latest", true, failed, admin), false, "skipped tag `pending`"},
-			{"skipped latest", "latest", mk("finalized", true, failed, admin), false, "skipped tag `latest`"},
-			{"pending verified", "pending", mk("pending", true, failed, admin), false, "verified"},
-			{"latest unverified", "latest", mk("latest", false, failed, admin), false, "verified"},
-			{"status", "latest", mk("latest", true, "SUCCESS", admin), false, "status"},
-			{"sender", "latest", mk("latest", true, failed, "z1qp3yph55qgresyytz83anynr2f4z39x2z3ej3e"), false, "sender"},
-			{"empty tag", "latest", mk("", true, failed, admin), false, "tag"},
+			{"pending", "pending", failed, mk("pending", false, failed, admin), true, ""},
+			{"latest", "latest", failed, mk("latest", true, failed, admin), true, ""},
+			{"finalized", "finalized", failed, mk("finalized", true, failed, admin), true, ""},
+			{"not yet latest", "latest", failed, mk("pending", false, failed, admin), false, ""},
+			{"not yet finalized", "finalized", failed, mk("latest", true, failed, admin), false, ""},
+			{"skipped pending", "pending", failed, mk("latest", true, failed, admin), false, "skipped tag `pending`"},
+			{"skipped latest", "latest", failed, mk("finalized", true, failed, admin), false, "skipped tag `latest`"},
+			{"pending verified", "pending", failed, mk("pending", true, failed, admin), false, "verified"},
+			{"latest unverified", "latest", failed, mk("latest", false, failed, admin), false, "verified"},
+			{"status", "latest", failed, mk("latest", true, "SUCCESS", admin), false, "status"},
+			{"sender", "latest", failed, mk("latest", true, failed, "z1qp3yph55qgresyytz83anynr2f4z39x2z3ej3e"), false, "sender"},
+			{"empty tag", "latest", failed, mk("", true, failed, admin), false, "tag"},
+			{"success at latest", "latest", "SUCCESS", mk("latest", true, "SUCCESS", admin), true, ""},
 		} {
-			done, err := checkReceipt(c.got, c.want)
+			done, err := checkReceipt(c.got, c.want, c.status)
 			if done != c.done || (c.errPart == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.errPart)) {
 				t.Errorf("%s: checkReceipt = %v, %v; want done %v, error containing %q", c.name, done, err, c.done, c.errPart)
 			}

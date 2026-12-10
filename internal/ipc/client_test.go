@@ -45,8 +45,7 @@ func TestClientReadConfig(t *testing.T) {
 	c := NewClient(a, nil)
 
 	want := WorkerConfig{
-		RuntimeConfig: codec.Phase1RuntimeConfig,
-		DomainID:      1, ExecutorAddress: types.Address{0x42}, STFSpecHash: types.Hash{0xAA},
+		DomainID: 1, ExecutorAddress: types.Address{0x42}, STFSpecHash: types.Hash{0xAA},
 		ConfirmationDepth: 2, NetworkName: "test", StoragePath: "/x",
 	}
 	go sendFrom(t, b, want)
@@ -55,7 +54,7 @@ func TestClientReadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadConfig: %v", err)
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ReadConfig = %+v, want %+v", got, want)
 	}
 	if c.Broken() != nil {
@@ -126,7 +125,7 @@ func TestClientAnchor(t *testing.T) {
 		defer a.Close()
 		defer b.Close()
 		c := NewClient(a, nil)
-		go sendFrom(t, b, WorkerConfig{DomainID: 1, RuntimeConfig: codec.Phase1RuntimeConfig})
+		go sendFrom(t, b, WorkerConfig{DomainID: 1})
 		if _, err := c.ReadConfig(); err != nil {
 			t.Fatalf("ReadConfig: %v", err)
 		}
@@ -148,7 +147,7 @@ func TestClientAnchor(t *testing.T) {
 		defer a.Close()
 		defer b.Close()
 		c := NewClient(a, nil)
-		go sendFrom(t, b, WorkerConfig{DomainID: 1, RuntimeConfig: codec.Phase1RuntimeConfig})
+		go sendFrom(t, b, WorkerConfig{DomainID: 1})
 		if _, err := c.ReadConfig(); err != nil {
 			t.Fatalf("ReadConfig: %v", err)
 		}
@@ -208,6 +207,56 @@ func TestClientAssignment(t *testing.T) {
 		if c.Broken() != nil {
 			t.Fatalf("Broken() = %v, want nil", c.Broken())
 		}
+	}
+}
+
+func TestClientRuntimeConfigs(t *testing.T) {
+	c, b := readyClient(t)
+	defer b.Close()
+	want := ledger.RuntimeConfigs{Before: codec.Phase1RuntimeConfig(), After: raisedRuntimeConfig()}
+	got := make(chan Message, 1)
+	go func() {
+		got <- recvFrom(t, b, Worker)
+		sendFrom(t, b, RuntimeConfigs(want))
+	}()
+	cfgs, err := c.RuntimeConfigs(1, 9, types.Hash{0x0A}, types.Hash{0x0B})
+	if err != nil {
+		t.Fatalf("RuntimeConfigs: %v", err)
+	}
+	if req, ok := (<-got).(RuntimeConfigRequest); !ok || req != (RuntimeConfigRequest{Height: 9, Hash: types.Hash{0x0A}, PreviousHash: types.Hash{0x0B}}) {
+		t.Fatalf("supervisor received %+v", req)
+	}
+	if cfgs != want {
+		t.Fatalf("RuntimeConfigs = %+v, want %+v", cfgs, want)
+	}
+
+	if _, err := c.RuntimeConfigs(2, 9, types.Hash{}, types.Hash{}); err == nil || c.Broken() != nil {
+		t.Fatalf("domain 2: err = %v, Broken() = %v; want a plain error", err, c.Broken())
+	}
+	if _, err := c.RuntimeConfigs(1, 0, types.Hash{}, types.Hash{}); err == nil || c.Broken() != nil {
+		t.Fatalf("height 0: err = %v, Broken() = %v; want a plain error", err, c.Broken())
+	}
+
+	for _, kind := range []SourceErrorKind{SourceHalted, SourceUnavailable} {
+		go func() {
+			recvFrom(t, b, Worker)
+			sendFrom(t, b, SourceError{Kind: kind, Message: "x"})
+		}()
+		_, err := c.RuntimeConfigs(1, 9, types.Hash{}, types.Hash{})
+		if halted := errors.Is(err, recovery.ErrHalted); err == nil || halted != (kind == SourceHalted) || errors.Is(err, ErrChannel) {
+			t.Fatalf("kind %d: err = %v", kind, err)
+		}
+		if c.Broken() != nil {
+			t.Fatalf("Broken() = %v, want nil", c.Broken())
+		}
+	}
+
+	go func() {
+		recvFrom(t, b, Worker)
+		sendFrom(t, b, Cap{Amounts: []codec.U256{{31: 1}}})
+	}()
+	if _, err := c.RuntimeConfigs(1, 9, types.Hash{}, types.Hash{}); !errors.Is(err, ErrChannel) {
+		t.Fatalf("Cap reply: err = %v, want ErrChannel", err)
 	}
 }
 
@@ -280,7 +329,7 @@ func readyClient(t *testing.T) (*Client, net.Conn) {
 	t.Helper()
 	a, b := net.Pipe()
 	c := NewClient(a, nil)
-	go sendFrom(t, b, WorkerConfig{DomainID: 1, RuntimeConfig: codec.Phase1RuntimeConfig})
+	go sendFrom(t, b, WorkerConfig{DomainID: 1})
 	if _, err := c.ReadConfig(); err != nil {
 		t.Fatalf("ReadConfig: %v", err)
 	}
@@ -453,7 +502,7 @@ func TestChannelFailures(t *testing.T) {
 			defer b.Close()
 			var broken int
 			c := NewClient(a, func() { broken++ })
-			go sendFrom(t, b, WorkerConfig{DomainID: 1, RuntimeConfig: codec.Phase1RuntimeConfig})
+			go sendFrom(t, b, WorkerConfig{DomainID: 1})
 			if _, err := c.ReadConfig(); err != nil {
 				t.Fatalf("ReadConfig: %v", err)
 			}
@@ -595,6 +644,62 @@ func TestReportCommitted(t *testing.T) {
 	requireFrames(t, <-got, want)
 }
 
+// failWriter is a conn whose writes count themselves and fail when err
+// is set.
+type failWriter struct {
+	writes int
+	err    error
+}
+
+func (f *failWriter) Read([]byte) (int, error) { return 0, io.EOF }
+func (f *failWriter) Write(b []byte) (int, error) {
+	f.writes++
+	if f.err != nil {
+		return 0, f.err
+	}
+	return len(b), nil
+}
+
+func TestReportProgress(t *testing.T) {
+	t.Run("writes one Progress", func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		c := NewClient(a, nil)
+		got := readUntilEOF(t, b)
+		c.ReportProgress(7)
+		a.Close()
+		requireFrames(t, <-got, []Message{Progress{InputIndex: 7}})
+	})
+
+	t.Run("a broken client writes nothing", func(t *testing.T) {
+		fw := &failWriter{}
+		c := NewClient(fw, nil)
+		c.fail(io.ErrClosedPipe)
+		c.ReportProgress(7)
+		if fw.writes != 0 {
+			t.Fatalf("writes = %d, want 0", fw.writes)
+		}
+	})
+
+	t.Run("a write failure breaks the client once", func(t *testing.T) {
+		fw := &failWriter{err: io.ErrClosedPipe}
+		var broken int
+		c := NewClient(fw, func() { broken++ })
+		c.ReportProgress(7)
+		if !errors.Is(c.Broken(), ErrChannel) {
+			t.Fatalf("Broken() = %v, want ErrChannel", c.Broken())
+		}
+		if broken != 1 || fw.writes != 1 {
+			t.Fatalf("onBroken = %d, writes = %d, want 1 and 1", broken, fw.writes)
+		}
+		c.ReportProgress(8)
+		if broken != 1 || fw.writes != 1 {
+			t.Fatalf("after a second call onBroken = %d, writes = %d, want 1 and 1", broken, fw.writes)
+		}
+	})
+}
+
 func TestReportRecovered(t *testing.T) {
 	cs, ws, fn := handOffFixture()
 
@@ -728,8 +833,8 @@ func TestHandOffKeepsEachProofWithItsMessage(t *testing.T) {
 }
 
 func TestMaxHandOffWithdrawals(t *testing.T) {
-	if MaxHandOffWithdrawals != 2112 {
-		t.Fatalf("MaxHandOffWithdrawals = %d, want 2112", MaxHandOffWithdrawals)
+	if MaxHandOffWithdrawals != 16384 || MaxServedOutboxPerExecution != 255 {
+		t.Fatalf("MaxHandOffWithdrawals = %d, MaxServedOutboxPerExecution = %d, want 16384 and 255", MaxHandOffWithdrawals, MaxServedOutboxPerExecution)
 	}
 }
 

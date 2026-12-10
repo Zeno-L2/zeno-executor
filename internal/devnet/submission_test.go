@@ -12,25 +12,35 @@ import (
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/recovery/recoverytest"
 	"github.com/Zeno-L2/zeno-executor/internal/settlement"
 	"github.com/Zeno-L2/zeno-executor/internal/supervisor"
 )
 
-// TestSubmissionOnDevnet runs the executor binaries against the devnet and checks that
-// Settlement accepts the batches they submit, across a restart with an unresolved send, a submit
-// pause with a paused domain, and a re-sync from an empty domain directory, and, once Settlement's
-// relay pause is cleared, the registration, release and payout of each deposit's refund.
+// TestSubmissionOnDevnet runs the executor binaries against the devnet
+// and checks that Settlement accepts the batches they submit, across a
+// restart with an unresolved send, a submit pause with a paused domain,
+// and a re-sync from an empty domain directory, and, once Settlement's
+// relay pause is cleared, the registration, release and payout of each
+// deposit's refund, with a batch sent beside a relay or release and a
+// restart while both are unresolved, and then the deploy, storage
+// purchase and call of a contract, whose state both gateways prove
+// against Settlement and whose call matches its simulation, and then a
+// second executor from pillar dev2, each following the other's
+// accepted batches with a re-cut across a fee-epoch change, while
+// relays of the other's batches wait for its own and are taken over
+// once it stops.
 func TestSubmissionOnDevnet(t *testing.T) {
 	t.Logf("phase 1: setup")
 	d := newDevnet(t)
 	executorBin, workerBin, gatewayBin := buildBinaries(t, d.dir)
-	configPath, storage := writeConfig(t, d.dir, workerBin)
+	configPath, storage := writeConfig(t, d.dir, workerBin, executorSeed, executorAddress, pillarName)
 	d.setup()
 	d.setRelayPause(true)
 
 	t.Logf("phase 2: the first batch across a restart")
 	d.deposit(1)
-	d.startExecutor("executor-1", executorBin, configPath)
+	e1 := d.startExecutor("executor-1", executorBin, configPath)
 	d.waitFor("batch 0 sent", momenta(20), func() (bool, string, error) {
 		log := sendLog(t, storage)
 		if len(log) > 1 {
@@ -45,7 +55,7 @@ func TestSubmissionOnDevnet(t *testing.T) {
 		}
 		return log[0].BatchID == 0 && log[0].Outcome == "" && s.Block != nil, fmt.Sprintf("record %+v, send in a momentum %v", log[0], s.Block != nil), nil
 	})
-	d.exec.stop()
+	e1.stop()
 	if log := sendLog(t, storage); len(log) != 1 || log[0].Outcome != "" {
 		t.Fatalf("after the stop the submission log holds %+v, want exactly the unresolved send of batch 0", log)
 	}
@@ -86,12 +96,17 @@ func TestSubmissionOnDevnet(t *testing.T) {
 	}
 
 	t.Logf("phase 3: the submit pause and a PAUSED domain")
-	d.setDomainPause(true)
+	// Settlement refuses every input while the submit pause is in force, so
+	// both inputs go in first. The executor is stopped meanwhile so that it
+	// cannot send batch 1 before the pause holds.
+	e2.stop()
 	d.deposit(2)
-	call := d.callL2(3)
+	call := d.callL2(3, callTarget, inputGas)
+	d.setDomainPause(true)
 	d.setDomainStatus(definition.DomainStatusPaused)
-	d.waitFor("gate warning for batch 1", momenta(15), func() (bool, string, error) {
-		return e2.logHas("domain 1 batch 1 not sent") && e2.logHas("submit pause for domain 1 is set"), "no gate warning in the executor log", nil
+	e3 := d.startExecutor("executor-3", executorBin, configPath)
+	d.waitFor("gate warning for batch 1", momenta(20), func() (bool, string, error) {
+		return e3.logHas("domain 1 batch 1 not sent") && e3.logHas("submit pause for domain 1 is set"), "no gate warning in the executor log", nil
 	})
 	d.waitHeight(d.height() + 3)
 	if h := d.executorHeight(); h != 2 {
@@ -100,7 +115,7 @@ func TestSubmissionOnDevnet(t *testing.T) {
 	if log := sendLog(t, storage); len(log) != 2 {
 		t.Fatalf("submission log holds %d records while the submit pause holds, want 2: %+v", len(log), log)
 	}
-	pend := d.waitReceipt(local, call, "pending", momenta(15))
+	pend := d.waitReceipt(local, call, "pending", "VALIDATION_FAILED", momenta(15))
 	callBatch := pend.BatchID
 	if callBatch != 1 && callBatch != 2 {
 		t.Fatalf("the CallL2 is in batch %d, want batch 1 or 2", callBatch)
@@ -122,11 +137,11 @@ func TestSubmissionOnDevnet(t *testing.T) {
 	if rec, ok, err := v.DomainRecord(domainID); err != nil || !ok || rec.Status != definition.DomainStatusPaused {
 		t.Fatalf("domain record is %+v (present %v, error %v), want status PAUSED", rec, ok, err)
 	}
-	d.waitReceipt(local, call, "latest", momenta(confirmationDepth+10))
+	d.waitReceipt(local, call, "latest", "VALIDATION_FAILED", momenta(confirmationDepth+10))
 	d.setDomainStatus(definition.DomainStatusActive)
 
 	t.Logf("phase 4: an aligned re-sync")
-	e2.stop()
+	e3.stop()
 	domainDir := filepath.Join(storage, "1")
 	if err := os.RemoveAll(domainDir); err != nil {
 		t.Fatalf("remove %s: %v", domainDir, err)
@@ -135,7 +150,7 @@ func TestSubmissionOnDevnet(t *testing.T) {
 		t.Fatalf("%s still exists after removal (stat error %v)", domainDir, err)
 	}
 	last := callBatch + 1
-	d.startExecutor("executor-3", executorBin, configPath)
+	e4 := d.startExecutor("executor-4", executorBin, configPath)
 	d.deposit(4)
 	d.waitFor(fmt.Sprintf("batch %d outcome", last), momenta(40), func() (bool, string, error) {
 		log := sendLog(t, storage)
@@ -153,7 +168,7 @@ func TestSubmissionOnDevnet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the domain layout: %v", err)
 	}
-	records, err := recovery.ListBatchRecords(layout)
+	records, err := recoverytest.BatchRecords(layout)
 	if err != nil {
 		t.Fatalf("list the rebuilt batch records: %v", err)
 	}
@@ -183,15 +198,19 @@ func TestSubmissionOnDevnet(t *testing.T) {
 	if err := checkLog(sendLog(t, storage), expectedLog(last)); err != nil {
 		t.Fatal(err)
 	}
-	d.waitReceipt(local, call, "finalized", momenta(withdrawalDelay+confirmationDepth+10))
+	d.waitReceipt(local, call, "finalized", "VALIDATION_FAILED", momenta(withdrawalDelay+confirmationDepth+10))
 	d.waitHeadOK(local, momenta(5))
 	remote := d.startGateway("gateway-remote", gatewayBin, writeGatewayConfig(t, d.dir, "gateway-remote", map[string]any{
 		"domainId": domainID, "source": "REMOTE", "upstreams": []string{local.url}, "workerBinary": workerBin,
 	}))
-	t.Logf("phase 5: withdrawals")
-	d.withdrawalPhase(storage, last)
-	d.compareGateways(local, remote, last)
+	t.Logf("phase 5: withdrawals, and a batch sent beside a withdrawal send across a restart")
+	e5 := d.withdrawalPhase(storage, last, executorBin, configPath, e4)
+	d.compareGateways(local, remote, last+1)
+	t.Logf("phase 6: a contract's state, proofs and simulation")
+	d.contractPhase(local, remote, last+1)
+	t.Logf("phase 7: two executors that follow each other's batches across a fee-epoch change")
+	running := d.followPhase(&runner{pillar: pillarName, address: executorAddress, config: configPath, storage: storage, prefix: "executor", starts: 5, exec: e5, local: local}, remote, executorBin, workerBin, gatewayBin)
 	remote.stop()
 	local.stop()
-	d.exec.stop()
+	running.stop()
 }

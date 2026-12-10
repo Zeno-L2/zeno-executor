@@ -26,7 +26,7 @@ type settlement struct {
 	GasBudget        uint64 // the input's plasma_limit, one budget unit per unit
 	State            domain.StateAccess
 	Caps             domain.CapLookup    // the input's withdrawal-cap lookup, read by step 5a
-	RuntimeConfig    codec.RuntimeConfig // the domain's runtimeConfig, read by steps 1, 5, 7 and 8
+	RuntimeConfig    codec.RuntimeConfig // the input's runtimeConfig, read by steps 1, 5, 7 and 8
 }
 
 // settle maps a completed Outcome onto the receipt status, the gas_used

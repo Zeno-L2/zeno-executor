@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -234,6 +235,7 @@ func TestConfigWorkerConfig(t *testing.T) {
 		ConfirmationDepth: 10,
 		MaxPendingBatches: 5,
 		StoragePath:       "/var/lib/executor",
+		PillarName:        "dev1",
 	}
 	w := WorkerConfig{
 		DomainID:    7,
@@ -250,8 +252,9 @@ func TestConfigWorkerConfig(t *testing.T) {
 		NetworkName:       "devnet",
 		StoragePath:       "/var/lib/executor",
 		MaxPendingBatches: 5,
+		PillarName:        "dev1",
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("workerConfig = %+v, want %+v", got, want)
 	}
 }
@@ -289,6 +292,7 @@ func TestLoadConfigInvalid(t *testing.T) {
 		{name: "executorAddress non-bech32", mutate: func(m map[string]any) { m["executorAddress"] = "not-an-address" }},
 		{name: "pillarName missing", mutate: func(m map[string]any) { delete(m, "pillarName") }},
 		{name: "pillarName empty", mutate: func(m map[string]any) { m["pillarName"] = "" }},
+		{name: "pillarName 41 bytes", mutate: func(m map[string]any) { m["pillarName"] = strings.Repeat("p", 41) }},
 		{name: "networkName empty", mutate: func(m map[string]any) { m["networkName"] = "" }},
 		{name: "networkName 257 bytes", mutate: func(m map[string]any) { m["networkName"] = strings.Repeat("a", 257) }},
 		{name: "znndEndpoint missing", mutate: func(m map[string]any) { delete(m, "znndEndpoint") }},
@@ -366,5 +370,140 @@ func TestLoadConfigInvalid(t *testing.T) {
 				t.Fatalf("LoadConfig error = %v, want wrapping ErrConfig", err)
 			}
 		})
+	}
+}
+
+func TestLoadConfigPillarNameTooLong(t *testing.T) {
+	m := baseConfig(t.TempDir(), validBinary(t))
+	m["pillarName"] = strings.Repeat("p", 41)
+	_, err := LoadConfig(writeConfig(t, m))
+	if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "pillarName") {
+		t.Fatalf("LoadConfig error = %v, want ErrConfig naming pillarName", err)
+	}
+}
+
+func TestLoadConfigMalformedEndpointNotQuoted(t *testing.T) {
+	storage := t.TempDir()
+	binary := validBinary(t)
+	for _, ep := range []string{"ftp://user:s3cret@znnd:35997/rpc?token=t0k3n", "//user:s3cret@znnd:35997/rpc?token=t0k3n"} {
+		m := baseConfig(storage, binary)
+		m["znndEndpoint"] = ep
+		_, err := LoadConfig(writeConfig(t, m))
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "not an absolute http or https URL") {
+			t.Fatalf("%s: err = %v, want ErrConfig for a non-http URL", ep, err)
+		}
+		for _, leak := range []string{"s3cret", "t0k3n"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("%s: err = %q leaks %q", ep, err, leak)
+			}
+		}
+	}
+}
+
+func TestLoadConfigPlaintextEndpoint(t *testing.T) {
+	storage := t.TempDir()
+	binary := validBinary(t)
+	load := func(endpoint string, field any) (Config, error) {
+		m := baseConfig(storage, binary)
+		m["znndEndpoint"] = endpoint
+		if field != nil {
+			m["allowPlaintextZnndEndpoint"] = field
+		}
+		return LoadConfig(writeConfig(t, m))
+	}
+
+	for _, ep := range []string{"http://127.0.0.1:35997", "http://127.0.0.2:35997", "http://[::1]:35997", "http://[::ffff:127.0.0.1]:35997", "https://znnd.example:35997", "https://localhost:35997", "HTTPS://znnd.example:35997"} {
+		cfg, err := load(ep, nil)
+		if err != nil {
+			t.Fatalf("%s without the field: %v", ep, err)
+		}
+		if cfg.AllowPlaintextZnndEndpoint {
+			t.Errorf("%s: AllowPlaintextZnndEndpoint = true, want false", ep)
+		}
+	}
+
+	refused := []string{
+		"http://znnd:35997", "http://localhost:35997", "http://10.0.0.5:35997", "http://0.0.0.0:35997",
+		"http://localhost.example:35997", "http://user:s3cret@znnd:35997/rpc?key=k",
+		"HTTP://znnd:35997", "HTTP://localhost:35997", "http://[::]:35997", "http://[::ffff:10.0.0.1]:35997",
+	}
+	for _, field := range []any{nil, false} {
+		for _, ep := range refused {
+			_, err := load(ep, field)
+			if !errors.Is(err, ErrConfig) {
+				t.Fatalf("%s with field %v: err = %v, want ErrConfig", ep, field, err)
+			}
+			for _, want := range []string{"allowPlaintextZnndEndpoint", "http://127.0.0.1:<port>"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s: err = %q, want %q", ep, err, want)
+				}
+			}
+			for _, leak := range []string{"s3cret", "key=k"} {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("%s: err = %q leaks %q", ep, err, leak)
+				}
+			}
+		}
+	}
+
+	for _, ep := range refused {
+		cfg, err := load(ep, true)
+		if err != nil {
+			t.Fatalf("%s with the field true: %v", ep, err)
+		}
+		if !cfg.AllowPlaintextZnndEndpoint {
+			t.Errorf("%s: AllowPlaintextZnndEndpoint = false, want true", ep)
+		}
+	}
+}
+
+// TestExampleConfigLoads loads the compose example configuration with
+// a real worker binary in place of its container path.
+func TestExampleConfigLoads(t *testing.T) {
+	raw, err := os.ReadFile("../../docker/executor.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["workerBinaries"].(map[string]any)["0"] = validBinary(t)
+	if _, err := LoadConfig(writeConfig(t, m)); err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+}
+
+func TestLoadConfigRefusesOptInsOnMainnet(t *testing.T) {
+	storage := t.TempDir()
+	binary := validBinary(t)
+	rows := []struct {
+		network, field string
+		value          bool
+		refused        bool
+	}{
+		{"mainnet", "allowPlaintextZnndEndpoint", true, true},
+		{"mainnet", "allowUnisolatedWorkers", true, true},
+		{"mainnet", "allowPlaintextZnndEndpoint", false, false},
+		{"mainnet", "allowUnisolatedWorkers", false, false},
+		{"devnet", "allowPlaintextZnndEndpoint", true, false},
+		{"devnet", "allowUnisolatedWorkers", true, false},
+		{"Mainnet", "allowPlaintextZnndEndpoint", true, false},
+		{"Mainnet", "allowUnisolatedWorkers", true, false},
+	}
+	for _, r := range rows {
+		m := baseConfig(storage, binary)
+		m["networkName"] = r.network
+		m[r.field] = r.value
+		_, err := LoadConfig(writeConfig(t, m))
+		if !r.refused {
+			if err != nil {
+				t.Errorf("%s %s=%v: %v, want it to load", r.network, r.field, r.value, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), r.field) || !strings.Contains(err.Error(), `"mainnet"`) {
+			t.Errorf("%s %s=%v: err = %v, want an ErrConfig naming the field and mainnet", r.network, r.field, r.value, err)
+		}
 	}
 }

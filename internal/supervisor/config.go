@@ -15,9 +15,11 @@ import (
 	"slices"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/znnd"
 )
 
 // ErrConfig marks an invalid supervisor configuration file or submission key: a missing,
@@ -43,14 +45,35 @@ const cpuLimitMax = 1024.0
 // consumes and rejects any field it does not, so no setting is silently
 // ignored.
 type Config struct {
-	ExecutorAddress     types.Address `json:"executorAddress"`
-	NetworkName         string        `json:"networkName"`
-	PillarName          string        `json:"pillarName"`
-	ZnndEndpoint        string        `json:"znndEndpoint"`
-	ConfirmationDepth   uint64        `json:"confirmationDepth"`
-	StoragePath         string        `json:"storagePath"`
-	SubmissionKeySource KeySource     `json:"submissionKeySource"`
-	MaxPendingBatches   uint64        `json:"maxPendingBatches"`
+	ExecutorAddress types.Address `json:"executorAddress"`
+	NetworkName     string        `json:"networkName"`
+	PillarName      string        `json:"pillarName"`
+	ZnndEndpoint    string        `json:"znndEndpoint"`
+	// AllowPlaintextZnndEndpoint accepts an http znndEndpoint whose host
+	// is not loopback. Anyone on the network path can then read and
+	// rewrite what the node returns. LoadConfig refuses it on
+	// networkName "mainnet", and Run refuses a node on mainnet's chain
+	// under any other name, so it does not run against a node that
+	// reports mainnet's chain. The check trusts the chain the node
+	// reports at start: it catches a misnamed configuration, not a
+	// lying node or a plain-http path attacker.
+	AllowPlaintextZnndEndpoint bool      `json:"allowPlaintextZnndEndpoint"`
+	ConfirmationDepth          uint64    `json:"confirmationDepth"`
+	StoragePath                string    `json:"storagePath"`
+	SubmissionKeySource        KeySource `json:"submissionKeySource"`
+	MaxPendingBatches          uint64    `json:"maxPendingBatches"`
+	// AllowUnisolatedWorkers starts workers on a host that does not
+	// give each one its own uid, cgroup v2 memory, cpu and pids limits
+	// and an empty network namespace, or whose cgroup pids limit cannot
+	// hold every worker beside the supervisor. A worker that escapes its
+	// sandbox then reaches whatever the host leaves unenforced: with
+	// uids off, every file the supervisor's user can read, the
+	// submission key included. LoadConfig refuses it on networkName
+	// "mainnet", and Run refuses a node on mainnet's chain under any
+	// other name, so it does not run against a node that reports
+	// mainnet's chain. The check trusts the chain the node reports at
+	// start: it catches a misnamed configuration, not a lying node.
+	AllowUnisolatedWorkers bool `json:"allowUnisolatedWorkers"`
 	// WorkerBinaries maps a runtimeKind ordinal (the record's u8) to
 	// the worker binary the supervisor starts for a domain of that
 	// kind.
@@ -110,11 +133,26 @@ func LoadConfig(path string) (Config, error) {
 	if cfg.NetworkName == "" {
 		return Config{}, fmt.Errorf("%w: networkName is required", ErrConfig)
 	}
+	if cfg.NetworkName == "mainnet" {
+		if cfg.AllowPlaintextZnndEndpoint {
+			return Config{}, fmt.Errorf("%w: allowPlaintextZnndEndpoint is refused on networkName \"mainnet\"; use https or a loopback IP address", ErrConfig)
+		}
+		if cfg.AllowUnisolatedWorkers {
+			return Config{}, fmt.Errorf("%w: allowUnisolatedWorkers is refused on networkName \"mainnet\"; run the executor where each worker gets its own uid, cgroup v2 limits and network namespace", ErrConfig)
+		}
+	}
 	if cfg.PillarName == "" {
 		return Config{}, fmt.Errorf("%w: pillarName is required", ErrConfig)
 	}
-	if u, err := url.Parse(cfg.ZnndEndpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return Config{}, fmt.Errorf("%w: znndEndpoint %q is not an absolute http or https URL", ErrConfig, cfg.ZnndEndpoint)
+	if len(cfg.PillarName) > constants.PillarNameLengthMax {
+		return Config{}, fmt.Errorf("%w: pillarName is longer than %d bytes, the longest pillar name", ErrConfig, constants.PillarNameLengthMax)
+	}
+	u, err := url.Parse(cfg.ZnndEndpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return Config{}, fmt.Errorf("%w: znndEndpoint is not an absolute http or https URL", ErrConfig)
+	}
+	if u.Scheme == "http" && !cfg.AllowPlaintextZnndEndpoint && !znnd.IsLoopbackHost(u.Hostname()) {
+		return Config{}, fmt.Errorf("%w: znndEndpoint %s is plain http to a host that is not loopback, so anyone on the network path can read and rewrite what the node returns; use https, a loopback IP address such as http://127.0.0.1:<port>, or set allowPlaintextZnndEndpoint to true", ErrConfig, redactEndpoint(cfg.ZnndEndpoint))
 	}
 	if cfg.ConfirmationDepth < 1 || cfg.ConfirmationDepth > recovery.MaxConfirmationDepth {
 		return Config{}, fmt.Errorf("%w: confirmationDepth %d is outside [1, %d]", ErrConfig, cfg.ConfirmationDepth, recovery.MaxConfirmationDepth)
@@ -185,8 +223,9 @@ func LoadConfig(path string) (Config, error) {
 
 // workerConfig is the channel Config frame for w: w's DomainID and
 // STFSpecHash, plus c's ExecutorAddress, NetworkName,
-// ConfirmationDepth, StoragePath and MaxPendingBatches. The supervisor
-// sends this to the worker over its channel before serving any request.
+// ConfirmationDepth, StoragePath, MaxPendingBatches and PillarName. The
+// supervisor sends this to the worker over its channel before serving
+// any request.
 func (c Config) workerConfig(w WorkerConfig) ipc.WorkerConfig {
 	return ipc.WorkerConfig{
 		DomainID:          w.DomainID,
@@ -196,5 +235,6 @@ func (c Config) workerConfig(w WorkerConfig) ipc.WorkerConfig {
 		NetworkName:       c.NetworkName,
 		StoragePath:       c.StoragePath,
 		MaxPendingBatches: c.MaxPendingBatches,
+		PillarName:        c.PillarName,
 	}
 }

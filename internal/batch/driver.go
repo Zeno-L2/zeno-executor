@@ -20,6 +20,32 @@ import (
 // MaxBatchInputs is the per-batch input count cap.
 const MaxBatchInputs = codec.MaxBatchInputs
 
+// MaxBatchCheckBytes bounds the bytes a gateway's check of one batch
+// NextBatch closes hashes in proportion to the bundle and its
+// witnesses, as checkBytes counts them. It is this executor's policy,
+// not a protocol rule: Settlement does not check it, and NextBatchTo
+// ignores it. At 200 MB/s of SHA3-256 it is about 1.3 s of hashing,
+// and it is below the gateway's 1 GiB bundle ceiling. It does not
+// count the check's per-record work: re-hashing each record's input
+// data, execution result and chunk data, and the state tree hashes
+// of each state diff entry. MaxBatchInputs and the per-record bounds
+// cap that work at about 36 MB and 15 million tree hashes, about 10 s
+// at the same rate, and about 1.3 s at a tree depth of 32. A record
+// within the Phase 1 WASM domain's bounds counts at most about 178
+// MB, so it fits; a record that counts more, under another
+// runtimeConfig, forms a batch of its own.
+const MaxBatchCheckBytes = 256 << 20
+
+// MaxBatchHandOff bounds the withdrawals and burns, the messages a
+// batch's hand-off carries, of a batch NextBatch closes: the
+// MaxBatchInputs inputs of a domain at codec.MaxOutboxPerExecution,
+// each with codec.MaxOutboxPerResult messages (2,112). It is this
+// executor's policy, not a protocol rule, and NextBatchTo ignores it.
+// A batch's first input is admitted whatever it carries, so a batch
+// NextBatch closes hands off at most the larger of MaxBatchHandOff and
+// max_outbox_per_execution + 1 messages.
+const MaxBatchHandOff = MaxBatchInputs * codec.MaxOutboxPerResult
+
 // DAMode is the DA mode ordinal; the driver always uses 0.
 const DAMode uint8 = 0
 
@@ -52,9 +78,12 @@ type Config struct {
 	Bundles      BundleStore
 	Receipts     ReceiptStore
 	FirstBatchID uint64
-	// RuntimeConfig is the domain's runtimeConfig, under which every
-	// encoding of a batch is built.
-	RuntimeConfig codec.RuntimeConfig
+	// OnApplied, when set, is called on the driver's goroutine after
+	// each input's execution and witness proofs, with the input's
+	// GlobalInputIndex, before the driver reads another input. It is
+	// called once per input executed, whether the input lands in the
+	// batch or is carried into the next one.
+	OnApplied func(globalInputIndex uint64)
 }
 
 // Batch is one built, self-verified batch. The commitment carries DAHash and the roots; Bundle
@@ -63,19 +92,31 @@ type Batch struct {
 	Commitment codec.BatchCommitment
 	Receipts   []codec.Receipt
 	Bundle     []byte
+	// Fees holds the fee of each input of the batch whose fee is not
+	// zero, by GlobalInputIndex.
+	Fees map[uint64]codec.U256
 }
 
 var (
 	// ErrDAHashMismatch reports a batch's DA bundle round-trip (Put, Get, decode, re-encode,
 	// re-hash) failed to reproduce the bundle bytes DAHash commits.
 	ErrDAHashMismatch = errors.New("batch: DA bundle round-trip mismatch")
-	// ErrUnbatchable reports that the first input of a batch alone exceeds a per-batch cap.
-	// plugins/wasm's step 5a bounds a lone input's footprint, holds its contract withdrawals
-	// per asset within the cap its own capLimit covers, and faults it when its withdrawals
-	// plus deposit refund in the deposit asset exceed 2^256 - 1. A failed input's only message
-	// is a refund of at most its deposit. So a lone input's withdrawalDebit and depositCredit
-	// both fit a codec.U256, and this is unreachable for the WASM plugin. Kept as a
-	// structural, fail-closed guard for any domain.
+
+	// ErrStore reports that Config.Bundles or Config.Receipts failed to
+	// store a batch's bundle or receipt sidecar, or to read the bundle
+	// back. It is not a halt: the caller ends the run, and a restart
+	// re-derives the batch from the last commit.
+	ErrStore = errors.New("batch: bundle or receipt store failed")
+	// ErrUnbatchable reports that the first input of a batch alone
+	// exceeds a per-batch cap. plugins/wasm's step 5a bounds a lone
+	// input's footprint, holds its contract withdrawals per asset
+	// within the cap its own capLimit covers, and faults it when its
+	// withdrawals plus deposit refund in the deposit asset exceed
+	// 2^256 - 1. A failed input's only message is a refund of at most
+	// its deposit. It emits no L1Burn. So a lone input's
+	// withdrawalDebit and depositCredit both fit a codec.U256, and
+	// this is unreachable for the WASM plugin. Kept as a structural,
+	// fail-closed guard for any domain.
 	ErrUnbatchable = errors.New("batch: first input of a batch alone exceeds a per-batch cap")
 	// ErrEffectsInvariant reports that an input's Effects carried
 	// content that violates a committed invariant: a non-SUCCESS status
@@ -112,11 +153,17 @@ type Driver struct {
 
 	// carried is the first input of the next batch when a cap closed
 	// the previous one: computed by computeRecord, unapplied, resumed
-	// at cap evaluation by the next NextBatch call.
+	// at cap evaluation by the next NextBatch call. In an aligned
+	// call it follows the open records, when there are any.
 	carried *applied
 
-	// open holds the records of a batch NextBatchTo has not closed yet, applied to the store and
-	// waiting for the input that ends the batch. It is nil otherwise.
+	// maxCheckBytes is MaxBatchCheckBytes; tests lower it.
+	maxCheckBytes uint64
+
+	// open holds the records of a batch NextBatchTo has not closed yet,
+	// applied to the store and waiting for the input that ends the
+	// batch. It is nil otherwise. A carried record, when there is one,
+	// follows them.
 	open []applied
 
 	// reorged is set once NextBatch returns a *ledger.ReorgError, and makes every subsequent call
@@ -142,10 +189,7 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.Receipts == nil {
 		return nil, errors.New("batch: Config.Receipts is nil")
 	}
-	if cfg.RuntimeConfig == (codec.RuntimeConfig{}) {
-		return nil, errors.New("batch: Config.RuntimeConfig is zero")
-	}
-	return &Driver{cfg: cfg, batchID: cfg.FirstBatchID}, nil
+	return &Driver{cfg: cfg, batchID: cfg.FirstBatchID, maxCheckBytes: MaxBatchCheckBytes}, nil
 }
 
 // applied is one input's per-input pipeline output, computed by
@@ -167,11 +211,25 @@ type applied struct {
 
 	witnesses []codec.WitnessEntry
 
+	// checkBytes is checkBytes of the input's bundle record, set by
+	// computeRecord.
+	checkBytes uint64
+
 	encodedResult []byte
 }
 
-// NextBatch executes inputs from Config.Inputs until a batch closes, then assembles and
-// self-verifies it (the DAHash round-trip below). Its error contract, by class:
+// NextBatch executes inputs from Config.Inputs until a batch closes,
+// then assembles and self-verifies it (the DAHash round-trip below).
+//
+// Besides the source cases below, a batch closes at MaxBatchInputs
+// inputs, before an input that would breach a per-batch cap, before an
+// input that would take the batch's check bytes (checkBytes) above
+// MaxBatchCheckBytes, and before an input that would take its
+// withdrawals and burns above MaxBatchHandOff. The input that closes a
+// batch is carried into the next one. A batch's first input is never
+// refused on check bytes or on its withdrawals and burns.
+//
+// Its error contract, by class:
 //
 //   - ok == false with a nil error: the source yielded nothing and nothing was accumulated.
 //
@@ -223,28 +281,38 @@ type applied struct {
 //     commit, so the dropped records are re-derived and never applied
 //     twice.
 //
+//   - An error wrapping ErrStore: Config.Bundles or Config.Receipts
+//     failed while the driver assembled the batch. It is not a halt.
+//     NextBatch discards the accumulated records, whose writes the
+//     store already carries, so the caller MUST NOT call NextBatch on
+//     this Driver again. The caller ends the run, and a restart
+//     replays from the last commit as it does after a cap-read error.
+//
 //   - Every other non-source error is a halt: a Domain.DecodeInput/Domain.Apply error, an encode
 //     error, ErrDAHashMismatch, ErrEffectsInvariant, ErrUnbatchable.
 //
-// Outside a reorg discard or a cap-read error, the store always equals
-// the last returned batch's PostStateRoot: cap evaluation
-// (admitCandidate) precedes Store.Apply, so the store never runs ahead
-// of a batch NextBatch has not yet returned. Those two cases break the
-// invariant: the store is then ahead of it by the dropped records'
-// writes. Restoring it is the rollback's job after a reorg and the
-// restart's job after a cap-read error, never the Driver's. While
-// d.open holds records the store is likewise ahead of the last returned
-// batch's PostStateRoot, by their writes, and the caller must not
-// commit.
+// Outside a reorg discard, a cap-read error or a store error, the
+// store always equals the last returned batch's PostStateRoot: cap and
+// check-byte evaluation precede Store.Apply, so the store never runs
+// ahead of a batch NextBatch has not yet returned. Those three
+// cases break the invariant: the store is then ahead of it by the
+// dropped records' writes. Restoring it is the rollback's job after a
+// reorg and the restart's job after a cap-read or store error, never
+// the Driver's. While d.open holds records the store is likewise ahead
+// of the last returned batch's PostStateRoot, by their writes, and the
+// caller must not commit.
 func (d *Driver) NextBatch() (Batch, bool, error) {
 	return d.nextBatch(0, false)
 }
 
-// NextBatchTo builds a batch that ends exactly on the input whose GlobalInputIndex is
-// lastInputSeq, the end of a batch Settlement already accepted. It closes on that record before
-// asking the source again, and never earlier: a drained source, a non-reorg source error and the
-// per-batch withdrawal cap and asset footprint do not close it, because Settlement checks no
-// withdrawal cap at acceptance and the accepted entry decides.
+// NextBatchTo builds a batch that ends exactly on the input whose
+// GlobalInputIndex is lastInputSeq, the end of a batch Settlement
+// already accepted. It closes on that record before asking the source
+// again, and never earlier: a drained source, a non-reorg source error
+// and the per-batch withdrawal cap, the asset footprint,
+// MaxBatchCheckBytes and MaxBatchHandOff do not close it, because
+// Settlement checks no withdrawal cap at acceptance and the accepted
+// entry decides.
 //
 // A drained source or a non-reorg source error with records accumulated keeps them in the Driver
 // and returns (Batch{}, false, nil) or the wrapped error; the next call resumes from them. A
@@ -260,6 +328,8 @@ func (d *Driver) nextBatch(to uint64, aligned bool) (Batch, bool, error) {
 	}
 
 	var records []applied
+	var checkTotal uint64
+	var handOff int
 	totals := batchTotals{}
 
 	if aligned {
@@ -267,7 +337,7 @@ func (d *Driver) nextBatch(to uint64, aligned bool) (Batch, bool, error) {
 		d.open = nil
 	}
 
-	if len(records) == 0 && d.carried != nil {
+	if d.carried != nil {
 		rec := *d.carried
 		d.carried = nil
 
@@ -287,6 +357,8 @@ func (d *Driver) nextBatch(to uint64, aligned bool) (Batch, bool, error) {
 			return Batch{}, false, err
 		}
 		records = append(records, rec)
+		checkTotal += rec.checkBytes
+		handOff += handOffCount(rec.eff)
 	}
 
 	closed := false
@@ -335,8 +407,21 @@ func (d *Driver) nextBatch(to uint64, aligned bool) (Batch, bool, error) {
 		if err != nil {
 			return Batch{}, false, err
 		}
+		if d.cfg.OnApplied != nil {
+			d.cfg.OnApplied(in.Ctx.GlobalInputIndex)
+		}
 
 		if !aligned {
+			// The first record is admitted whatever it counts or
+			// carries, so a lone input never fails on either budget.
+			if len(records) > 0 && checkTotal+rec.checkBytes > d.maxCheckBytes {
+				d.carried = &rec
+				break
+			}
+			if len(records) > 0 && handOff+handOffCount(rec.eff) > MaxBatchHandOff {
+				d.carried = &rec
+				break
+			}
 			admitted, err := admitCandidate(&totals, &rec, len(records) == 0)
 			if err != nil {
 				return Batch{}, false, err
@@ -352,6 +437,8 @@ func (d *Driver) nextBatch(to uint64, aligned bool) (Batch, bool, error) {
 			return Batch{}, false, err
 		}
 		records = append(records, rec)
+		checkTotal += rec.checkBytes
+		handOff += handOffCount(rec.eff)
 	}
 
 	if aligned && !closed {
@@ -408,14 +495,14 @@ func (d *Driver) computeRecord(in ledger.Input) (applied, error) {
 	}
 	rec.preStateRoot = pre
 
-	inputData, err := codec.CanonicalInput(in.Payload, d.cfg.RuntimeConfig)
+	inputData, err := codec.CanonicalInput(in.Payload, in.Ctx.RuntimeConfig)
 	if err != nil {
 		return applied{}, fmt.Errorf("batch: canonical input: %w", err)
 	}
 	rec.inputData = inputData
 	rec.inputHash = hashOf(crypto.Hash(inputData))
 
-	ci, err := codec.DecodeInput(inputData, d.cfg.RuntimeConfig)
+	ci, err := codec.DecodeInput(inputData, in.Ctx.RuntimeConfig)
 	switch {
 	case err == nil:
 		rec.depositAsset, rec.depositAmount = depositOf(ci.Args)
@@ -449,46 +536,67 @@ func (d *Driver) computeRecord(in ledger.Input) (applied, error) {
 	}
 	rec.caps = caps
 
-	keys := witnessKeys(acc.Witnesses(), eff.StateDiff)
+	observed := acc.Witnesses()
+	read := make(map[trie.Path]bool, len(observed))
+	for _, w := range observed {
+		read[w.Path] = w.Read
+	}
+	keys := witnessKeys(observed, eff.StateDiff)
 	witnesses := make([]codec.WitnessEntry, 0, len(keys))
 	for _, k := range keys {
 		present, value, proof, err := d.cfg.Store.Prove(k)
 		if err != nil {
 			return applied{}, fmt.Errorf("batch: prove: %w", err)
 		}
-		if !present {
-			value = nil
-		} else if value == nil {
-			value = []byte{}
+		w := codec.WitnessEntry{DerivedKey: k, Proof: proof}
+		switch {
+		case !present:
+			w.Form = codec.WitnessAbsent
+		case read[k]:
+			w.Form = codec.WitnessValue
+			w.Value = value
+			if w.Value == nil {
+				w.Value = []byte{}
+			}
+		default:
+			w.Form = codec.WitnessLengthAndHash
+			w.ValueLen = uint32(len(value))
+			w.ValueHash = hashOf(crypto.Hash(value))
 		}
-		witnesses = append(witnesses, codec.WitnessEntry{DerivedKey: k, Value: value, Proof: proof})
+		witnesses = append(witnesses, w)
 	}
 	rec.witnesses = witnesses
+
+	br := codec.BundleInputRecord{GlobalInputIndex: in.Ctx.GlobalInputIndex, InputData: inputData, Witnesses: witnesses}
+	if codec.HasChunkData(inputData) {
+		br.ChunkData = in.Ctx.SourceData
+	}
+	rec.checkBytes = checkBytes(br, in.Ctx.RuntimeConfig)
 
 	return rec, nil
 }
 
-// withdrawalCaps returns the cap in.Ctx.Caps answers for each asset eff
-// holds a contract L1Withdrawal in (a non-zero SourceContract, any
-// amount), in one lookup: the cap plugins/wasm's step 5a checked the
-// input against. A refund needs no cap. It returns nil when eff holds
-// no contract withdrawal.
+// withdrawalCaps returns the cap in.Ctx.Caps answers for each asset
+// eff holds a capped message in (debitOf), of any amount, in one
+// lookup. For a contract withdrawal it is the cap plugins/wasm's step
+// 5a checked the input against. A refund needs no cap. It returns nil
+// when eff holds no capped message.
 func withdrawalCaps(in ledger.Input, eff domain.Effects) (map[codec.AssetID]codec.U256, error) {
 	var assets []codec.AssetID
 	seen := map[codec.AssetID]bool{}
 	for _, m := range eff.OutboxMessages {
-		w, ok := m.Target.(codec.L1Withdrawal)
-		if !ok || m.SourceContract == (types.Hash{}) || seen[w.Asset] {
+		asset, _, capped, ok := debitOf(m)
+		if !ok || !capped || seen[asset] {
 			continue
 		}
-		seen[w.Asset] = true
-		assets = append(assets, w.Asset)
+		seen[asset] = true
+		assets = append(assets, asset)
 	}
 	if len(assets) == 0 {
 		return nil, nil
 	}
 	if in.Ctx.Caps == nil {
-		return nil, fmt.Errorf("batch: input %d withdraws asset %x with no cap lookup", in.Ctx.GlobalInputIndex, assets[0])
+		return nil, fmt.Errorf("batch: input %d debits asset %x with no cap lookup", in.Ctx.GlobalInputIndex, assets[0])
 	}
 	vals, err := in.Ctx.Caps.MaxBatchWithdrawals(assets)
 	if err != nil {
@@ -499,6 +607,18 @@ func withdrawalCaps(in ledger.Input, eff domain.Effects) (map[codec.AssetID]code
 		caps[a] = vals[i]
 	}
 	return caps, nil
+}
+
+// handOffCount returns how many of eff's outbox messages a hand-off
+// carries: its withdrawals and burns.
+func handOffCount(eff domain.Effects) int {
+	n := 0
+	for _, m := range eff.OutboxMessages {
+		if _, _, _, ok := debitOf(m); ok {
+			n++
+		}
+	}
+	return n
 }
 
 // finishApply applies the record: on SUCCESS, Store.Apply and refresh
@@ -529,7 +649,7 @@ func (d *Driver) finishApply(rec applied) (applied, error) {
 		ReturnData:       rec.eff.ReturnData,
 		ClaimedDeposit:   rec.eff.ClaimedDeposit,
 	}
-	encoded, err := result.Encode(d.cfg.RuntimeConfig)
+	encoded, err := result.Encode(rec.input.Ctx.RuntimeConfig)
 	if err != nil {
 		return applied{}, fmt.Errorf("batch: encode execution result: %w", err)
 	}
@@ -544,7 +664,9 @@ func (d *Driver) finishApply(rec applied) (applied, error) {
 // most one L1Withdrawal at outbox index 0 with a zero SourceContract.
 // A SUCCESS eff must claim no more than depositAmount. The batch
 // driver halts on the error, and a simulator answers it as a failed
-// simulation.
+// simulation. Because a refund is at most its own input's deposit, any
+// subset of an admitted batch's inputs also passes the per-batch refund
+// check, which the runtime's re-cut relies on.
 func CheckEffects(eff domain.Effects, depositAmount codec.U256) error {
 	if eff.Status != codec.StatusSuccess {
 		return checkNonSuccessInvariant(eff)

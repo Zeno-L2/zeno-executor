@@ -51,7 +51,7 @@ func BenchmarkOpenSnapshot(b *testing.B) {
 		if err != nil {
 			b.Fatalf("read snapshot: %v", err)
 		}
-		_, leafmap, err := decodeSnapshot(body)
+		_, leafmap, err := decodeSnapshot(body, nil)
 		if err != nil {
 			b.Fatalf("decodeSnapshot: %v", err)
 		}

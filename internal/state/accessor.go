@@ -20,6 +20,9 @@ type Witness struct {
 	Path    trie.Path
 	Present bool
 	Value   []byte
+	// Read reports whether Read has observed the path. The path's witness entry carries the
+	// value only then; a path only Len observed carries its length and hash.
+	Read bool
 }
 
 // Accessor is the witnessing, read-only domain.StateAccess implementation supplied to a
@@ -37,7 +40,7 @@ type Accessor struct {
 }
 
 // Read returns the value stored at path against the accessor's snapshot, recording the
-// observation as a witness.
+// observation as a witness and marking the witness Read.
 func (a *Accessor) Read(path domain.Path) ([]byte, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -45,12 +48,12 @@ func (a *Accessor) Read(path domain.Path) ([]byte, bool, error) {
 		return nil, false, ErrAccessorReleased
 	}
 	value, present := a.leaves[trie.Path(path)]
-	a.record(trie.Path(path), present, value)
+	a.record(trie.Path(path), present, value, true)
 	return value, present, nil
 }
 
 // Len returns the length of the value stored at path against the accessor's snapshot,
-// recording the observation as a witness.
+// recording the observation as a witness. It does not mark the witness Read.
 func (a *Accessor) Len(path domain.Path) (int, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -58,7 +61,7 @@ func (a *Accessor) Len(path domain.Path) (int, bool, error) {
 		return 0, false, ErrAccessorReleased
 	}
 	value, present := a.leaves[trie.Path(path)]
-	a.record(trie.Path(path), present, value)
+	a.record(trie.Path(path), present, value, false)
 	if !present {
 		return 0, false, nil
 	}
@@ -66,12 +69,18 @@ func (a *Accessor) Len(path domain.Path) (int, bool, error) {
 }
 
 // record stores the first observation of path; later observations within the same input are
-// necessarily identical, since the snapshot is immutable for the accessor's lifetime.
-func (a *Accessor) record(path trie.Path, present bool, value []byte) {
-	if _, seen := a.witnesses[path]; seen {
+// necessarily identical, since the snapshot is immutable for the accessor's lifetime. read is
+// true when the observer is Read: the first observation sets the witness's Read to it, and a
+// later one with read true sets it. Nothing clears it.
+func (a *Accessor) record(path trie.Path, present bool, value []byte, read bool) {
+	if w, seen := a.witnesses[path]; seen {
+		if read && !w.Read {
+			w.Read = true
+			a.witnesses[path] = w
+		}
 		return
 	}
-	a.witnesses[path] = Witness{Path: path, Present: present, Value: value}
+	a.witnesses[path] = Witness{Path: path, Present: present, Value: value, Read: read}
 }
 
 // Witnesses returns every path observed during this accessor's lifetime, ascending by path

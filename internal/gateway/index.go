@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -31,7 +32,7 @@ const (
 	pfxDAHash    = "B/"  // daHash
 	pfxInput     = "n/"  // g
 	pfxSendHash  = "s/"  // sendHash, first writer wins
-	pfxSender    = "S/"  // sendHash, kept for good
+	pfxSender    = "S/"  // sendHash: sender(20) ‖ bound input hash(32), kept for good
 	pfxKind      = "k/"  // kind(1) g
 	pfxSenderIdx = "a/"  // sender(20) g
 	pfxContract  = "c/"  // contractId(32) g
@@ -52,10 +53,10 @@ const (
 	keyMetaSchema = "meta/schema"
 )
 
-// indexSchema is the version of the index's key set. A build that
-// changes the keys it stores raises it, and a cache of another
-// version is rebuilt.
-const indexSchema = 2
+// indexSchema is the version of the index's key set and of the checks
+// an indexed batch has passed. A build that changes either raises it,
+// and a cache of another version is rebuilt.
+const indexSchema = 4
 
 // manifestValue is one batch's manifest: the daHash and receiptRoot
 // it was indexed from, whether Settlement had accepted it, and every
@@ -351,7 +352,7 @@ type indexBatch struct {
 	want         expect
 	preStateRoot types.Hash
 	inputs       []batchInput
-	cfg          codec.RuntimeConfig // the domain's pinned runtimeConfig
+	confirmed    uint64 // the confirmed height the batch is read at
 }
 
 // sameIdentity reports whether a batch with daHash and receiptRoot is
@@ -369,8 +370,8 @@ var syncWrite = &opt.WriteOptions{Sync: true}
 // add indexes batch b, reading any sender it lacks from the sender
 // source under ctx. A batch the index already holds with the same
 // daHash and receiptRoot is kept, and its manifest is marked accepted
-// when accepted is set. A batch that names a send that is not an input
-// of the domain returns an error wrapping errNotDomainInput.
+// when accepted is set. A batch whose record's input is not the input
+// of the L1 send it names returns an error wrapping errNotDomainInput.
 func (x *Index) add(ctx context.Context, b indexBatch, accepted bool) error {
 	v := x.live()
 	m, ok, err := v.marker()
@@ -429,7 +430,7 @@ func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted 
 	hashes := make([]types.Hash, len(b.inputs))
 	for i, in := range b.inputs {
 		copy(hashes[i][:], in.inputData[1:33])
-		s, err := x.sender(ctx, b.domainID, hashes[i])
+		s, err := x.sender(ctx, b.domainID, hashes[i], in.inputData, in.cfg, b.confirmed)
 		if err != nil {
 			return fmt.Errorf("read the L1 sender of send %s: %w", hashes[i], err)
 		}
@@ -491,7 +492,7 @@ func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted 
 				put(ikey(pfxOutboxTo, w.RecipientL1[:], be64(g), jb), nil)
 			}
 		}
-		if err := x.deployKeys(put, putFirst, in, sender, b.cfg); err != nil {
+		if err := x.deployKeys(put, putFirst, in, sender); err != nil {
 			return err
 		}
 	}
@@ -528,11 +529,11 @@ func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted 
 // deployKeys adds the keys of a successful call to WASM_DEPLOYER: a
 // chunked call's payload, and the deploy, deployer, owner-set and code
 // keys of its op.
-func (x *Index) deployKeys(put func(k, v []byte), putFirst func(k, v []byte) error, in batchInput, sender types.Address, cfg codec.RuntimeConfig) error {
+func (x *Index) deployKeys(put func(k, v []byte), putFirst func(k, v []byte) error, in batchInput, sender types.Address) error {
 	if in.receipt.Status != codec.StatusSuccess {
 		return nil
 	}
-	dec, err := codec.DecodeInput(in.inputData, cfg)
+	dec, err := codec.DecodeInput(in.inputData, in.cfg)
 	if err != nil {
 		return nil
 	}
@@ -578,31 +579,46 @@ func (x *Index) deployKeys(put func(k, v []byte), putFirst func(k, v []byte) err
 	return nil
 }
 
-// sender returns the L1 sender of send h, from the index when it is
-// stored and otherwise from the sender source, which it then stores.
-func (x *Index) sender(ctx context.Context, domainID uint32, h types.Hash) (types.Address, error) {
+// sender returns the L1 sender of send h once inputData, the input
+// data of a record that names h, is bound to it. The index keeps, for
+// good, h's sender and the hash of the input data the sender source
+// last bound to h. Input data with that hash is not read again. Any
+// other input data, or a kept value that holds a sender alone, is
+// bound by the sender source, and a successful bind replaces the kept
+// value.
+func (x *Index) sender(ctx context.Context, domainID uint32, h types.Hash, inputData []byte, cfg codec.RuntimeConfig, confirmed uint64) (types.Address, error) {
 	key := ikey(pfxSender, h[:])
+	inputHash := types.NewHash(inputData)
 	b, ok, err := x.live().get(key)
 	if err != nil {
 		return types.Address{}, err
 	}
 	if ok {
-		if len(b) != types.AddressSize {
-			return types.Address{}, damaged(key, fmt.Errorf("value is %d bytes, not %d", len(b), types.AddressSize))
+		switch len(b) {
+		case types.AddressSize + types.HashSize:
+			if bytes.Equal(b[types.AddressSize:], inputHash[:]) {
+				a, err := types.BytesToAddress(b[:types.AddressSize])
+				if err != nil {
+					return types.Address{}, damaged(key, err)
+				}
+				return a, nil
+			}
+		case types.AddressSize:
+		default:
+			return types.Address{}, damaged(key, fmt.Errorf("value is %d bytes, not %d or %d", len(b), types.AddressSize, types.AddressSize+types.HashSize))
 		}
-		a, err := types.BytesToAddress(b)
-		if err != nil {
-			return types.Address{}, damaged(key, err)
-		}
-		return a, nil
 	}
-	addr, err := withDeadline(ctx, x.timeout, func() (types.Address, error) {
-		return x.senders.Sender(domainID, h)
+	// Cancelling rctx when the deadline passes stops an abandoned bind
+	// before its next node read.
+	rctx, cancel := context.WithTimeout(ctx, x.timeout)
+	defer cancel()
+	addr, err := withDeadline(rctx, x.timeout, func() (types.Address, error) {
+		return x.senders.Sender(rctx, domainID, h, inputData, cfg, confirmed)
 	})
 	if err != nil {
 		return types.Address{}, err
 	}
-	if err := x.db.Put(key, addr[:], &opt.WriteOptions{Sync: false}); err != nil {
+	if err := x.db.Put(key, append(append([]byte(nil), addr[:]...), inputHash[:]...), &opt.WriteOptions{Sync: false}); err != nil {
 		return types.Address{}, err
 	}
 	return addr, nil

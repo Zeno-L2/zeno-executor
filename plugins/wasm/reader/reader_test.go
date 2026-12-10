@@ -47,7 +47,7 @@ func h32(b ...[]byte) types.Hash {
 	return h
 }
 
-func (f *fakeContext) RuntimeConfig() codec.RuntimeConfig { return codec.Phase1RuntimeConfig }
+func (f *fakeContext) RuntimeConfig() codec.RuntimeConfig { return codec.Phase1RuntimeConfig() }
 
 func (f *fakeContext) Read(p domain.Path) ([]byte, bool, error) {
 	f.reads = append(f.reads, p)
@@ -78,7 +78,7 @@ func (f *fakeContext) deployerCall(in domain.IndexedInput) (codec.DeployerCall, 
 	if in.Receipt.Status != codec.StatusSuccess {
 		return codec.DeployerCall{}, false
 	}
-	dec, err := codec.DecodeInput(in.InputData, codec.Phase1RuntimeConfig)
+	dec, err := codec.DecodeInput(in.InputData, codec.Phase1RuntimeConfig())
 	if err != nil {
 		return codec.DeployerCall{}, false
 	}
@@ -154,7 +154,7 @@ func (f *fakeContext) ChunkData(g uint64) ([]byte, error) {
 // add appends an input and returns its global index.
 func (f *fakeContext) add(sender types.Address, args codec.InputArgs, status codec.Status, contract types.Hash) uint64 {
 	g := uint64(len(f.inputs)) + 1
-	data, err := codec.Input{SourceAccountBlockHash: h32([]byte{byte(g)}), Args: args}.Encode(codec.Phase1RuntimeConfig)
+	data, err := codec.Input{SourceAccountBlockHash: h32([]byte{byte(g)}), Args: args}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		panic(err)
 	}
@@ -247,11 +247,11 @@ func TestDescribeInput(t *testing.T) {
 	}
 	r := New("test")
 	for _, c := range cases {
-		data, err := codec.Input{SourceAccountBlockHash: src, Args: c.args}.Encode(codec.Phase1RuntimeConfig)
+		data, err := codec.Input{SourceAccountBlockHash: src, Args: c.args}.Encode(codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := r.DescribeInput(data, codec.Phase1RuntimeConfig)
+		got, err := r.DescribeInput(data, codec.Phase1RuntimeConfig())
 		if err != nil {
 			t.Fatalf("kind %d: %v", c.args.Kind(), err)
 		}
@@ -265,14 +265,14 @@ func TestDescribeInput(t *testing.T) {
 	}
 	// Kind 6 has no description, whether the codec decodes it or not.
 	retired := append([]byte{6}, make([]byte, 84)...)
-	if _, err := r.DescribeInput(retired, codec.Phase1RuntimeConfig); err == nil {
+	if _, err := r.DescribeInput(retired, codec.Phase1RuntimeConfig()); err == nil {
 		t.Fatal("a kind 6 encoding was described")
 	}
 	bad := append([]byte{9}, src[:]...)
-	if _, err := r.DescribeInput(bad, codec.Phase1RuntimeConfig); !errors.Is(err, codec.ErrInvalidKind) {
+	if _, err := r.DescribeInput(bad, codec.Phase1RuntimeConfig()); !errors.Is(err, codec.ErrInvalidKind) {
 		t.Fatalf("kind 9: err = %v, want ErrInvalidKind", err)
 	}
-	if _, err := r.DescribeInput([]byte{0}, codec.Phase1RuntimeConfig); err == nil {
+	if _, err := r.DescribeInput([]byte{0}, codec.Phase1RuntimeConfig()); err == nil {
 		t.Fatal("a truncated input decoded")
 	}
 }
@@ -280,7 +280,7 @@ func TestDescribeInput(t *testing.T) {
 // An input encoded under a raised max_call_payload describes under that
 // config and fails under the Phase 1 one.
 func TestDescribeInputUsesGivenConfig(t *testing.T) {
-	raised := codec.Phase1RuntimeConfig
+	raised := codec.Phase1RuntimeConfig()
 	raised.MaxCallPayload = 8193
 	data, err := codec.Input{SourceAccountBlockHash: types.Hash{0x51}, Args: codec.CallL2Args{Payload: make([]byte, 8193)}}.Encode(raised)
 	if err != nil {
@@ -290,7 +290,7 @@ func TestDescribeInputUsesGivenConfig(t *testing.T) {
 	if _, err := r.DescribeInput(data, raised); err != nil {
 		t.Fatalf("DescribeInput under the raised config: %v", err)
 	}
-	if _, err := r.DescribeInput(data, codec.Phase1RuntimeConfig); !errors.Is(err, codec.ErrLimitExceeded) {
+	if _, err := r.DescribeInput(data, codec.Phase1RuntimeConfig()); !errors.Is(err, codec.ErrLimitExceeded) {
 		t.Fatalf("DescribeInput under the Phase 1 config = %v, want ErrLimitExceeded", err)
 	}
 }

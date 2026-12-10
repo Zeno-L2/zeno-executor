@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -514,4 +515,47 @@ func TestWSShutdown(t *testing.T) {
 		c.requireClose(websocket.CloseGoingAway)
 		wait(t, done)
 	})
+}
+
+func TestWSPanicReleasesSlots(t *testing.T) {
+	s, _, tm := newTestServer(t, nil, genesisChain(t))
+	tm.failWith = errors.New("boom")
+	s.logf = func(string, ...any) { panic("log") }
+	hs, addr := serveHTTP(t, s, func(h *http.Server) { h.ErrorLog = log.New(io.Discard, "", 0) })
+	c := newWSClient(t, addr)
+	c.subscribeOK(`["heads",1]`)
+	c.send(`{"jsonrpc":"2.0","method":"test_fail","id":2}`)
+	it, ok := c.recv(5 * time.Second)
+	if !ok || it.err == nil {
+		t.Fatalf("item = %s %v (%v), want the connection closed", it.msg, it.err, ok)
+	}
+	released := func() bool {
+		s.wsMu.Lock()
+		defer s.wsMu.Unlock()
+		return len(s.sem) == 0 && len(s.wsSem) == 0 && len(s.conns) == 0 && len(s.subs) == 0 && s.wsOpen == 0
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !released() {
+		if time.Now().After(deadline) {
+			s.wsMu.Lock()
+			defer s.wsMu.Unlock()
+			t.Fatalf("not released: sem %d wsSem %d conns %d subs %d open %d", len(s.sem), len(s.wsSem), len(s.conns), len(s.subs), s.wsOpen)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c2 := newWSClient(t, addr)
+	c2.send(echoReq(3))
+	if got, want := string(c2.next()), okResp("3", "[3]"); got != want {
+		t.Fatalf("response = %s, want %s", got, want)
+	}
+	done := make(chan struct{})
+	go func() {
+		s.Shutdown(hs)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown did not return within 5 s")
+	}
 }

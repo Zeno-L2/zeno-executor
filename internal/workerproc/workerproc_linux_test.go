@@ -4,7 +4,9 @@ package workerproc
 
 import (
 	"io"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,7 +20,7 @@ func enforcedHost(t *testing.T) (*Host, string) {
 	t.Helper()
 
 	h := NewHost()
-	limits, uids, reason := h.Enforcement()
+	limits, uids, _, reason := h.Enforcement()
 	if !limits || !uids {
 		t.Skipf("enforcement off: %s", reason)
 	}
@@ -136,6 +138,62 @@ func TestLinuxUnderLimitExitsCleanAndLimitsAreWritten(t *testing.T) {
 	cpuMax := readTrimmed(t, filepath.Join(leaf, "cpu.max"))
 	if cpuMax != "50000 100000" {
 		t.Fatalf("cpu.max: got %q, want %q", cpuMax, "50000 100000")
+	}
+	pids := readTrimmed(t, filepath.Join(leaf, "pids.max"))
+	if pids != "1024" {
+		t.Fatalf("pids.max: got %q, want %q", pids, "1024")
+	}
+}
+
+func TestLinuxWorkerHasNoNetwork(t *testing.T) {
+	h, path := enforcedHost(t)
+	if _, _, netns, reason := h.Enforcement(); !netns {
+		t.Skip("network namespaces off: " + reason)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	addr := ln.Addr().String()
+
+	control, conn := startHelper(t, &Host{}, helperSpec("dial", addr, nil))
+	conn.Close()
+	if exit := control.Wait(); exit.Code != 0 {
+		t.Fatalf("control worker without a namespace: got %+v, want exit code 0", exit)
+	}
+
+	p, conn := startLinuxHelper(t, h, linuxHelperSpec(path, "workerproc-test-no-network", "dial", addr, Limits{}, nil))
+	conn.Close()
+	if exit := p.Wait(); exit.Code != 101 {
+		t.Fatalf("isolated worker: got %+v, want exit code 101 (no route to the listener)", exit)
+	}
+}
+
+func TestLinuxConfigureRequestsANetworkNamespace(t *testing.T) {
+	for _, netns := range []bool{true, false} {
+		t.Run(strconv.FormatBool(netns), func(t *testing.T) {
+			h := &Host{uids: true, netns: netns}
+			cmd := &exec.Cmd{SysProcAttr: &syscall.SysProcAttr{}}
+			release, err := h.configure(cmd, Spec{UID: 10001}, &Process{})
+			release()
+			if err != nil {
+				t.Fatalf("configure: %v", err)
+			}
+			if got := cmd.SysProcAttr.Cloneflags&syscall.CLONE_NEWNET != 0; got != netns {
+				t.Fatalf("CLONE_NEWNET requested: got %v, want %v", got, netns)
+			}
+		})
 	}
 }
 
@@ -376,4 +434,54 @@ func TestLinuxConfigureGuardsRejectBeforeTouchingCgroupTree(t *testing.T) {
 		run(t, func(s *Spec) { s.Limits.CPUs = 0 })
 		assertNoLeaf(t, baseName)
 	})
+}
+
+func TestLinuxNonRootHostEnforcesNothing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("runs as a non-root user")
+	}
+
+	limits, uids, netns, reason := NewHost().Enforcement()
+	if limits || uids || netns || reason != "not running as root" {
+		t.Fatalf("Enforcement: got (%v, %v, %v, %q), want (false, false, false, %q)", limits, uids, netns, reason, "not running as root")
+	}
+}
+
+// TestLinuxHostWithoutThePidsControllerHasLimitsOff moves this process
+// into a child cgroup whose parent no longer delegates pids, then
+// checks that the host reports limits off and names pids.
+func TestLinuxHostWithoutThePidsControllerHasLimitsOff(t *testing.T) {
+	h := NewHost()
+	if limits, uids, _, reason := h.Enforcement(); !limits || !uids {
+		t.Skipf("enforcement off: %s", reason)
+	}
+	root := h.cgroup
+	child := filepath.Join(root, "no-pids")
+	pid := strconv.Itoa(os.Getpid())
+
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Skipf("mkdir %s: %v", child, err)
+	}
+	t.Cleanup(func() {
+		if err := os.WriteFile(filepath.Join(root, "supervisor", "cgroup.procs"), []byte(pid), 0o644); err != nil {
+			t.Errorf("move back: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte("+pids"), 0o644); err != nil {
+			t.Errorf("re-enable pids: %v", err)
+		}
+		if err := os.Remove(child); err != nil {
+			t.Errorf("remove %s: %v", child, err)
+		}
+	})
+	if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte("-pids"), 0o644); err != nil {
+		t.Skipf("disable pids: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(child, "cgroup.procs"), []byte(pid), 0o644); err != nil {
+		t.Skipf("move into %s: %v", child, err)
+	}
+
+	limits, uids, _, reason := NewHost().Enforcement()
+	if limits || !uids || !strings.Contains(reason, "pids") {
+		t.Fatalf("Enforcement: got limits %v, uids %v, reason %q, want limits off, uids on and a reason naming pids", limits, uids, reason)
+	}
 }

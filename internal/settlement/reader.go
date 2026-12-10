@@ -5,7 +5,9 @@ package settlement
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/trie"
@@ -18,13 +20,30 @@ import (
 
 // Reader opens verified views of Settlement storage at confirmed heights.
 type Reader struct {
-	c *znnd.Client
+	c     *znnd.Client
+	sends sendCache
 }
 
 // NewReader returns a reader over c.
 func NewReader(c *znnd.Client) *Reader {
 	return &Reader{c: c}
 }
+
+// ErrStateNotRetained marks a proof read the node cannot serve because
+// it no longer holds the state version at that height: its state tree
+// is pruned. Replaying Settlement's history needs a node that keeps
+// every version.
+var ErrStateNotRetained = errors.New("the node no longer holds that state version; the gateway needs a znnd node that keeps every state-tree version (StateTreeArchive = true)")
+
+// ErrNoStateRoot marks a momentum before the StateRootSpork: its
+// header carries no state root, so no Settlement state can be proven
+// at it, and no domain exists there.
+var ErrNoStateRoot = errors.New("the momentum predates the StateRootSpork and carries no state root")
+
+// nodeNoVersion is the text in go-zenon's answer to a proof request
+// for a height its state tree no longer retains ("trie: no such
+// version").
+const nodeNoVersion = "no such version"
 
 // halted marks a consistency fault: data the node returned contradicts the header, or fails to
 // verify against it. The executor stops until an operator acts.
@@ -66,7 +85,7 @@ func (r *Reader) At(height uint64) (*View, error) {
 		return nil, err
 	}
 	if m.Version < nom.StateRootMomentumVersion {
-		return nil, fmt.Errorf("settlement: StateRootSpork is not active at height %d (momentum version %d)", height, m.Version)
+		return nil, fmt.Errorf("settlement: StateRootSpork is not active at height %d (momentum version %d): %w", height, m.Version, ErrNoStateRoot)
 	}
 	return &View{Height: height, c: r.c, root: m.StateRoot, time: m.TimestampUnix, hash: m.Hash}, nil
 }
@@ -138,10 +157,13 @@ func (v *View) readAt(contract types.Address, key []byte) ([]byte, error) {
 	raw := append(append(append([]byte{0x03}, contract.Bytes()...), 0x04), key...)
 	p, err := v.c.Proof(v.Height, raw)
 	if err != nil {
+		if strings.Contains(err.Error(), nodeNoVersion) {
+			return nil, fmt.Errorf("settlement: proof at height %d: %w: %w", v.Height, ErrStateNotRetained, err)
+		}
 		return nil, err
 	}
 	if p.Root != v.root {
-		return nil, halted(v.Height, "proof root %s differs from the header state root %s", p.Root, v.root)
+		return nil, v.guard(halted(v.Height, "proof root %s differs from the header state root %s", p.Root, v.root))
 	}
 	path := trie.Path(types.NewHash(raw))
 	var ok bool
@@ -151,15 +173,30 @@ func (v *View) readAt(contract types.Address, key []byte) ([]byte, error) {
 		ok, err = trie.VerifyProofByPath(v.root, path, p.Value, p.Proof)
 	}
 	if err != nil {
-		return nil, halted(v.Height, "proof verification failed: %v", err)
+		return nil, v.guard(halted(v.Height, "proof verification failed: %v", err))
 	}
 	if !ok {
-		return nil, halted(v.Height, "proof does not verify against the header state root")
+		return nil, v.guard(halted(v.Height, "proof does not verify against the header state root"))
 	}
 	if len(p.Value) == 0 {
 		return nil, nil
 	}
 	return p.Value, nil
+}
+
+// guard returns err unchanged unless it wraps recovery.ErrHalted and
+// the view knows its momentum's hash. Then it re-fetches the momentum
+// at v.Height, and returns the plain error from Reader.unchanged when
+// the node no longer serves that momentum, so endpoint skew is retried
+// rather than halting the domain.
+func (v *View) guard(err error) error {
+	if err == nil || v.hash == (types.Hash{}) || !errors.Is(err, recovery.ErrHalted) {
+		return err
+	}
+	if uerr := (&Reader{c: v.c}).unchanged(v.Height, v.hash); uerr != nil {
+		return uerr
+	}
+	return err
 }
 
 // unpack decodes a proven value into out.

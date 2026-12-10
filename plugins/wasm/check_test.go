@@ -17,7 +17,7 @@ import (
 func finalizeEffects(t *testing.T, raw, metadata []byte) domain.Effects {
 	t.Helper()
 	p := newTestPlugin(t)
-	ctx := domain.InputContext{L1Sender: types.Address{1}}
+	ctx := domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), L1Sender: types.Address{1}}
 	eff, err := p.Apply(&mapState{}, chunkedDeployer(ctx, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: raw}))
 	if err != nil {
 		t.Fatalf("Apply: %v", err)

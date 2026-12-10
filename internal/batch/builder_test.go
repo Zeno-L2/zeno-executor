@@ -7,12 +7,14 @@ import (
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/trie"
+	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 	"github.com/zenon-network/go-zenon/vm/embedded/implementation"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
+	"github.com/Zeno-L2/zeno-executor/internal/state"
 )
 
 // --- test 3: absent read produces a verifiable non-inclusion witness ---
@@ -37,7 +39,7 @@ func TestBuilderAbsentReadWitness(t *testing.T) {
 		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
 	}
 
-	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -104,7 +106,7 @@ func TestBuilderWitnessValuePresentPresentEmptyAbsent(t *testing.T) {
 		t.Fatalf("len(Receipts) = %d, want 2", len(got.Receipts))
 	}
 
-	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -295,4 +297,55 @@ func TestBuilderFeeTotalAtFullWidthIsExact(t *testing.T) {
 	if err := settlementValidates(t, got.Commitment); err != nil {
 		t.Fatalf("Settlement validation: %v", err)
 	}
+}
+
+func TestCheckBytes(t *testing.T) {
+	cfg := codec.Phase1RuntimeConfig()
+	store := openTestStore(t)
+	leaf := bytes.Repeat([]byte{0x80}, 1000)
+	if _, err := store.Apply([]domain.StateDiffEntry{{Path: pathN(0x80), Value: leaf}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	prove := func(s *state.Store, p trie.Path) []byte {
+		t.Helper()
+		_, _, proof, err := s.Prove(p)
+		if err != nil {
+			t.Fatalf("Prove: %v", err)
+		}
+		return proof
+	}
+	absentProof := prove(store, pathN(0x01))
+	presentProof := prove(store, pathN(0x80))
+
+	t.Run("counts the record, the result bound, form 2 values and absence leaves", func(t *testing.T) {
+		br := codec.BundleInputRecord{
+			InputData: []byte("input-0"),
+			Witnesses: []codec.WitnessEntry{
+				{DerivedKey: pathN(0x01), Form: codec.WitnessAbsent, Proof: absentProof},
+				{DerivedKey: pathN(0x80), Form: codec.WitnessLengthAndHash, ValueLen: 1000, ValueHash: types.NewHash(leaf), Proof: presentProof},
+				{DerivedKey: pathN(0x90), Form: codec.WitnessValue, Value: []byte("abc"), Proof: presentProof},
+			},
+		}
+		withResult := br
+		withResult.ExecutionResult = make([]byte, cfg.MaxExecutionResult)
+		enc, err := codec.EncodeBundle([]codec.BundleInputRecord{withResult}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeBundle: %v", err)
+		}
+		if got, want := checkBytes(br, cfg), uint64(len(enc))+1000+1000; got != want {
+			t.Fatalf("checkBytes = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("absence leaf length", func(t *testing.T) {
+		if got := absenceLeafLen(absentProof); got != 1000 {
+			t.Fatalf("kind 2 proof: %d, want 1000", got)
+		}
+		if got := absenceLeafLen(presentProof); got != 0 {
+			t.Fatalf("kind 1 proof: %d, want 0", got)
+		}
+		if got := absenceLeafLen(prove(openTestStore(t), pathN(0x01))); got != 0 {
+			t.Fatalf("kind 0 proof: %d, want 0", got)
+		}
+	})
 }

@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -179,5 +184,76 @@ func TestRunLineTooLong(t *testing.T) {
 	code, out, _ := exec(t, strings.Repeat("a", 4<<20+10)+"\n", "run")
 	if code != 1 || !strings.Contains(out, `"line exceeds 4 MiB"`) {
 		t.Fatalf("long line: %d %q", code, out[:min(len(out), 200)])
+	}
+}
+
+func TestServePrintsAPerSessionToken(t *testing.T) {
+	cancels := make(chan context.CancelFunc, 1)
+	orig := notifyContext
+	notifyContext = func(parent context.Context, sig ...os.Signal) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(parent)
+		cancels <- cancel
+		return ctx, cancel
+	}
+	t.Cleanup(func() { notifyContext = orig })
+
+	tokenRe := regexp.MustCompile(`^[0-9a-f]{64}$`)
+	var tokens []string
+	for i := 0; i < 2; i++ {
+		pr, pw := io.Pipe()
+		var stderr bytes.Buffer
+		exit := make(chan int, 1)
+		go func() {
+			code := run([]string{"serve", "--listen", "127.0.0.1:0"}, strings.NewReader(""), pw, &stderr)
+			pw.Close()
+			exit <- code
+		}()
+		line, err := bufio.NewReader(pr).ReadString('\n')
+		if err != nil {
+			t.Fatalf("read the start-up line: %v (exit %d, stderr %q)", err, <-exit, stderr.String())
+		}
+		var info map[string]string
+		if err := json.Unmarshal([]byte(line), &info); err != nil {
+			t.Fatalf("start-up line %q: %v", line, err)
+		}
+		token := info["token"]
+		if !tokenRe.MatchString(token) {
+			t.Fatalf("token = %q, want 64 hex digits", token)
+		}
+		tokens = append(tokens, token)
+
+		client := http.Client{Timeout: 10 * time.Second}
+		url := "http://" + info["listen"] + "/v1/version"
+		resp, err := client.Get(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Fatalf("GET without a token = %d, want 401", resp.StatusCode)
+		}
+		req, _ := http.NewRequest("GET", url, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err = client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET with the token = %d, want 200", resp.StatusCode)
+		}
+
+		(<-cancels)()
+		select {
+		case code := <-exit:
+			if code != 0 {
+				t.Fatalf("serve exit = %d, want 0 (stderr %q)", code, stderr.String())
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("serve did not stop within 10s")
+		}
+	}
+	if tokens[0] == tokens[1] {
+		t.Fatalf("two runs printed the same token %s", tokens[0])
 	}
 }

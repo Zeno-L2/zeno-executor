@@ -93,54 +93,63 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	closing := s.wsClosing
 	s.wsMu.Unlock()
 	go s.writeLoop(c)
+	// Deferred, so a panic while serving a message still ends the
+	// writer and forgets the connection and its subscriptions.
+	defer func() {
+		c.end(0, "")
+		<-c.done
+		s.wsMu.Lock()
+		for _, sub := range c.subs {
+			delete(s.subs, sub)
+		}
+		delete(s.conns, c)
+		s.wsMu.Unlock()
+	}()
 	if closing {
 		c.end(websocket.CloseGoingAway, "the gateway is shutting down")
-	}
-
-	take := func(sem chan struct{}) bool {
-		select {
-		case sem <- struct{}{}:
-			return true
-		case <-c.ctx.Done():
-			return false
-		}
 	}
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(s.wsPongWait))
 		_, msg, err := ws.ReadMessage()
-		if err != nil {
-			break
-		}
-		if !take(s.wsSem) {
-			break
-		}
-		if !take(s.sem) {
-			<-s.wsSem
-			break
-		}
-		var buf bytes.Buffer
-		n, _ := s.handle(c.ctx, c, msg, &buf)
-		if n > 0 {
-			c.wmu.Lock()
-			err = c.send(buf.Bytes(), s.wsWriteWait)
-			c.wmu.Unlock()
-		}
-		<-s.sem
-		<-s.wsSem
-		if err != nil {
-			break
+		if err != nil || !s.serveMessage(c, msg) {
+			return
 		}
 		s.activate(c)
 	}
+}
 
-	c.end(0, "")
-	<-c.done
-	s.wsMu.Lock()
-	for _, sub := range c.subs {
-		delete(s.subs, sub)
+// serveMessage answers msg on c. It holds a WebSocket slot, a request
+// slot and, while it writes, c's write lock, and releases each with
+// defer, so a panic while serving msg frees them all. It returns false
+// when c must end: c ended before both slots were free, or the write
+// of the response failed.
+func (s *Server) serveMessage(c *wsConn, msg []byte) bool {
+	if !c.take(s.wsSem) {
+		return false
 	}
-	delete(s.conns, c)
-	s.wsMu.Unlock()
+	defer func() { <-s.wsSem }()
+	if !c.take(s.sem) {
+		return false
+	}
+	defer func() { <-s.sem }()
+	var buf bytes.Buffer
+	if n, _ := s.handle(c.ctx, c, msg, &buf); n == 0 {
+		return true
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return c.send(buf.Bytes(), s.wsWriteWait) == nil
+}
+
+// take takes a slot of sem, waiting until one is free or c ends. It
+// reports whether it took one.
+func (c *wsConn) take(sem chan struct{}) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-c.ctx.Done():
+		return false
+	}
 }
 
 // writeLoop writes c's queued notes and pings until c ends, then sends

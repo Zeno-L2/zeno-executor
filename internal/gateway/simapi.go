@@ -227,13 +227,15 @@ func (s *Server) simulate(params []json.RawMessage, b *budget) (any, error) {
 		version: r.version,
 		code:    code,
 		// The code fetch gets the most a zeno_read module view can
-		// have, so a module that view serves reaches the simulator.
+		// have, so a module that view serves reaches the simulator. It
+		// decodes indexed inputs under codec.WidestRuntimeConfig, as
+		// zeno_read does.
 		rc: &readContext{
 			v:       v,
 			b:       &budget{scan: s.scanKeys, scanBytes: s.scanBytes, proofs: maxBodyProofPaths, ctx: b.ctx},
 			version: r.version,
 			hi:      bv.LastInputSeq,
-			cfg:     cfg,
+			cfg:     codec.WidestRuntimeConfig(),
 			seen:    map[trie.Path]bool{},
 		},
 		view: view,

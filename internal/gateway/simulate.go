@@ -42,7 +42,8 @@ var errCapsBusy = errors.New("simulation caps reads are at their cap")
 // enforcer reports what a host enforces. *workerproc.Host satisfies
 // it; tests stand in for a root host whose cgroup setup failed.
 type enforcer interface {
-	Enforcement() (limits, uids bool, reason string)
+	Enforcement() (limits, uids, netns bool, reason string)
+	CheckPids(workers int) error
 }
 
 // simTiming holds the waits a pool uses; tests shorten them.
@@ -54,7 +55,7 @@ type simTiming struct {
 type simPool struct {
 	s        *Server // logf, logInternal, endpoint, networkName, simCapsSem
 	domainID uint32
-	chain    *Chain          // the domain's chain, whose pinned runtimeConfig each launch sends
+	chain    *Chain          // the domain's chain, whose current runtimeConfig each launch sends
 	spec     workerproc.Spec // Path, UID, Limits; Name and Conn set per launch
 	timeout  time.Duration
 	timing   simTiming
@@ -117,28 +118,40 @@ func (s *Server) StartSimulation() error {
 }
 
 // startSimulation checks the host and the configuration, then starts a
-// pool per domain whose simulators start through start.
+// pool per domain whose simulators start through start. It refuses,
+// with an error wrapping ErrConfig, simulators on a host without limits
+// or a network namespace, or whose delegated cgroup's finite pids.max
+// cannot hold every concurrent simulator, unless
+// simulation.allowUnisolated is set. That opt-in never relaxes the two
+// root refusals before it: as root, limits and uid separation are
+// always required.
 func (s *Server) startSimulation(enf enforcer, start func(workerproc.Spec) (*workerproc.Process, error)) error {
 	if !s.simEnabled() {
 		return nil
 	}
-	limits, uids, reason := enf.Enforcement()
+	limits, uids, netns, reason := enf.Enforcement()
 	uid, err := simUID(uids, s.sim.UID)
 	if err != nil {
 		return err
 	}
 	if uids && !limits {
-		return fmt.Errorf("simulation needs cgroup v2 memory and cpu limits when the gateway runs as root, but they are off: %s; delegate both controllers to the gateway's cgroup or set simulation.enabled to false", reason)
+		return fmt.Errorf("simulation needs cgroup v2 memory, cpu and pids limits when the gateway runs as root, but they are off: %s; delegate those controllers to the gateway's cgroup or set simulation.enabled to false", reason)
 	}
 	if !uids && euid() == 0 {
 		return errors.New("simulation needs a host that separates uids when the gateway runs as root, and this host does not; run the gateway as an unprivileged user or set simulation.enabled to false")
+	}
+	if (!limits || !netns) && !s.sim.AllowUnisolated {
+		return fmt.Errorf("%w: simulators would run without full isolation on this host (limits %s, netns %s: %s); run the gateway as root on Linux with simulation.uid set, the cgroup v2 memory, cpu and pids controllers delegated and the ability to create network namespaces (CAP_SYS_ADMIN), set simulation.allowUnisolated to true, or set simulation.enabled to false", ErrConfig, onOff(limits), onOff(netns), reason)
+	}
+	if err := enf.CheckPids(len(s.order) * s.sim.MaxConcurrent); err != nil && !s.sim.AllowUnisolated {
+		return fmt.Errorf("%w: simulators would run without full isolation on this host: %w; raise the cgroup's pids limit (Compose pids_limit, systemd TasksMax), set simulation.allowUnisolated to true, or set simulation.enabled to false", ErrConfig, err)
 	}
 	for i, c := range s.order {
 		if s.simBinary[c.cfg.DomainID] == "" {
 			return fmt.Errorf("%w: domains[%d].workerBinary is required when simulation is enabled", ErrConfig, i)
 		}
 	}
-	line := fmt.Sprintf("gateway: simulation enforcement: limits %s, uids %s", onOff(limits), onOff(uids))
+	line := fmt.Sprintf("gateway: simulation enforcement: limits %s, uids %s, netns %s", onOff(limits), onOff(uids), onOff(netns))
 	if reason != "" {
 		line += ": " + reason
 	}
@@ -226,9 +239,9 @@ func relaunchDelay(strikes int, base, max time.Duration) time.Duration {
 func (p *simPool) run(slot int) {
 	defer p.wg.Done()
 	var (
-		strikes      int
-		lastStrike   time.Time
-		waitedForPin bool
+		strikes         int
+		lastStrike      time.Time
+		waitedForRecord bool
 	)
 	// strike counts one abnormal end of the slot's simulator and
 	// returns the wait before its replacement.
@@ -258,9 +271,9 @@ func (p *simPool) run(slot int) {
 
 	for {
 		if _, ok := p.chain.runtimeConfig(); !ok {
-			if !waitedForPin {
+			if !waitedForRecord {
 				p.s.logf("gateway: domain %d: simulator %d waits for the gateway to read the domain record", p.domainID, slot)
-				waitedForPin = true
+				waitedForRecord = true
 			}
 			if !wait(p.timing.restartBase) {
 				return
@@ -286,6 +299,12 @@ func (p *simPool) run(slot int) {
 		for {
 			select {
 			case j := <-p.jobs:
+				if cur, ok := p.chain.runtimeConfig(); ok && cur != m.cfg {
+					p.kill(m)
+					j.done <- simOutcome{err: &rpcError{codeSimulation, "the simulator is restarting under the domain's new runtimeConfig; retry"}}
+					p.s.logf("gateway: domain %d: simulator %d restarts under the domain's new runtimeConfig", p.domainID, slot)
+					break idle
+				}
 				out, healthy, cause := p.serve(m, j)
 				if healthy {
 					j.done <- out

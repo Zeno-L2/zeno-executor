@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/znnd"
 	"github.com/zenon-network/go-zenon/vm/constants"
 )
 
@@ -30,14 +31,15 @@ const defaultListenAddress = "127.0.0.1:35999"
 // Config is the gateway's boot configuration, decoded from one JSON
 // file with DisallowUnknownFields, so no setting is silently ignored.
 type Config struct {
-	ZnndEndpoint      string           `json:"znndEndpoint"`
-	NetworkName       string           `json:"networkName"`
-	ConfirmationDepth uint64           `json:"confirmationDepth"`
-	StoragePath       string           `json:"storagePath"`
-	ListenAddress     string           `json:"listenAddress"`
-	AllowedOrigins    []string         `json:"allowedOrigins"`
-	Domains           []DomainConfig   `json:"domains"`
-	Simulation        SimulationConfig `json:"simulation"`
+	ZnndEndpoint               string           `json:"znndEndpoint"`
+	AllowPlaintextZnndEndpoint bool             `json:"allowPlaintextZnndEndpoint"`
+	NetworkName                string           `json:"networkName"`
+	ConfirmationDepth          uint64           `json:"confirmationDepth"`
+	StoragePath                string           `json:"storagePath"`
+	ListenAddress              string           `json:"listenAddress"`
+	AllowedOrigins             []string         `json:"allowedOrigins"`
+	Domains                    []DomainConfig   `json:"domains"`
+	Simulation                 SimulationConfig `json:"simulation"`
 }
 
 // SimulationConfig is the simulation object of the configuration.
@@ -47,6 +49,14 @@ type SimulationConfig struct {
 	TimeoutMs     uint64 `json:"timeoutMs"`     // 0: defaultSimTimeoutMs
 	MaxConcurrent int    `json:"maxConcurrent"` // 0: defaultSimConcurrent
 	UID           *int   `json:"uid"`           // nil: none
+
+	// AllowUnisolated false: refuse simulators without limits or a
+	// network namespace, or whose cgroup pids limit cannot hold them;
+	// see startSimulation. LoadConfig refuses it on networkName
+	// "mainnet", and CheckNodeChain refuses a node on mainnet's chain
+	// under any other name. The check trusts the chain the node reports
+	// at start: it catches a misnamed configuration, not a lying node.
+	AllowUnisolated bool `json:"allowUnisolated"`
 }
 
 // The simulation bounds and defaults. A zero maxGas, timeoutMs or
@@ -119,11 +129,23 @@ func LoadConfig(path string) (Config, error) {
 		return Config{}, fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 
-	if u, err := url.Parse(cfg.ZnndEndpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	u, err := url.Parse(cfg.ZnndEndpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return Config{}, fmt.Errorf("%w: znndEndpoint is not an absolute http or https URL", ErrConfig)
+	}
+	if u.Scheme == "http" && !cfg.AllowPlaintextZnndEndpoint && !znnd.IsLoopbackHost(u.Hostname()) {
+		return Config{}, fmt.Errorf("%w: znndEndpoint %s is plain http to a host that is not loopback, so anyone on the network path can read and rewrite what the node returns; use https, a loopback IP address such as http://127.0.0.1:<port>, or set allowPlaintextZnndEndpoint to true", ErrConfig, redactEndpoint(cfg.ZnndEndpoint))
 	}
 	if cfg.NetworkName == "" {
 		return Config{}, fmt.Errorf("%w: networkName is required", ErrConfig)
+	}
+	if cfg.NetworkName == "mainnet" {
+		if cfg.AllowPlaintextZnndEndpoint {
+			return Config{}, fmt.Errorf("%w: allowPlaintextZnndEndpoint is refused on networkName \"mainnet\"; use https or a loopback IP address", ErrConfig)
+		}
+		if cfg.Simulation.AllowUnisolated {
+			return Config{}, fmt.Errorf("%w: simulation.allowUnisolated is refused on networkName \"mainnet\"; run simulators where they get cgroup v2 limits and a network namespace, or set simulation.enabled to false and drop the field", ErrConfig)
+		}
 	}
 	if cfg.ConfirmationDepth < 1 || cfg.ConfirmationDepth > recovery.MaxConfirmationDepth {
 		return Config{}, fmt.Errorf("%w: confirmationDepth %d is outside [1, %d]", ErrConfig, cfg.ConfirmationDepth, recovery.MaxConfirmationDepth)
@@ -199,6 +221,21 @@ func LoadConfig(path string) (Config, error) {
 	}
 	cfg.Simulation = cfg.Simulation.withDefaults()
 	return cfg, nil
+}
+
+// CheckNodeChain returns an error wrapping ErrConfig unless chain, the
+// chain identifier of the node's frontier momentum, is the chain
+// networkName names (znnd.OnNetwork). LoadConfig refuses
+// allowPlaintextZnndEndpoint and simulation.allowUnisolated on
+// "mainnet", so neither runs against a node that reports mainnet's
+// chain once this passes. The check trusts the chain the node reports:
+// it catches a misnamed networkName or znndEndpoint, not a node or
+// plain-http path attacker that lies.
+func (c Config) CheckNodeChain(chain uint64) error {
+	if znnd.OnNetwork(c.NetworkName, chain) {
+		return nil
+	}
+	return fmt.Errorf("%w: networkName is %q and the node's frontier momentum is on chain %d; point znndEndpoint at a node on that network, or set networkName to the node's network", ErrConfig, c.NetworkName, chain)
 }
 
 // checkSimulation validates the simulation object and every domain's

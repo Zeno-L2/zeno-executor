@@ -6,11 +6,17 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
+
+	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
@@ -27,6 +33,8 @@ func main() {
 // start. It returns the process exit status.
 func run() int {
 	path := flag.String("config", "", "path to the supervisor configuration file")
+	rollback := rollbackFlag{}
+	flag.Var(rollback, "rollback-reorg", "<domainId>:<momentumHash>: roll the domain back to the fork parent at its next start while its committed cursor holds this momentum and the node does not; repeatable")
 	flag.Parse()
 
 	cfg, err := supervisor.LoadConfig(*path)
@@ -60,11 +68,45 @@ func run() int {
 		Node:        client,
 	}
 	sup := supervisor.New(cfg, key, sources, supervisor.Policy{})
+	sup.RollbackReorg(rollback)
 	err = sup.Run(ctx)
 	if err != nil {
 		log.Printf("executor: %v", err)
 	}
 	return exitStatus(err)
+}
+
+// rollbackFlag collects the -rollback-reorg entries by domain.
+type rollbackFlag map[uint32][]types.Hash
+
+func (f rollbackFlag) String() string { return "" }
+
+// Set parses one <domainId>:<momentumHash> entry: a decimal uint32,
+// then exactly 64 hex characters (types.HexToHash). It skips a hash
+// already given for the domain and refuses the next one once the
+// domain holds ipc.MaxRollbackHashes.
+func (f rollbackFlag) Set(v string) error {
+	id, hex, ok := strings.Cut(v, ":")
+	if !ok {
+		return fmt.Errorf("%q is not <domainId>:<momentumHash>", v)
+	}
+	domain, err := strconv.ParseUint(id, 10, 32)
+	if err != nil {
+		return fmt.Errorf("%q is not <domainId>:<momentumHash>: domain id: %w", v, err)
+	}
+	h, err := types.HexToHash(hex)
+	if err != nil {
+		return fmt.Errorf("%q is not <domainId>:<momentumHash>: momentum hash: %w", v, err)
+	}
+	have := f[uint32(domain)]
+	if slices.Contains(have, h) {
+		return nil
+	}
+	if len(have) >= ipc.MaxRollbackHashes {
+		return fmt.Errorf("%q: domain %d already has %d -rollback-reorg hashes", v, domain, ipc.MaxRollbackHashes)
+	}
+	f[uint32(domain)] = append(have, h)
+	return nil
 }
 
 // waitForNode runs check until it returns nil (true) or ctx ends (false), waiting
@@ -90,9 +132,9 @@ func waitForNode(ctx context.Context, endpoint string, check func() error, p sup
 
 		// The error text comes from the node, so %q escapes any control characters in it.
 		if errors.Is(err, recovery.ErrHalted) {
-			logf("executor: znnd node at %s returned inconsistent data: %q; retrying in %s", endpoint, err.Error(), delay)
+			logf("executor: znnd node at %s returned inconsistent data: %q; retrying in %s", supervisor.RedactEndpoint(endpoint), supervisor.RedactEndpointErr(endpoint, err), delay)
 		} else {
-			logf("executor: znnd node at %s is unusable: %q; retrying in %s", endpoint, err.Error(), delay)
+			logf("executor: znnd node at %s is unusable: %q; retrying in %s", supervisor.RedactEndpoint(endpoint), supervisor.RedactEndpointErr(endpoint, err), delay)
 		}
 
 		timer := time.NewTimer(delay)

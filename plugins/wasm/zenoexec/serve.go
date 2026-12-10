@@ -2,6 +2,7 @@ package zenoexec
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,6 +47,9 @@ type ServeConfig struct {
 	Port         int      // the bound port, for the Host check
 	AllowOrigins []string // added to the defaults
 	Version      VersionInfo
+	// Token is the session token every request but a preflight must
+	// carry as "Authorization: Bearer <Token>". It must not be empty.
+	Token string
 }
 
 // VersionInfo is the output of "version" and GET /v1/version.
@@ -83,11 +87,14 @@ func CheckOrigin(s string) error {
 	return nil
 }
 
-// NewHandler returns the handler behind "serve". It refuses a malformed
-// AllowOrigins entry.
+// NewHandler returns the handler behind "serve". It refuses an empty
+// Token, an empty ChildCommand and a malformed AllowOrigins entry.
 func NewHandler(cfg ServeConfig) (http.Handler, error) {
 	if len(cfg.ChildCommand) == 0 {
 		return nil, errors.New("ChildCommand is required")
+	}
+	if cfg.Token == "" {
+		return nil, errors.New("Token is required")
 	}
 	allowed := map[string]bool{}
 	for _, o := range cfg.AllowOrigins {
@@ -102,7 +109,7 @@ func NewHandler(cfg ServeConfig) (http.Handler, error) {
 		"localhost:" + port: true,
 		"[::1]:" + port:     true,
 	}
-	h := &handler{cfg: cfg, allowed: allowed, hosts: hosts}
+	h := &handler{cfg: cfg, allowed: allowed, hosts: hosts, auth: []byte("Bearer " + cfg.Token)}
 	return h, nil
 }
 
@@ -110,6 +117,15 @@ type handler struct {
 	cfg     ServeConfig
 	allowed map[string]bool
 	hosts   map[string]bool
+	auth    []byte // "Bearer " followed by the session token
+}
+
+// authorized reports whether r carries exactly one Authorization
+// header equal to h.auth. The comparison takes the same time for
+// every header of h.auth's length.
+func (h *handler) authorized(r *http.Request) bool {
+	vs := r.Header.Values("Authorization")
+	return len(vs) == 1 && subtle.ConstantTimeCompare([]byte(vs[0]), h.auth) == 1
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -125,12 +141,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Access-Control-Allow-Origin", vs[0])
 	}
+	if r.Method != http.MethodOptions && !h.authorized(r) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "missing or wrong token", http.StatusUnauthorized)
+		return
+	}
 
 	switch r.URL.Path {
 	case "/v1/version":
 		switch r.Method {
 		case http.MethodOptions:
 			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization")
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodGet:
 			w.Header().Set("Content-Type", "application/json")
@@ -143,7 +165,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodOptions:
 			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodPost:
 			h.run(w, r)
@@ -156,9 +178,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// run serves POST /v1/run. It takes a session slot before the body read
-// and releases it on every return before the session goroutine starts;
-// from then on only that goroutine releases it.
+// run serves POST /v1/run. It reads and checks the body under the read
+// deadline before it takes a session slot, so a slow sender holds a
+// connection and never a slot. Once taken, the slot is released only by
+// the session goroutine.
 func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mt != "application/json" {
@@ -169,21 +192,12 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request body exceeds 2 MiB", http.StatusRequestEntityTooLarge)
 		return
 	}
-	select {
-	case sem <- struct{}{}:
-	default:
-		http.Error(w, "too many sessions in flight", http.StatusServiceUnavailable)
-		return
-	}
-	release := func() { <-sem }
-
 	// The error is ignored: a recorder does not support deadlines, and
 	// on a real connection any fault shows in the body read.
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 	if err != nil {
-		release()
 		var tooLarge *http.MaxBytesError
 		switch {
 		case errors.As(err, &tooLarge):
@@ -201,15 +215,21 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 	var req map[string]json.RawMessage
 	var cmds []json.RawMessage
 	if json.Unmarshal(body, &req) != nil || len(req) != 1 || json.Unmarshal(req["commands"], &cmds) != nil || cmds == nil {
-		release()
 		http.Error(w, `body must be {"commands":[...]}`, http.StatusBadRequest)
 		return
 	}
 	if len(cmds) > maxCommands {
-		release()
 		http.Error(w, fmt.Sprintf("more than %d commands", maxCommands), http.StatusBadRequest)
 		return
 	}
+
+	select {
+	case sem <- struct{}{}:
+	default:
+		http.Error(w, "too many sessions in flight", http.StatusServiceUnavailable)
+		return
+	}
+	release := func() { <-sem }
 
 	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 	defer cancel()
