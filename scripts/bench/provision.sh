@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Provision a fresh Linux VPS as a Zeno reference benchmark host. Run as root on the server.
 #
-#   GO_VERSION=1.23.12 ./provision.sh
+#   GO_VERSION=1.27.4 ./provision.sh
 #
 # Installs the pinned Go toolchain under /usr/local/go, the build tools the executor needs,
 # and the measurement tools the run script reads. Idempotent: re-running updates nothing that
 # already matches. Writes the hardware record to /opt/zeno-bench/hardware.txt.
 set -euo pipefail
 
-GO_VERSION="${GO_VERSION:-1.23.12}"     # matches the toolchain the shipped executor binaries use
+GO_VERSION="${GO_VERSION:-1.27.4}"     # matches the toolchain the shipped executor binaries use
 WORK="${WORK:-/opt/zeno-bench}"
 ARCH="$(uname -m)"; case "$ARCH" in x86_64) GOARCH=amd64 ;; aarch64) GOARCH=arm64 ;; *) echo "unsupported arch $ARCH"; exit 1 ;; esac
 

@@ -57,6 +57,9 @@ type VersionInfo struct {
 	Version  string `json:"version"`
 	Revision string `json:"revision"`
 	Modified bool   `json:"modified"`
+	// GoZenon is the go-zenon module version go.mod requires: a
+	// pseudo-version whose last 12 hex digits name the commit.
+	GoZenon string `json:"goZenon"`
 }
 
 // CheckListen accepts an address whose host is exactly 127.0.0.1 or

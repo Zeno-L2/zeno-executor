@@ -4,12 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 env:
   # go.mod replaces go-zenon with ../../zenon-network/go-zenon, so CI checks out
-  # this repository and go-zenon in that layout, with go-zenon at this commit.
+  # this repository and go-zenon in that layout, with go-zenon at the commit
+  # go.mod pins.
   GO_ZENON_REPO: digitalSloth/go-zenon
-  GO_ZENON_REF: 2835c436b197fece5c76adf4ba8dc1decca2e3ea
 
 jobs:
   test:
@@ -22,33 +26,91 @@ jobs:
       run:
         working-directory: zeno/zeno-executor
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: zeno/zeno-executor
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - id: pin
+        run: |
+          commit="$(scripts/check-go-zenon.sh --pin)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: ${{ env.GO_ZENON_REPO }}
-          ref: ${{ env.GO_ZENON_REF }}
+          ref: ${{ steps.pin.outputs.commit }}
           path: zenon-network/go-zenon
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.23"
+          go-version-file: zeno/zeno-executor/go.mod
           cache-dependency-path: zeno/zeno-executor/go.sum
+      - name: go is the go.mod toolchain
+        run: test "$(go env GOVERSION)" = "$(sed -n 's/^toolchain //p' go.mod)"
+      - run: ./scripts/check-go-zenon.sh
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./...
-      - run: ./scripts/check-trie-imports.sh
+      - run: ./scripts/check-go-zenon-test.sh
+
+  test-root:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: zeno/zeno-executor
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: zeno/zeno-executor
+          persist-credentials: false
+      - id: pin
+        run: |
+          commit="$(scripts/check-go-zenon.sh --pin)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ env.GO_ZENON_REPO }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: zenon-network/go-zenon
+          persist-credentials: false
+      - run: docker compose -f docker/compose.test.yml run --build --rm test
+
+  vuln:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: zeno/zeno-executor
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: zeno/zeno-executor
+          persist-credentials: false
+      - id: pin
+        run: |
+          commit="$(scripts/check-go-zenon.sh --pin)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ env.GO_ZENON_REPO }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: zenon-network/go-zenon
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: zeno/zeno-executor/go.mod
+          cache-dependency-path: zeno/zeno-executor/go.sum
+      - name: go is the go.mod toolchain
+        run: test "$(go env GOVERSION)" = "$(sed -n 's/^toolchain //p' go.mod)"
+      - run: ./scripts/check-go-zenon.sh
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   # This job exists only to keep a check literally named "build" in existence for branch
   # protection: a matrix job's checks are named "test (ubuntu-latest)" / "test (macos-latest)",
   # not "test", so a rule requiring "build" would otherwise never be satisfied. It is green only
-  # when every matrix leg of "test" succeeded. Do not rename or remove it without repointing
-  # branch protection first.
+  # when every matrix leg of "test" succeeded and the root suite and govulncheck passed too.
+  # Do not rename or remove it without repointing branch protection first.
   build:
-    needs: test
+    needs: [test, test-root, vuln]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: '[ "${{ needs.test.result }}" = "success" ]'
+      - run: '[ "${{ needs.test.result }}" = "success" ] && [ "${{ needs.test-root.result }}" = "success" ] && [ "${{ needs.vuln.result }}" = "success" ]'

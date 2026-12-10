@@ -2,9 +2,10 @@ services:
   test:
     build:
       context: ..
-      target: build
+      target: test
       additional_contexts:
         go-zenon: ../../../zenon-network/go-zenon
+        go-zenon-git: ../../../zenon-network/go-zenon/.git
     privileged: true
     cgroup: private
     user: "0:0"

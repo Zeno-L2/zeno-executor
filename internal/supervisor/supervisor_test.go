@@ -1835,7 +1835,7 @@ type logRun struct {
 
 func newLogRun(t *testing.T, withNode bool) logRun {
 	t.Helper()
-	storage := t.TempDir()
+	storage := openTempDir(t)
 	cfg := supervisorConfig(storage, workerConfig(1, 1<<30, 1))
 	cfg.WorkerBinaries[definition.RuntimeKindWASM] = "/bin/true"
 	var ready int32

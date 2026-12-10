@@ -66,9 +66,10 @@ func (h *Host) Enforcement() (limits, uids, netns bool, reason string) {
 }
 
 // pidsMax is every worker leaf's pids.max. It counts threads too: a
-// Go worker runs one thread per P, GOMAXPROCS is the host's CPU
-// count, and system calls hold more, so the bound leaves room on a
-// large host while capping a worker's whole subtree.
+// Go worker runs one thread per P, GOMAXPROCS is the lesser of the
+// CPUs it may run on and the greater of 2 and its leaf's cpu.max CPU
+// count rounded up, and system calls hold more, so the bound leaves
+// room on a large host while capping a worker's whole subtree.
 const pidsMax = 1024
 
 // supervisorPids is the room the supervisor's own threads and

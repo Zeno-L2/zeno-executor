@@ -43,8 +43,8 @@ func (o *originList) Set(s string) error {
 	return nil
 }
 
-// versionInfo reads the VCS stamp of the build; absent settings give ""
-// and false.
+// versionInfo reads the VCS stamp and the go-zenon version of the build;
+// absent settings give "" and false.
 func versionInfo() zenoexec.VersionInfo {
 	v := zenoexec.VersionInfo{Version: version}
 	if bi, ok := debug.ReadBuildInfo(); ok {
@@ -54,6 +54,11 @@ func versionInfo() zenoexec.VersionInfo {
 				v.Revision = s.Value
 			case "vcs.modified":
 				v.Modified = s.Value == "true"
+			}
+		}
+		for _, d := range bi.Deps {
+			if d.Path == "github.com/zenon-network/go-zenon" {
+				v.GoZenon = d.Version
 			}
 		}
 	}

@@ -23,7 +23,7 @@ const testPort = 8547
 
 var testToken = strings.Repeat("ab", 32)
 
-var testVersion = VersionInfo{Version: "1.2.3", Revision: "abc", Modified: true}
+var testVersion = VersionInfo{Version: "1.2.3", Revision: "abc", Modified: true, GoZenon: "v0.0.0-20260101000000-abcdef012345"}
 
 func newTestHandler(t *testing.T) http.Handler {
 	t.Helper()
@@ -158,7 +158,7 @@ func TestServePreflightAndVersion(t *testing.T) {
 		t.Fatalf("foreign preflight: %d", rec.Code)
 	}
 	rec = do(h, "GET", "/v1/version", "", "", okHost, "")
-	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"version":"1.2.3","revision":"abc","modified":true}` {
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"version":"1.2.3","revision":"abc","modified":true,"goZenon":"v0.0.0-20260101000000-abcdef012345"}` {
 		t.Fatalf("version: %d %s", rec.Code, rec.Body)
 	}
 }

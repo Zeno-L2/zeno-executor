@@ -18,7 +18,7 @@ func sampleBundleRecords(t testing.TB) []BundleInputRecord {
 	t.Helper()
 
 	// A small leaf set, used only to produce a real non-inclusion proof via the path-native
-	// trie API (scripts/check-trie-imports.sh requires path-native calls only).
+	// trie API (TestOnlyPathNativeTrieAPI in internal/state requires path-native calls only).
 	present := fillPath(0x01)
 	absent := fillPath(0x02)
 	paths := []trie.Path{present}
