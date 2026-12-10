@@ -77,7 +77,7 @@ type bundleRecordRaw struct {
 	InputHex           string   `json:"input_hex"`
 	ExecutionResultHex string   `json:"execution_result_hex"`
 	ObservedKeys       []string `json:"observed_keys"`
-	DeployChunkDataHex string   `json:"deploy_chunk_data_hex"`
+	ChunkDataHex       string   `json:"chunk_data_hex"`
 }
 
 func loadConformanceVectors(t *testing.T) vectorFile {
@@ -766,8 +766,8 @@ func testBundle(t *testing.T, vec vectorRaw) {
 	}
 }
 
-// testBundle2 checks CV-BUNDLE-2: a kind-3 record carrying deployChunkData followed by a
-// non-kind-3 record, both with real canonical inputs and a real encoded empty SUCCESS
+// testBundle2 checks CV-BUNDLE-2: a kind-8 record carrying chunkData followed by a
+// kind-7 record, both with real canonical inputs and a real encoded empty SUCCESS
 // ExecutionResult, no witnesses.
 func testBundle2(t *testing.T, vec vectorRaw) {
 	t.Helper()
@@ -783,12 +783,12 @@ func testBundle2(t *testing.T, vec vectorRaw) {
 			InputData:        mustHexBytes(t, r.InputHex),
 			ExecutionResult:  mustHexBytes(t, r.ExecutionResultHex),
 		}
-		if r.DeployChunkDataHex != "" {
-			rec.DeployChunkData = mustHexBytes(t, r.DeployChunkDataHex)
+		if r.ChunkDataHex != "" {
+			rec.ChunkData = mustHexBytes(t, r.ChunkDataHex)
 		}
 		records = append(records, rec)
-		if i == 0 && rec.DeployChunkData == nil {
-			t.Fatalf("record 0: want a kind-3 record carrying DeployChunkData")
+		if i == 0 && rec.ChunkData == nil {
+			t.Fatalf("record 0: want a kind-8 record carrying ChunkData")
 		}
 	}
 
@@ -808,8 +808,8 @@ func testBundle2(t *testing.T, vec vectorRaw) {
 	if len(decoded) != 2 {
 		t.Fatalf("DecodeBundle: got %d records, want 2", len(decoded))
 	}
-	if decoded[1].DeployChunkData != nil {
-		t.Fatalf("record 1 (kind-4): DeployChunkData = %x, want nil", decoded[1].DeployChunkData)
+	if decoded[1].ChunkData != nil {
+		t.Fatalf("record 1 (the kind-7 record): ChunkData = %x, want nil", decoded[1].ChunkData)
 	}
 
 	gotDAHash := hashOf(crypto.Hash(bundleBytes))

@@ -630,3 +630,96 @@ func TestPublishRawTransaction(t *testing.T) {
 		mustPlain(t, "rpc error", err)
 	})
 }
+
+func TestAccountBlocksByHeight(t *testing.T) {
+	addr := types.Address{0x01}
+	var params []json.RawMessage
+	serve := func(t *testing.T, result string) *Client {
+		t.Helper()
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req rpcRequest
+			if err := jsonDecode(r, &req); err != nil {
+				t.Errorf("decode request: %v", err)
+			}
+			if req.Method != "ledger.getAccountBlocksByHeight" {
+				t.Errorf("method = %q, want ledger.getAccountBlocksByHeight", req.Method)
+			}
+			params = params[:0]
+			for _, p := range req.Params {
+				raw, _ := json.Marshal(p)
+				params = append(params, raw)
+			}
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, req.ID, result)
+		}))
+		t.Cleanup(s.Close)
+		return NewClient(s.URL)
+	}
+	// entry encodes a block and, when confirmedAt is not 0, its confirmation detail.
+	entry := func(addr types.Address, height uint64, confirmedAt uint64) string {
+		b := &nom.AccountBlock{Address: addr, Height: height, Amount: big.NewInt(0)}
+		b.Hash = b.ComputeHash()
+		raw, err := json.Marshal(b)
+		if err != nil {
+			panic(err)
+		}
+		if confirmedAt == 0 {
+			return string(raw)
+		}
+		return string(raw[:len(raw)-1]) + fmt.Sprintf(`,"confirmationDetail":{"momentumHeight":%d}}`, confirmedAt)
+	}
+	list := func(entries ...string) string {
+		return `{"list":[` + strings.Join(entries, ",") + `],"count":9}`
+	}
+
+	t.Run("three ascending blocks with their confirmation heights", func(t *testing.T) {
+		c := serve(t, list(entry(addr, 5, 105), entry(addr, 6, 106), entry(addr, 7, 107)))
+		got, err := c.AccountBlocksByHeight(addr, 5, 3)
+		if err != nil || len(got) != 3 {
+			t.Fatalf("AccountBlocksByHeight = %+v, %v; want 3 blocks", got, err)
+		}
+		for i, cb := range got {
+			h := uint64(5 + i)
+			if cb.Block == nil || cb.Block.Height != h || cb.Block.Address != addr || cb.ConfirmedAt != 100+h {
+				t.Fatalf("entry %d = %+v, want height %d confirmed at %d", i, cb, h, 100+h)
+			}
+		}
+		want := []string{fmt.Sprintf("%q", addr.String()), "5", "3"}
+		if len(params) != 3 {
+			t.Fatalf("params = %s, want %v", params, want)
+		}
+		for i, w := range want {
+			if string(params[i]) != w {
+				t.Fatalf("param %d = %s, want %s", i, params[i], w)
+			}
+		}
+	})
+
+	t.Run("a block without confirmationDetail has confirmation height 0", func(t *testing.T) {
+		c := serve(t, list(entry(addr, 5, 105), entry(addr, 6, 0)))
+		got, err := c.AccountBlocksByHeight(addr, 5, 2)
+		if err != nil || len(got) != 2 || got[0].ConfirmedAt != 105 || got[1].ConfirmedAt != 0 {
+			t.Fatalf("AccountBlocksByHeight = %+v, %v; want confirmation heights 105 and 0", got, err)
+		}
+	})
+
+	t.Run("an empty list gives no blocks", func(t *testing.T) {
+		c := serve(t, list())
+		got, err := c.AccountBlocksByHeight(addr, 5, 2)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("AccountBlocksByHeight(empty) = %+v, %v; want none", got, err)
+		}
+	})
+
+	for _, tc := range []struct{ name, result string }{
+		{"second entry at the wrong height", list(entry(addr, 5, 105), entry(addr, 9, 109))},
+		{"second entry from another address", list(entry(addr, 5, 105), entry(types.Address{0x02}, 6, 106))},
+		{"null entry", list(entry(addr, 5, 105), "null")},
+		{"undecodable list", `{"list":"x"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := serve(t, tc.result)
+			_, err := c.AccountBlocksByHeight(addr, 5, 2)
+			mustPlain(t, tc.name, err)
+		})
+	}
+}

@@ -3,6 +3,7 @@ package runtime
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ func entryOf(c codec.BatchCommitment) *definition.BatchEntry {
 		DaHash:           c.DAHash,
 		DaMode:           c.DAMode,
 		AssetFlowSummary: flow,
+		FeeTotal:         new(big.Int).SetBytes(c.FeeTotal[:]),
 		ProofData:        c.ProofData,
 		State:            1,
 	}

@@ -1,10 +1,15 @@
 package codec
 
 import (
+	"bytes"
+	"encoding/hex"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 )
 
 func sampleAssetFlowSummary() AssetFlowSummary {
@@ -212,15 +217,9 @@ func TestReceiptTruncated(t *testing.T) {
 func sampleCommitment() BatchCommitment {
 	return BatchCommitment{
 		Versions: Versions{
-			ProtocolVersion:        ProtocolVersion,
-			RuntimeProfileVersion:  RuntimeProfileVersion,
-			MeteringVersion:        MeteringVersion,
-			SerializationVersion:   SerializationVersion,
-			StateDiffVersion:       StateDiffVersion,
-			ExecutionResultVersion: ExecutionResultVersion,
-			ReceiptVersion:         ReceiptVersion,
-			OutboxVersion:          OutboxVersion,
-			DAModeVersion:          DAModeVersion,
+			ProtocolVersion: ProtocolVersion,
+			OutboxVersion:   OutboxVersion,
+			DAModeVersion:   DAModeVersion,
 		},
 		DomainID:          1,
 		BatchID:           2,
@@ -228,15 +227,14 @@ func sampleCommitment() BatchCommitment {
 		LastInputSeq:      4,
 		PreStateRoot:      fillHash(0x10),
 		PostStateRoot:     fillHash(0x11),
-		InputRoot:         fillHash(0x12),
 		ReceiptRoot:       fillHash(0x13),
-		EventRoot:         fillHash(0x14),
 		OutboxRoot:        fillHash(0x15),
 		DAHash:            fillHash(0x16),
 		DAMode:            0,
 		ExecutorID:        types.Address{1, 2, 3, 4},
 		SubmittedAtHeight: 500,
 		AssetFlowSummary:  sampleAssetFlowSummary(),
+		FeeTotal:          U256{30: 0x01, 31: 0x2c},
 		ProofData:         nil,
 	}
 }
@@ -251,23 +249,160 @@ func TestBatchCommitmentRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	if got.DomainID != c.DomainID || got.BatchID != c.BatchID || got.ExecutorID != c.ExecutorID ||
-		len(got.AssetFlowSummary) != len(c.AssetFlowSummary) {
+	if len(got.AssetFlowSummary) != len(c.AssetFlowSummary) {
+		t.Fatalf("asset flow summary: got %d entries, want %d", len(got.AssetFlowSummary), len(c.AssetFlowSummary))
+	}
+	for i := range c.AssetFlowSummary {
+		if got.AssetFlowSummary[i] != c.AssetFlowSummary[i] {
+			t.Errorf("asset flow summary %d: got %+v, want %+v", i, got.AssetFlowSummary[i], c.AssetFlowSummary[i])
+		}
+	}
+	if len(got.ProofData) != len(c.ProofData) {
+		t.Errorf("proofData length %d, want %d", len(got.ProofData), len(c.ProofData))
+	}
+	got.AssetFlowSummary, c.AssetFlowSummary = nil, nil
+	got.ProofData, c.ProofData = nil, nil
+	if !reflect.DeepEqual(got, c) {
 		t.Errorf("got %+v, want %+v", got, c)
 	}
-	if got.Versions != c.Versions {
-		t.Errorf("versions: got %+v, want %+v", got.Versions, c.Versions)
+}
+
+// settlementAssetFlowHex is the asset flow summary of the Settlement
+// commitment vector.
+const settlementAssetFlowHex = "000000020000000000000000000000000000000000000000000004066318c6318c6318c6" +
+	"000000000000000000000000000000000000000000000000000000000000000a" +
+	"0000000000000000000000000000000000000000000000000000000000000001" +
+	"0000000000000000000000000000000000000000000014e66318c6318c6318c6" +
+	"0000000000000000000000000000000000000000000000000000000000000000" +
+	"0000000000000000000000000000000000000000000000000000000000000002"
+
+// settlementV2Hex is the protocol_version 2 commitment the Settlement
+// decoder's own test pins: versions 2, 1, 1, feeTotal 300, an empty
+// proofData.
+var settlementV2Hex = "0002" + "0001" + "0001" + "00000001" + "0000000000000064" +
+	"0000000000000000" + "0000000000000005" +
+	strings.Repeat("01", 32) + strings.Repeat("02", 32) +
+	strings.Repeat("04", 32) + strings.Repeat("06", 32) + strings.Repeat("07", 32) +
+	"00" + "eeee" + strings.Repeat("00", 18) + "0000000000003039" +
+	settlementAssetFlowHex + strings.Repeat("00", 30) + "012c" + "00000000"
+
+// settlementCommitment is the commitment settlementV2Hex encodes.
+func settlementCommitment() BatchCommitment {
+	var executor types.Address
+	executor[0], executor[1] = 0xee, 0xee
+	return BatchCommitment{
+		Versions:          Versions{ProtocolVersion: 2, OutboxVersion: 1, DAModeVersion: 1},
+		DomainID:          1,
+		BatchID:           100,
+		FirstInputSeq:     0,
+		LastInputSeq:      5,
+		PreStateRoot:      fillHash(0x01),
+		PostStateRoot:     fillHash(0x02),
+		ReceiptRoot:       fillHash(0x04),
+		OutboxRoot:        fillHash(0x06),
+		DAHash:            fillHash(0x07),
+		DAMode:            0,
+		ExecutorID:        executor,
+		SubmittedAtHeight: 12345,
+		AssetFlowSummary:  sampleAssetFlowSummary(),
+		FeeTotal:          U256{30: 0x01, 31: 0x2c},
+	}
+}
+
+func TestBatchCommitmentMatchesSettlement(t *testing.T) {
+	want, err := hex.DecodeString(settlementV2Hex)
+	if err != nil {
+		t.Fatalf("settlementV2Hex: %v", err)
+	}
+	if len(want) != 455 {
+		t.Fatalf("settlementV2Hex is %d bytes, want 455", len(want))
+	}
+
+	flow, err := sampleAssetFlowSummary().Encode()
+	if err != nil {
+		t.Fatalf("asset flow Encode: %v", err)
+	}
+	if hex.EncodeToString(flow) != settlementAssetFlowHex {
+		t.Errorf("asset flow summary %x, want %s", flow, settlementAssetFlowHex)
+	}
+
+	c := settlementCommitment()
+	got, err := c.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("Encode:\n got  %x\n want %x", got, want)
+	}
+
+	dec, err := DecodeBatchCommitment(want)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if dec.FeeTotal != c.FeeTotal || dec.SubmittedAtHeight != c.SubmittedAtHeight ||
+		dec.ExecutorID != c.ExecutorID || dec.Versions != c.Versions || dec.DAHash != c.DAHash ||
+		dec.OutboxRoot != c.OutboxRoot || dec.ReceiptRoot != c.ReceiptRoot ||
+		dec.PreStateRoot != c.PreStateRoot || dec.PostStateRoot != c.PostStateRoot ||
+		dec.DomainID != c.DomainID || dec.BatchID != c.BatchID ||
+		dec.FirstInputSeq != c.FirstInputSeq || dec.LastInputSeq != c.LastInputSeq ||
+		dec.DAMode != c.DAMode || len(dec.AssetFlowSummary) != 2 {
+		t.Errorf("Decode: got %+v, want %+v", dec, c)
+	}
+	again, err := dec.Encode()
+	if err != nil || !bytes.Equal(again, want) {
+		t.Errorf("re-encode: %x, %v", again, err)
+	}
+
+	full := append([]byte(nil), want...)
+	for i := 419; i < 451; i++ {
+		full[i] = 0xff
+	}
+	dec, err = DecodeBatchCommitment(full)
+	if err != nil {
+		t.Fatalf("Decode full-width feeTotal: %v", err)
+	}
+	var maxFee U256
+	for i := range maxFee {
+		maxFee[i] = 0xff
+	}
+	if dec.FeeTotal != maxFee {
+		t.Errorf("feeTotal %x, want 32 bytes of 0xff", dec.FeeTotal)
+	}
+	again, err = dec.Encode()
+	if err != nil || !bytes.Equal(again, full) {
+		t.Errorf("full-width re-encode: %x, %v", again, err)
+	}
+
+	if ProtocolVersion != constants.SettlementProtocolVersion ||
+		OutboxVersion != constants.SettlementOutboxVersion ||
+		DAModeVersion != constants.SettlementDAModeVersion {
+		t.Errorf("versions %d/%d/%d, Settlement %d/%d/%d", ProtocolVersion, OutboxVersion, DAModeVersion,
+			constants.SettlementProtocolVersion, constants.SettlementOutboxVersion, constants.SettlementDAModeVersion)
+	}
+}
+
+func TestBatchCommitmentTruncatedTail(t *testing.T) {
+	b, err := hex.DecodeString(settlementV2Hex)
+	if err != nil {
+		t.Fatalf("settlementV2Hex: %v", err)
+	}
+	for _, cut := range []int{1, 36} {
+		if _, err := DecodeBatchCommitment(b[:len(b)-cut]); !errors.Is(err, ErrTruncated) {
+			t.Errorf("cut %d: got %v, want ErrTruncated", cut, err)
+		}
 	}
 }
 
 func TestBatchCommitmentUnknownProtocolVersionReadsNoFurtherField(t *testing.T) {
 	c := sampleCommitment()
-	w := &writer{}
-	w.u16(ProtocolVersion + 1)
-	w.raw([]byte{0xFF, 0xFF}) // truncated remainder: proves nothing else was parsed
 	_ = c
-	if _, err := DecodeBatchCommitment(w.buf); !errors.Is(err, ErrUnknownVersion) {
-		t.Fatalf("got %v, want ErrUnknownVersion", err)
+	for _, v := range []uint16{1, 3} {
+		w := &writer{}
+		w.u16(v)
+		w.raw([]byte{0xFF, 0xFF}) // truncated remainder: proves nothing else was parsed
+		if _, err := DecodeBatchCommitment(w.buf); !errors.Is(err, ErrUnknownVersion) {
+			t.Fatalf("protocol_version %d: got %v, want ErrUnknownVersion", v, err)
+		}
 	}
 }
 
@@ -284,12 +419,6 @@ func TestBatchCommitmentEachVersionFieldMismatched(t *testing.T) {
 		name string
 		c    BatchCommitment
 	}{
-		{"runtime_profile_version", mutate(func(v *Versions) { v.RuntimeProfileVersion++ })},
-		{"metering_version", mutate(func(v *Versions) { v.MeteringVersion++ })},
-		{"serialization_version", mutate(func(v *Versions) { v.SerializationVersion++ })},
-		{"statediff_version", mutate(func(v *Versions) { v.StateDiffVersion++ })},
-		{"executionresult_version", mutate(func(v *Versions) { v.ExecutionResultVersion++ })},
-		{"receipt_version", mutate(func(v *Versions) { v.ReceiptVersion++ })},
 		{"outbox_version", mutate(func(v *Versions) { v.OutboxVersion++ })},
 		{"damode_version", mutate(func(v *Versions) { v.DAModeVersion++ })},
 	}
@@ -318,12 +447,6 @@ func TestBatchCommitmentEncodeRejectsVersionMismatch(t *testing.T) {
 		c    BatchCommitment
 	}{
 		{"protocol_version", mutate(func(v *Versions) { v.ProtocolVersion++ })},
-		{"runtime_profile_version", mutate(func(v *Versions) { v.RuntimeProfileVersion++ })},
-		{"metering_version", mutate(func(v *Versions) { v.MeteringVersion++ })},
-		{"serialization_version", mutate(func(v *Versions) { v.SerializationVersion++ })},
-		{"statediff_version", mutate(func(v *Versions) { v.StateDiffVersion++ })},
-		{"executionresult_version", mutate(func(v *Versions) { v.ExecutionResultVersion++ })},
-		{"receipt_version", mutate(func(v *Versions) { v.ReceiptVersion++ })},
 		{"outbox_version", mutate(func(v *Versions) { v.OutboxVersion++ })},
 		{"damode_version", mutate(func(v *Versions) { v.DAModeVersion++ })},
 	}
@@ -337,17 +460,11 @@ func TestBatchCommitmentEncodeRejectsVersionMismatch(t *testing.T) {
 	}
 }
 
-// encodeVersionsRaw encodes only the nine version fields, so a mismatch on any but the first
+// encodeVersionsRaw encodes only the three version fields, so a mismatch on any but the first
 // is exercised without needing the rest of the commitment to be well-formed.
 func encodeVersionsRaw(v Versions) []byte {
 	w := &writer{}
 	w.u16(v.ProtocolVersion)
-	w.u16(v.RuntimeProfileVersion)
-	w.u16(v.MeteringVersion)
-	w.u16(v.SerializationVersion)
-	w.u16(v.StateDiffVersion)
-	w.u16(v.ExecutionResultVersion)
-	w.u16(v.ReceiptVersion)
 	w.u16(v.OutboxVersion)
 	w.u16(v.DAModeVersion)
 	return w.buf

@@ -43,7 +43,7 @@ type vectorFile struct {
 type vectorJSON struct {
 	ID                     string            `json:"id"`
 	Purpose                string            `json:"purpose"`
-	Shape                  string            `json:"shape"` // "call" | "deploy" | "buy_storage" | "validation_rejection" | "unsupported_kind" | "undeployed_target"
+	Shape                  string            `json:"shape"` // "call" | "deploy" | "ownership" | "deployer_rejection" | "buy_storage" | "validation_rejection" | "unsupported_kind" | "undeployed_target"
 	BatchID                uint64            `json:"batch_id"`
 	GlobalInputIndex       uint64            `json:"global_input_index"`
 	MomentumHeight         uint64            `json:"momentum_height"`
@@ -52,16 +52,16 @@ type vectorJSON struct {
 	L1Sender               string            `json:"l1_sender"` // 20-byte hex
 	SourceAccountBlockHash string            `json:"source_account_block_hash"`
 	InputKind              uint8             `json:"input_kind"`
-	Input                  *vectorInput      `json:"input,omitempty"` // absent for an unrecognized kind
+	Input                  *vectorInput      `json:"input,omitempty"`         // absent for an unrecognized kind
+	DeployerCall           *deployerCallJSON `json:"deployer_call,omitempty"` // a call to WASM_DEPLOYER only
 	CanonicalInputHex      string            `json:"canonical_input_hex"`
-	SourceDataHex          string            `json:"source_data_hex,omitempty"`        // kind 3 only (InputContext.SourceData)
+	SourceDataHex          string            `json:"source_data_hex,omitempty"`        // kind 8 only (InputContext.SourceData)
 	ModuleWasmHex          string            `json:"module_wasm_hex,omitempty"`        // schema-optional
 	CodeHash               string            `json:"code_hash,omitempty"`              // code_hash (pre-instrumentation)
 	InstrumentedCodeHash   string            `json:"instrumented_code_hash,omitempty"` // CodeHash (post-instrumentation)
 	InputFrameHex          string            `json:"input_frame_hex,omitempty"`        // call shape only
 	WithdrawalCaps         map[string]string `json:"withdrawal_caps"`                  // AssetID hex -> big-endian u256 hex; an absent asset has cap 0
 	PreState               map[string]string `json:"pre_state"`                        // derived path hex -> value hex ("" is present-empty)
-	PendingMetadataHex     *string           `json:"pending_metadata_hex,omitempty"`   // kinds 4,5 only
 	PreStateRoot           string            `json:"pre_state_root"`
 	WitnessKeys            []string          `json:"witness_keys"` // read ∪ written, ascending
 	Status                 string            `json:"status"`
@@ -73,6 +73,14 @@ type vectorJSON struct {
 	ReceiptHex             string            `json:"receipt_hex"`
 }
 
+// deployerCallJSON renders a DeployerCall without its bytecode, which
+// is the vector's module_wasm_hex.
+type deployerCallJSON struct {
+	Op          uint8  `json:"op"`
+	ContractID  string `json:"contract_id"`
+	MetadataHex string `json:"metadata_hex"`
+}
+
 // vectorInput is the decoded, human-readable kind-specific tail.
 // canonical_input_hex is authoritative; this view exists so a reader
 // can see what those bytes encode. A field the vector's kind carries is
@@ -81,21 +89,14 @@ type vectorJSON struct {
 // be empty or zero are therefore pointers, since omitempty would erase
 // them.
 type vectorInput struct {
-	TargetContract string  `json:"target_contract,omitempty"` // kinds 0,1
-	PlasmaLimit    *uint64 `json:"plasma_limit,omitempty"`    // kinds 0,1
+	TargetContract string  `json:"target_contract,omitempty"` // kinds 0, 1, 8
+	PlasmaLimit    *uint64 `json:"plasma_limit,omitempty"`    // kinds 0, 1, 8
 	DepositAsset   string  `json:"deposit_asset,omitempty"`   // kinds 0,1; 32-byte hex
 	DepositAmount  string  `json:"deposit_amount,omitempty"`  // kinds 0,1; 32-byte BE hex
 	PayloadHex     *string `json:"payload_hex,omitempty"`     // kind 0; "" for an empty payload
-	CodeHash       string  `json:"code_hash,omitempty"`       // kinds 2,3,4
-	MetadataHash   string  `json:"metadata_hash,omitempty"`   // kind 2
-	MetadataHex    *string `json:"metadata_hex,omitempty"`    // kind 2
-	TotalSize      *uint64 `json:"total_size,omitempty"`      // kind 2
-	ChunkCount     *uint32 `json:"chunk_count,omitempty"`     // kind 2
-	ChunkIndex     *uint32 `json:"chunk_index,omitempty"`     // kind 3; 0 is the single-chunk case
-	ChunkHash      string  `json:"chunk_hash,omitempty"`      // kind 3
-	ContractID     string  `json:"contract_id,omitempty"`     // kinds 5,6,7
-	NewCodeHash    string  `json:"new_code_hash,omitempty"`   // kind 5
-	NewOwner       string  `json:"new_owner,omitempty"`       // kind 6; 20-byte hex
+	PayloadHash    string  `json:"payload_hash,omitempty"`    // kind 8
+	TotalSize      *uint64 `json:"total_size,omitempty"`      // kind 8
+	ContractID     string  `json:"contract_id,omitempty"`     // kind 7
 	Bytes          *uint64 `json:"bytes,omitempty"`           // kind 7; non-zero
 }
 
@@ -121,7 +122,6 @@ type vectorReceipt struct {
 }
 
 func u64p(v uint64) *uint64 { return &v }
-func u32p(v uint32) *uint32 { return &v }
 func strp(s string) *string { return &s }
 
 // --- vector specs.
@@ -140,7 +140,7 @@ type vectorSpec struct {
 	Module                 []byte                 // raw, pre-instrumentation
 	ExtraPreState          map[domain.Path][]byte // seeded beyond the two reserved leaves
 	WantStatus             codec.Status           // the status this vector exists to freeze
-	PendingMetadata        []byte                 // seeded into a kind-4/5 vector's pending record
+	Call                   *codec.DeployerCall    // the call a WASM_DEPLOYER vector carries
 	WithdrawalCaps         capTable               // step 5a's cap table; nil is empty
 }
 
@@ -376,32 +376,12 @@ func inputView(args codec.InputArgs) *vectorInput {
 			DepositAsset:   hex.EncodeToString(a.DepositAsset[:]),
 			DepositAmount:  hex.EncodeToString(a.DepositAmount[:]),
 		}
-	case codec.DeployStartArgs:
-		metadataHex := hex.EncodeToString(a.Metadata)
+	case codec.ChunkedInputFinalizeArgs:
 		return &vectorInput{
-			CodeHash:     hex.EncodeToString(a.CodeHash[:]),
-			MetadataHash: hex.EncodeToString(a.MetadataHash[:]),
-			MetadataHex:  strp(metadataHex),
-			TotalSize:    u64p(a.TotalSize),
-			ChunkCount:   u32p(a.ChunkCount),
-		}
-	case codec.DeployChunkArgs:
-		return &vectorInput{
-			CodeHash:   hex.EncodeToString(a.CodeHash[:]),
-			ChunkIndex: u32p(a.ChunkIndex),
-			ChunkHash:  hex.EncodeToString(a.ChunkHash[:]),
-		}
-	case codec.DeployFinalizeArgs:
-		return &vectorInput{CodeHash: hex.EncodeToString(a.CodeHash[:])}
-	case codec.UpgradeArgs:
-		return &vectorInput{
-			ContractID:  hex.EncodeToString(a.ContractID[:]),
-			NewCodeHash: hex.EncodeToString(a.NewCodeHash[:]),
-		}
-	case codec.TransferOwnershipArgs:
-		return &vectorInput{
-			ContractID: hex.EncodeToString(a.ContractID[:]),
-			NewOwner:   hex.EncodeToString(a.NewOwner[:]),
+			TargetContract: hex.EncodeToString(a.TargetContract[:]),
+			PlasmaLimit:    u64p(a.PlasmaLimit),
+			PayloadHash:    hex.EncodeToString(a.PayloadHash[:]),
+			TotalSize:      u64p(a.TotalSize),
 		}
 	case codec.BuyStorageArgs:
 		return &vectorInput{
@@ -697,7 +677,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 // generateUnsupportedVector drives one unrecognized-kind input through
 // the real DecodeInput/Apply seam. Its canonical input is assembled
 // here rather than by codec.Input.Encode, which refuses a kind outside
-// {0..7} by design: the encoding is input_kind:u8 ‖
+// the defined kinds {0..8} by design: the encoding is input_kind:u8 ‖
 // source_account_block_hash:bytes32, with no tail.
 func generateUnsupportedVector(t *testing.T, spec vectorSpec, kind uint8, chainID types.Hash) vectorJSON {
 	t.Helper()
@@ -794,10 +774,10 @@ func generateUnsupportedVector(t *testing.T, spec vectorSpec, kind uint8, chainI
 	}
 }
 
-// generateDeployVector runs one deploy-, ownership-, buy_storage-, validation_rejection- or
-// undeployed_target-shape vector through the real Plugin.DecodeInput/Plugin.Apply seam. No frame is
-// built and no module is run: kinds 2-7 invoke no contract, and an undeployed_target row's kind-0/1
-// target has no code.
+// generateDeployVector runs one deploy-, ownership-, deployer_rejection-, buy_storage-,
+// validation_rejection- or undeployed_target-shape vector through the real
+// Plugin.DecodeInput/Plugin.Apply seam. No frame is built and no module is run: a WASM_DEPLOYER
+// call, a BuyStorage and an undeployed target invoke no contract.
 func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 	t.Helper()
 
@@ -807,37 +787,47 @@ func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	kind := spec.Args.Kind()
-	assemblyHash := rejectionReasons[spec.ID] == errAssemblyHash
-	if kind == codec.DeployFinalize || kind == codec.Upgrade {
-		var wantCodeHash types.Hash
+	// mod is the vector's module: the call's bytecode, or spec.Module on a spec without a call.
+	mod := spec.Module
+	if spec.Call != nil {
+		var payload []byte
 		switch a := spec.Args.(type) {
-		case codec.DeployFinalizeArgs:
-			wantCodeHash = a.CodeHash
-		case codec.UpgradeArgs:
-			wantCodeHash = a.NewCodeHash
+		case codec.CallL2Args:
+			if a.TargetContract != codec.WasmDeployer {
+				t.Fatalf("%s: CallL2 target %x, want WASM_DEPLOYER", spec.ID, a.TargetContract)
+			}
+			payload = a.Payload
+		case codec.ChunkedInputFinalizeArgs:
+			if a.TargetContract != codec.WasmDeployer {
+				t.Fatalf("%s: kind-8 target %x, want WASM_DEPLOYER", spec.ID, a.TargetContract)
+			}
+			payload = spec.Ctx.SourceData
+		default:
+			t.Fatalf("%s: a deployer call needs a CallL2 or kind-8 input, got %T", spec.ID, spec.Args)
 		}
-		if (CodeHash(spec.Module) != wantCodeHash) != assemblyHash {
-			t.Fatalf("%s: CodeHash(module) = %x, input code hash = %x, assemblyHash = %v: the staged bytes must hash to the input's code hash exactly when the row's cause is not the assembly hash", spec.ID, CodeHash(spec.Module), wantCodeHash, assemblyHash)
+		if !bytes.Equal(payload, spec.Call.Encode()) {
+			t.Fatalf("%s: the input's payload is not the spec's call", spec.ID)
 		}
-		stageDeployment(t, p, spec.Module, wantCodeHash, spec.Ctx.L1Sender, spec.PendingMetadata)
+		if len(spec.Call.Bytecode) != 0 {
+			mod = spec.Call.Bytecode
+		}
 	}
 
 	var codeHash types.Hash
 	var haveModule bool
-	if spec.Module != nil {
-		codeHash = CodeHash(spec.Module)
+	if mod != nil {
+		codeHash = CodeHash(mod)
 		haveModule = true
 	}
 
 	var instrumentedCodeHash types.Hash
 	var haveInstrumented bool
 	switch {
-	case (kind == codec.DeployFinalize || kind == codec.Upgrade) && spec.WantStatus == codec.StatusSuccess:
-		if err := module.Validate(spec.Module, moduleLimits()); err != nil {
+	case spec.Shape == "deploy" && spec.WantStatus == codec.StatusSuccess:
+		if err := module.Validate(mod, moduleLimits()); err != nil {
 			t.Fatalf("%s: Validate: %v", spec.ID, err)
 		}
-		instrumented, err := module.Instrument(spec.Module, moduleLimits())
+		instrumented, err := module.Instrument(mod, moduleLimits())
 		if err != nil {
 			t.Fatalf("%s: Instrument: %v", spec.ID, err)
 		}
@@ -845,14 +835,14 @@ func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 		haveInstrumented = true
 	case spec.Shape == "validation_rejection":
 		// Exactly one of module.Validate, module.Instrument (run only on a module Validate
-		// accepts), codec.DecodeContractMetadata and the assembly hash must fail; a rejected
-		// vector must have exactly one cause.
-		validateErr := module.Validate(spec.Module, moduleLimits())
+		// accepts) and codec.DecodeContractMetadata must fail; a rejected vector must have
+		// exactly one cause.
+		validateErr := module.Validate(mod, moduleLimits())
 		var instrumentErr error
 		if validateErr == nil {
-			_, instrumentErr = module.Instrument(spec.Module, moduleLimits())
+			_, instrumentErr = module.Instrument(mod, moduleLimits())
 		}
-		_, metadataErr := codec.DecodeContractMetadata(spec.PendingMetadata)
+		_, metadataErr := codec.DecodeContractMetadata(spec.Call.Metadata)
 		failures := 0
 		if validateErr != nil {
 			failures++
@@ -863,14 +853,11 @@ func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 		if metadataErr != nil {
 			failures++
 		}
-		if assemblyHash {
-			failures++
-		}
 		if failures != 1 {
-			t.Fatalf("%s: validation_rejection: got %d failure causes (Validate=%v, Instrument=%v, DecodeContractMetadata=%v, assemblyHash=%v), want exactly 1", spec.ID, failures, validateErr, instrumentErr, metadataErr, assemblyHash)
+			t.Fatalf("%s: validation_rejection: got %d failure causes (Validate=%v, Instrument=%v, DecodeContractMetadata=%v), want exactly 1", spec.ID, failures, validateErr, instrumentErr, metadataErr)
 		}
-	case kind == codec.Upgrade && spec.WantStatus != codec.StatusSuccess:
-		if err := module.Validate(spec.Module, moduleLimits()); !errors.Is(err, wantValidateErr(spec.ID)) {
+	case spec.Shape == "deploy" && spec.Call.Op == codec.DeployerUpgrade && spec.WantStatus != codec.StatusSuccess:
+		if err := module.Validate(mod, moduleLimits()); !errors.Is(err, wantValidateErr(spec.ID)) {
 			t.Fatalf("%s: Validate: %v, want %v", spec.ID, err, wantValidateErr(spec.ID))
 		}
 	}
@@ -960,16 +947,19 @@ func generateDeployVector(t *testing.T, spec vectorSpec) vectorJSON {
 		Receipt:                toVectorReceipt(ref.Receipt),
 		ReceiptHex:             hex.EncodeToString(ref.ReceiptBlob),
 	}
+	if spec.Call != nil {
+		vj.DeployerCall = &deployerCallJSON{
+			Op:          uint8(spec.Call.Op),
+			ContractID:  hex.EncodeToString(spec.Call.ContractID[:]),
+			MetadataHex: hex.EncodeToString(spec.Call.Metadata),
+		}
+	}
 	if haveModule {
-		vj.ModuleWasmHex = hex.EncodeToString(spec.Module)
+		vj.ModuleWasmHex = hex.EncodeToString(mod)
 		vj.CodeHash = hex.EncodeToString(codeHash[:])
 	}
 	if haveInstrumented {
 		vj.InstrumentedCodeHash = hex.EncodeToString(instrumentedCodeHash[:])
-	}
-	if kind == codec.DeployFinalize || kind == codec.Upgrade {
-		metadataHex := hex.EncodeToString(spec.PendingMetadata)
-		vj.PendingMetadataHex = strp(metadataHex)
 	}
 
 	return vj
@@ -1096,7 +1086,7 @@ func TestGenerateVectors(t *testing.T) {
 	for _, spec := range deploySpecs {
 		vectors = append(vectors, generateDeployVector(t, spec))
 	}
-	vectors = append(vectors, generateUnsupportedVector(t, unsupported, 8, chainID))
+	vectors = append(vectors, generateUnsupportedVector(t, unsupported, 9, chainID))
 
 	// The pair (batch_id, global_input_index) is unique, so the order is total.
 	sort.SliceStable(vectors, func(i, j int) bool {
@@ -1115,7 +1105,10 @@ func TestGenerateVectors(t *testing.T) {
 		{"CV-UPGRADE-UNAUTH-2", "EXEC-UPGRADE-2"},
 		{"CV-UPGRADE-ORDER-1", "EXEC-UPGRADE-2"},
 		{"CV-UPGRADE-INVALID-1", "EXEC-UPGRADE-2"},
-		{"CV-UPGRADE-HASH-1", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-ROW-1", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-PLAIN-1", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-TRANSFER-CHUNKED-1", "EXEC-UPGRADE-2"},
+		{"CV-DEPLOYER-REFUND-1", "EXEC-UPGRADE-2"},
 		{"CV-UPGRADE-SAMEHASH-1", "EXEC-UPGRADE-2"},
 		{"CV-UPGRADE-SAMEHASH-2", "EXEC-UPGRADE-2"},
 	})
@@ -1188,7 +1181,7 @@ func assertChainedRoots(t *testing.T, vectors []vectorJSON, pairs [][2]string) {
 // module bytes, is what stops a hand-edited gas_used or receipt_hex being laundered through a
 // regeneration. Stdlib SHA-256, not the protocol's SHA3-256: this is a repository integrity
 // check, not a consensus value.
-const vectorFileDigest = "81d73132371fe1bcfec57bb5cdbbf80deb2d252df52c2ddbcb7370b3f9c0d860"
+const vectorFileDigest = "97e75d96efaa2e9e6e13fa3f5d721b2bd9adf6f23306cab53308cde9fce0c6a6"
 
 // TestVectorFileDigest fails loudly if the artifact's bytes changed.
 func TestVectorFileDigest(t *testing.T) {

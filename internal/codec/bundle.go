@@ -26,10 +26,27 @@ type BundleInputRecord struct {
 	InputData        []byte
 	Witnesses        []WitnessEntry
 	ExecutionResult  []byte
-	// DeployChunkData is the kind-3 chunk's raw bytes. It is encoded,
-	// as a trailing Bytes field, only for a record whose InputData
-	// names input_kind 3; it MUST be nil for every other kind.
-	DeployChunkData []byte
+	// ChunkData is encoded, as a trailing Bytes field, only for a record
+	// whose InputData names input_kind 8: the chunked input's assembled
+	// payload, exactly total_size bytes. It MUST be nil for every other
+	// kind.
+	ChunkData []byte
+}
+
+// HasChunkData reports whether a bundle record whose input data is
+// inputData carries ChunkData: input_kind 8 only.
+func HasChunkData(inputData []byte) bool {
+	return len(inputData) > 0 && inputData[0] == byte(ChunkedInputFinalize)
+}
+
+// chunkedTotalSize returns the total_size of a kind-8 record's input
+// data, decoded under cfg.
+func chunkedTotalSize(inputData []byte, cfg RuntimeConfig) (uint64, error) {
+	in, err := DecodeInput(inputData, cfg)
+	if err != nil {
+		return 0, err
+	}
+	return in.Args.(ChunkedInputFinalizeArgs).TotalSize, nil
 }
 
 func encodeBundleInputRecordBody(w *writer, rec BundleInputRecord, cfg RuntimeConfig) error {
@@ -54,12 +71,19 @@ func encodeBundleInputRecordBody(w *writer, rec BundleInputRecord, cfg RuntimeCo
 	}
 	w.bytes(rec.ExecutionResult)
 
-	isKind3 := len(rec.InputData) > 0 && rec.InputData[0] == 3
-	if rec.DeployChunkData != nil && !isKind3 {
+	has := HasChunkData(rec.InputData)
+	if rec.ChunkData != nil && !has {
 		return ErrInvalidKind
 	}
-	if isKind3 {
-		w.bytes(rec.DeployChunkData)
+	if has {
+		total, err := chunkedTotalSize(rec.InputData, cfg)
+		if err != nil {
+			return err
+		}
+		if uint64(len(rec.ChunkData)) != total {
+			return ErrChunkDataSize
+		}
+		w.bytes(rec.ChunkData)
 	}
 	return nil
 }
@@ -135,9 +159,16 @@ func decodeBundleInputRecordBody(r *reader, cfg RuntimeConfig, bounds bundleBoun
 		return rec, err
 	}
 
-	if len(rec.InputData) > 0 && rec.InputData[0] == 3 {
-		if rec.DeployChunkData, err = r.bytes(^uint32(0)); err != nil {
+	if HasChunkData(rec.InputData) {
+		if rec.ChunkData, err = r.boundedBytes(cfg.MaxChunkedPayload, "chunk data", "max_chunked_payload"); err != nil {
 			return rec, err
+		}
+		total, err := chunkedTotalSize(rec.InputData, cfg)
+		if err != nil {
+			return rec, err
+		}
+		if uint64(len(rec.ChunkData)) != total {
+			return rec, ErrChunkDataSize
 		}
 	}
 	return rec, nil

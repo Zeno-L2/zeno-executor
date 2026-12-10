@@ -6,54 +6,35 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
 )
 
-// entryKind partitions the code store's flat key space into its six
+// entryKind partitions the code store's flat key space into its three
 // entry shapes. Kind and key together identify a stored value.
 type entryKind uint8
 
 const (
-	// entryDeployChunk holds one chunk's raw bytes, keyed by (deployer, code_hash, chunk_index).
-	// Written by DecodeInput on an input_kind = 3; read by Apply on kind 4/5.
-	entryDeployChunk entryKind = iota
-	// entryPendingRecord holds a chunked deployment's {metadata_hash, total_size, chunk_count},
-	// keyed by (deployer, code_hash). Written by DecodeInput on kind 2; read by Apply
-	// on kind 4/5.
-	entryPendingRecord
 	// entryAssembledModule holds the concatenated, pre-instrumentation module bytes, keyed by
-	// code_hash. Written by Apply on kind 4/5; read by Apply on kinds 0/1.
-	entryAssembledModule
+	// code_hash. Written by a WASM_DEPLOYER DEPLOY or UPGRADE; read by Apply on kinds 0/1.
+	entryAssembledModule entryKind = iota
 	// entryInstrumentedModule holds the post-instrumentation module bytes, keyed by CodeHash.
-	// Written by Apply on kind 4/5 and, on re-derivation, by Apply on kinds 0/1; read by Apply
-	// on kinds 0/1.
+	// Written by a WASM_DEPLOYER DEPLOY or UPGRADE and, on re-derivation, by Apply on kinds
+	// 0/1; read by Apply on kinds 0/1.
 	entryInstrumentedModule
-	// entryConsumedDeploy marks a (deployer, code_hash) pair whose staged chunks and pending
-	// record a finalize or upgrade has consumed, keyed by (deployer, code_hash). The value
-	// is encodeConsumedDeploy's. Written by DecodeInput on kind 4/5 and deleted by the next
-	// kind 2 of the pair; read by Prune and Rewind.
-	entryConsumedDeploy
 	// entryModuleShape holds encodeShape of the instrumented module's Shape, keyed by CodeHash.
-	// Written by Apply on kind 4/5 and on a kind-0/1 call that finds it absent; read by Apply
-	// on kinds 0/1.
+	// Written by a WASM_DEPLOYER DEPLOY or UPGRADE and on a kind-0/1 call that finds it
+	// absent; read by Apply on kinds 0/1.
 	entryModuleShape
 )
 
 func (k entryKind) dirName() string {
 	switch k {
-	case entryDeployChunk:
-		return "deploy-chunk"
-	case entryPendingRecord:
-		return "pending-record"
 	case entryAssembledModule:
 		return "assembled"
 	case entryInstrumentedModule:
 		return "instrumented"
-	case entryConsumedDeploy:
-		return "consumed-deploy"
 	case entryModuleShape:
 		return "module-shape"
 	default:
@@ -67,14 +48,6 @@ func (k entryKind) dirName() string {
 type codeTier interface {
 	get(kind entryKind, key []byte) (value []byte, ok bool, err error)
 	put(kind entryKind, key, value []byte) error
-	delete(kind entryKind, key []byte) error
-	deleteMany(refs []entryRef) error
-}
-
-// entryRef names one code-store entry.
-type entryRef struct {
-	kind entryKind
-	key  []byte
 }
 
 var (
@@ -82,10 +55,10 @@ var (
 	_ codeTier = (*memTier)(nil)
 )
 
-var allEntryKinds = []entryKind{entryDeployChunk, entryPendingRecord, entryAssembledModule, entryInstrumentedModule, entryConsumedDeploy, entryModuleShape}
+var allEntryKinds = []entryKind{entryAssembledModule, entryInstrumentedModule, entryModuleShape}
 
 // codeStore is the local, non-consensus, checksummed disk tier that
-// Apply and DecodeInput read and memoize into. There is no in-memory
+// Apply reads and memoizes into. There is no in-memory
 // byte tier: the OS page cache is sufficient at this scale. Every entry
 // carries a SHA3-256 checksum of its own bytes, and a checksum mismatch
 // (corruption, or a write that never completed) is treated exactly as
@@ -121,8 +94,7 @@ func newCodeStore(root string) (*codeStore, error) {
 }
 
 // path derives the on-disk location for (kind, key): a fixed-width digest of key under kind's
-// directory, so an arbitrary-length composite key (e.g. code_hash ‖ chunk_index) never
-// produces an invalid or colliding filename.
+// directory, so a key of any length never produces an invalid or colliding filename.
 func (s *codeStore) path(kind entryKind, key []byte) string {
 	digest := crypto.Hash(key)
 	return filepath.Join(s.root, kind.dirName(), hex.EncodeToString(digest))
@@ -176,68 +148,12 @@ var syncDir = func(dir string) error {
 	return d.Sync()
 }
 
-// delete removes the entry at (kind, key) and makes the removal durable.
-func (s *codeStore) delete(kind entryKind, key []byte) error {
-	return s.deleteMany([]entryRef{{kind, key}})
-}
-
-// deleteMany removes every entry in refs, treating absence as success: the caller's contract is
-// "these entries must not exist afterwards", and a missing file already satisfies it. Each
-// affected directory is synced once after all removals, including a directory whose entries were
-// all absent, so an unlink an earlier attempt left unsynced becomes durable. A non-nil error
-// means a genuine I/O fault, which the caller turns into a halt.
-func (s *codeStore) deleteMany(refs []entryRef) error {
-	var dirs []string
-	seen := make(map[string]bool)
-	for _, r := range refs {
-		path := s.path(r.kind, r.key)
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("wasm: code store: delete: %w", err)
-		}
-		if dir := filepath.Dir(path); !seen[dir] {
-			seen[dir] = true
-			dirs = append(dirs, dir)
-		}
-	}
-	for _, dir := range dirs {
-		if err := syncDir(dir); err != nil {
-			return fmt.Errorf("wasm: code store: delete: %w", err)
-		}
-	}
-	return nil
-}
-
 // get reads the entry at (kind, key). ok is false, with a nil error, for both a missing file
 // and a checksum mismatch — the two are indistinguishable by design, since a mismatch can only
 // mean corruption or an incomplete write, either of which is exactly "I do not have this
 // entry." A non-nil error means a genuine I/O fault distinct from absence.
 func (s *codeStore) get(kind entryKind, key []byte) (value []byte, ok bool, err error) {
 	return readEntry(s.path(kind, key))
-}
-
-// list returns the value of every entry of kind whose checksum
-// verifies, in no fixed order. It skips put's ".tmp-" files and treats
-// a file removed during the listing as absent.
-func (s *codeStore) list(kind entryKind) ([][]byte, error) {
-	dir := filepath.Join(s.root, kind.dirName())
-	names, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("wasm: code store: list: %w", err)
-	}
-	var values [][]byte
-	for _, n := range names {
-		if strings.HasPrefix(n.Name(), ".tmp-") {
-			continue
-		}
-		value, ok, err := readEntry(filepath.Join(dir, n.Name()))
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			values = append(values, value)
-		}
-	}
-	return values, nil
 }
 
 // readEntry reads and verifies the entry file at path, with get's absence rules.
@@ -273,10 +189,9 @@ const (
 
 // memTier is the in-memory code tier of a simulate-mode plugin. It
 // holds only instrumented modules, in an LRU bounded by bytes and
-// entries. An assembled-module miss asks fetch and keeps nothing; every
-// other entry kind, and every delete, is refused, because a simulation
-// never writes the chunk or pending-record tiers. A memTier is not safe
-// for concurrent use: a simulator runs one Apply at a time.
+// entries. An assembled-module miss asks fetch and keeps nothing, and a
+// put of an assembled module is refused. A memTier is not safe for
+// concurrent use: a simulator runs one Apply at a time.
 type memTier struct {
 	fetch      func(types.Hash) ([]byte, bool, error)
 	maxBytes   int // simModuleCacheBytes outside tests
@@ -325,9 +240,6 @@ func (m *memTier) get(kind entryKind, key []byte) (value []byte, ok bool, err er
 	// A simulation derives the shape from the module it loads, so the entry is always absent.
 	if kind == entryModuleShape {
 		return nil, false, nil
-	}
-	if kind != entryInstrumentedModule && kind != entryAssembledModule {
-		return nil, false, refusedInSimulate("get", kind)
 	}
 	h, err := memTierKey(key)
 	if err != nil {
@@ -378,15 +290,4 @@ func (m *memTier) put(kind entryKind, key, value []byte) error {
 		delete(m.mods, oldest)
 	}
 	return nil
-}
-
-func (m *memTier) delete(kind entryKind, key []byte) error {
-	return refusedInSimulate("delete", kind)
-}
-
-func (m *memTier) deleteMany(refs []entryRef) error {
-	if len(refs) == 0 {
-		return nil
-	}
-	return refusedInSimulate("delete", refs[0].kind)
 }

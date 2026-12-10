@@ -133,7 +133,6 @@ func statusOrdinal(t *testing.T, name string) byte {
 }
 
 var zeroHashHex = hex.EncodeToString(make([]byte, 32))
-var zeroAddrHex = hex.EncodeToString(make([]byte, 20))
 
 // --- A. file-level checks (once).
 
@@ -184,7 +183,7 @@ func checkPerVector(t *testing.T, vec vectorJSON) {
 	if gotInputHash != vec.Receipt.InputHash {
 		t.Fatalf("B1: sha3(canonical_input_hex) = %s, want receipt.input_hash %s", gotInputHash, vec.Receipt.InputHash)
 	}
-	if vec.InputKind <= 7 {
+	if vec.Shape != "unsupported_kind" {
 		decodedInput, err := codec.DecodeInput(canonical, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("B1: DecodeInput: %v", err)
@@ -523,6 +522,8 @@ func checkShape(t *testing.T, file vectorFile, vec vectorJSON) {
 		checkBuyStorage(t, vec)
 	case "validation_rejection":
 		checkValidationRejection(t, vec)
+	case "deployer_rejection":
+		checkDeployerRejection(t, vec)
 	case "undeployed_target":
 		checkUndeployedTarget(t, vec)
 	default:
@@ -864,6 +865,13 @@ func checkCallRefund(t *testing.T, vec vectorJSON) {
 	if vec.Input.DepositAmount == "" || vec.Input.DepositAmount == zeroHashHex {
 		return
 	}
+	checkFullRefund(t, vec)
+}
+
+// checkFullRefund asserts that vec's whole deposit is refunded as the
+// only outbox message, at outbox_index 0, to l1_sender.
+func checkFullRefund(t *testing.T, vec vectorJSON) {
+	t.Helper()
 
 	erBlob := mustHex(t, vec.ExecutionResultBlobHex)
 	er, err := codec.DecodeExecutionResult(erBlob, codec.Phase1RuntimeConfig)
@@ -985,8 +993,8 @@ func checkCallSuccessRefund(t *testing.T, vec vectorJSON) {
 func checkUnsupportedKind(t *testing.T, vec vectorJSON) {
 	t.Helper()
 
-	if vec.InputKind <= 7 {
-		t.Fatalf("unsupported_kind: input_kind = %d, want > 7", vec.InputKind)
+	if vec.InputKind <= 8 {
+		t.Fatalf("unsupported_kind: input_kind = %d, want > 8", vec.InputKind)
 	}
 	if vec.Input != nil {
 		t.Fatalf("unsupported_kind: input = %+v, want absent", vec.Input)
@@ -1019,13 +1027,12 @@ func checkUnsupportedKind(t *testing.T, vec vectorJSON) {
 	}
 }
 
-// checkDeploy is the deploy shape's whole check: the schema's shape
-// rules, then the receipt identity and the ReturnData shape for the
-// vector's own kind and status.
+// checkDeploy is the deploy shape's whole check: the schema's shape rules
+// for a chunked DEPLOY or UPGRADE to WASM_DEPLOYER, then the receipt
+// identity and the ReturnData shape for the call's op and status.
 func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 	t.Helper()
 
-	// Shape rules, every kind.
 	if vec.InputFrameHex != "" {
 		t.Fatalf("deploy: input_frame_hex = %q, want empty", vec.InputFrameHex)
 	}
@@ -1035,8 +1042,11 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 	if vec.Input == nil {
 		t.Fatalf("deploy: input is absent")
 	}
-	if (vec.SourceDataHex != "") != (vec.InputKind == 3) {
-		t.Fatalf("deploy: source_data_hex present = %v, want (input_kind == 3) = %v", vec.SourceDataHex != "", vec.InputKind == 3)
+	if vec.InputKind != 8 {
+		t.Fatalf("deploy: input_kind = %d, want 8", vec.InputKind)
+	}
+	if vec.SourceDataHex == "" {
+		t.Fatalf("deploy: source_data_hex is absent")
 	}
 	moduleRaw := mustHex(t, vec.ModuleWasmHex)
 	moduleHash := hex.EncodeToString(crypto.Hash(moduleRaw))
@@ -1049,55 +1059,19 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 	if vec.Receipt.GasUsed != 0 {
 		t.Fatalf("deploy: receipt.gas_used = %d, want 0", vec.Receipt.GasUsed)
 	}
+	payload, hashOK := deployerPayload(t, vec)
+	if !hashOK {
+		t.Fatalf("deploy: the payload is not input.total_size bytes hashing to input.payload_hash")
+	}
+	call, err := codec.DecodeDeployerCall(payload)
+	if err != nil {
+		t.Fatalf("deploy: DecodeDeployerCall: %v", err)
+	}
 
-	switch vec.InputKind {
-	case 2:
-		if vec.Input.CodeHash != vec.CodeHash {
-			t.Fatalf("deploy: kind 2: input.code_hash = %s, want code_hash %s", vec.Input.CodeHash, vec.CodeHash)
-		}
-		if vec.Input.MetadataHex == nil {
-			t.Fatalf("deploy: kind 2: metadata_hex is absent")
-		}
-		metadataHash := hex.EncodeToString(crypto.Hash(mustHex(t, *vec.Input.MetadataHex)))
-		if metadataHash != vec.Input.MetadataHash {
-			t.Fatalf("deploy: kind 2: sha3(metadata_hex) = %s, want metadata_hash %s", metadataHash, vec.Input.MetadataHash)
-		}
-		if _, err := codec.DecodeContractMetadata(mustHex(t, *vec.Input.MetadataHex)); err != nil {
-			t.Fatalf("deploy: kind 2: DecodeContractMetadata(metadata_hex): %v, want nil", err)
-		}
-		if vec.Input.ChunkCount == nil || *vec.Input.ChunkCount != 1 {
-			t.Fatalf("deploy: kind 2: chunk_count = %v, want 1", vec.Input.ChunkCount)
-		}
-		if vec.Input.TotalSize == nil || *vec.Input.TotalSize != uint64(len(moduleRaw)) {
-			t.Fatalf("deploy: kind 2: total_size = %v, want len(module_wasm_hex) %d", vec.Input.TotalSize, len(moduleRaw))
-		}
-		wantChunkCount := uint32((*vec.Input.TotalSize + MaxDeployChunkData - 1) / MaxDeployChunkData)
-		if *vec.Input.ChunkCount != wantChunkCount {
-			t.Fatalf("deploy: kind 2: chunk_count = %d, want ceil(total_size / MaxDeployChunkData) %d", *vec.Input.ChunkCount, wantChunkCount)
-		}
-		checkDeployNoEffect(t, vec)
-	case 3:
-		if vec.Input.CodeHash != vec.CodeHash {
-			t.Fatalf("deploy: kind 3: input.code_hash = %s, want code_hash %s", vec.Input.CodeHash, vec.CodeHash)
-		}
-		sourceData := mustHex(t, vec.SourceDataHex)
-		chunkHash := hex.EncodeToString(crypto.Hash(sourceData))
-		if chunkHash != vec.Input.ChunkHash {
-			t.Fatalf("deploy: kind 3: sha3(source_data_hex) = %s, want chunk_hash %s", chunkHash, vec.Input.ChunkHash)
-		}
-		if len(sourceData) > MaxDeployChunkData {
-			t.Fatalf("deploy: kind 3: len(source_data) = %d, want <= MaxDeployChunkData %d", len(sourceData), MaxDeployChunkData)
-		}
-		if vec.Input.ChunkIndex == nil || *vec.Input.ChunkIndex != 0 {
-			t.Fatalf("deploy: kind 3: chunk_index = %v, want 0", vec.Input.ChunkIndex)
-		}
-		if vec.SourceDataHex != vec.ModuleWasmHex {
-			t.Fatalf("deploy: kind 3: source_data_hex != module_wasm_hex")
-		}
-		checkDeployNoEffect(t, vec)
-	case 4:
+	switch call.Op {
+	case codec.DeployerDeploy:
 		if vec.Status != "SUCCESS" {
-			t.Fatalf("deploy: kind 4: status = %s, want SUCCESS (a failed finalize is the validation_rejection shape)", vec.Status)
+			t.Fatalf("deploy: DEPLOY: status = %s, want SUCCESS (a failed DEPLOY is the validation_rejection or deployer_rejection shape)", vec.Status)
 		}
 		l1Sender := mustHex(t, vec.L1Sender)
 		var idxBuf [8]byte
@@ -1105,21 +1079,21 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 		chainID := mustHex(t, file.ChainID)
 		wantContractID := hex.EncodeToString(crypto.Hash(l1Sender, idxBuf[:], chainID))
 		if wantContractID != vec.Receipt.ContractID {
-			t.Fatalf("deploy: kind 4: inline contract_id = %s, want receipt.contract_id %s", wantContractID, vec.Receipt.ContractID)
+			t.Fatalf("deploy: DEPLOY: inline contract_id = %s, want receipt.contract_id %s", wantContractID, vec.Receipt.ContractID)
 		}
 		instrumented, err := module.Instrument(moduleRaw, moduleLimits())
 		if err != nil {
-			t.Fatalf("deploy: kind 4: Instrument: %v", err)
+			t.Fatalf("deploy: DEPLOY: Instrument: %v", err)
 		}
 		instrumentedHash := hex.EncodeToString(crypto.Hash(instrumented))
 		if instrumentedHash != vec.InstrumentedCodeHash || instrumentedHash != vec.Receipt.CodeHash {
-			t.Fatalf("deploy: kind 4: sha3(instrument(module_wasm_hex)) = %s, want instrumented_code_hash %s and receipt.code_hash %s", instrumentedHash, vec.InstrumentedCodeHash, vec.Receipt.CodeHash)
+			t.Fatalf("deploy: DEPLOY: sha3(instrument(module_wasm_hex)) = %s, want instrumented_code_hash %s and receipt.code_hash %s", instrumentedHash, vec.InstrumentedCodeHash, vec.Receipt.CodeHash)
 		}
 
 		erBlob := mustHex(t, vec.ExecutionResultBlobHex)
 		er, err := codec.DecodeExecutionResult(erBlob, codec.Phase1RuntimeConfig)
 		if err != nil {
-			t.Fatalf("deploy: kind 4: DecodeExecutionResult: %v", err)
+			t.Fatalf("deploy: DEPLOY: DecodeExecutionResult: %v", err)
 		}
 		contractID := mustHex(t, vec.Receipt.ContractID)
 		key1 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x01}))
@@ -1127,19 +1101,24 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 		key3 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x03}))
 		key4 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x04}))
 
-		if vec.PendingMetadataHex == nil {
-			t.Fatalf("deploy: kind 4: pending_metadata_hex is absent")
-		}
-		meta, err := codec.DecodeContractMetadata(mustHex(t, *vec.PendingMetadataHex))
+		meta, err := codec.DecodeContractMetadata(call.Metadata)
 		if err != nil {
-			t.Fatalf("deploy: kind 4: DecodeContractMetadata(pending_metadata_hex): %v, want nil (a SUCCESS finalize needs a well-formed pending record)", err)
+			t.Fatalf("deploy: DEPLOY: DecodeContractMetadata(deployer_call.metadata_hex): %v, want nil", err)
 		}
 		wantEntries := 3
 		if meta.UpgradePolicy == codec.PolicyOwnerUpgradeable {
 			wantEntries = 4
 		}
 		if len(er.StateDiff) != wantEntries {
-			t.Fatalf("deploy: kind 4: ExecutionResult.StateDiff has %d entries, want exactly %d", len(er.StateDiff), wantEntries)
+			t.Fatalf("deploy: DEPLOY: ExecutionResult.StateDiff has %d entries, want exactly %d", len(er.StateDiff), wantEntries)
+		}
+		wantWitness := make([]string, len(er.StateDiff))
+		for i, e := range er.StateDiff {
+			wantWitness[i] = hex.EncodeToString(e.Key[:])
+		}
+		sort.Strings(wantWitness)
+		if !reflect.DeepEqual(vec.WitnessKeys, wantWitness) {
+			t.Fatalf("deploy: DEPLOY: witness_keys = %v, want exactly the written keys %v (a DEPLOY reads no state)", vec.WitnessKeys, wantWitness)
 		}
 		gotByKey := make(map[string][]byte, wantEntries)
 		for _, e := range er.StateDiff {
@@ -1148,35 +1127,31 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 		instrumentedCodeHashBytes := mustHex(t, instrumentedHash)
 		codeHashBytes := mustHex(t, vec.CodeHash)
 		if v, ok := gotByKey[key1]; !ok || !bytes.Equal(v, instrumentedCodeHashBytes) {
-			t.Fatalf("deploy: kind 4: StateDiff[sha3(contract_id||0x0001)] = %x, want instrumented_code_hash %x", v, instrumentedCodeHashBytes)
+			t.Fatalf("deploy: DEPLOY: StateDiff[sha3(contract_id||0x0001)] = %x, want instrumented_code_hash %x", v, instrumentedCodeHashBytes)
 		}
 		if v, ok := gotByKey[key2]; !ok || !bytes.Equal(v, codeHashBytes) {
-			t.Fatalf("deploy: kind 4: StateDiff[sha3(contract_id||0x0002)] = %x, want input.code_hash %x", v, codeHashBytes)
+			t.Fatalf("deploy: DEPLOY: StateDiff[sha3(contract_id||0x0002)] = %x, want code_hash %x", v, codeHashBytes)
 		}
 		if v, ok := gotByKey[key3]; !ok || !bytes.Equal(v, []byte{meta.UpgradePolicy}) {
-			t.Fatalf("deploy: kind 4: StateDiff[sha3(contract_id||0x0003)] = %x, want policy byte %d (pending metadata's upgrade_policy)", v, meta.UpgradePolicy)
+			t.Fatalf("deploy: DEPLOY: StateDiff[sha3(contract_id||0x0003)] = %x, want policy byte %d (the call metadata's upgrade_policy)", v, meta.UpgradePolicy)
 		}
 		if meta.UpgradePolicy == codec.PolicyOwnerUpgradeable {
 			wantOwner := hashOf(crypto.Hash([]byte("L1_CALLER:"), meta.Owner[:]))
 			if v, ok := gotByKey[key4]; !ok || !bytes.Equal(v, wantOwner[:]) {
-				t.Fatalf("deploy: kind 4: StateDiff[sha3(contract_id||0x0004)] = %x, want caller(pending metadata's owner) %x", v, wantOwner[:])
+				t.Fatalf("deploy: DEPLOY: StateDiff[sha3(contract_id||0x0004)] = %x, want caller(the call metadata's owner) %x", v, wantOwner[:])
 			}
 		} else if _, ok := gotByKey[key4]; ok {
-			t.Fatalf("deploy: kind 4: StateDiff has an owner entry for an IMMUTABLE deploy, want none")
+			t.Fatalf("deploy: DEPLOY: StateDiff has an owner entry for an IMMUTABLE deploy, want none")
 		}
 
 		wantReturnData := append(append([]byte{}, codeHashBytes...), instrumentedCodeHashBytes...)
 		if !bytes.Equal(er.ReturnData, wantReturnData) {
-			t.Fatalf("deploy: kind 4: ExecutionResult.ReturnData = %x, want input.code_hash || instrumented_code_hash %x", er.ReturnData, wantReturnData)
+			t.Fatalf("deploy: DEPLOY: ExecutionResult.ReturnData = %x, want code_hash || instrumented_code_hash %x", er.ReturnData, wantReturnData)
 		}
-	case 5:
-		contractID := mustHex(t, vec.Receipt.ContractID)
-		if vec.Input.ContractID != vec.Receipt.ContractID {
-			t.Fatalf("deploy: kind 5: input.contract_id = %s, want receipt.contract_id %s", vec.Input.ContractID, vec.Receipt.ContractID)
-		}
-		hashMismatch := vec.Input.NewCodeHash != vec.CodeHash
-		if hashMismatch && (vec.Status != "VALIDATION_FAILED" || vec.Receipt.CodeHash == zeroHashHex) {
-			t.Fatalf("deploy: kind 5: input.new_code_hash = %s, want code_hash %s", vec.Input.NewCodeHash, vec.CodeHash)
+	case codec.DeployerUpgrade:
+		contractID := call.ContractID[:]
+		if hex.EncodeToString(contractID) != vec.Receipt.ContractID {
+			t.Fatalf("deploy: UPGRADE: deployer_call.contract_id = %x, want receipt.contract_id %s", contractID, vec.Receipt.ContractID)
 		}
 		key1 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x01}))
 		key2 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x02}))
@@ -1185,27 +1160,27 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 		wantWitness := []string{key1, key2, key3, key4}
 		sort.Strings(wantWitness)
 		if !reflect.DeepEqual(vec.WitnessKeys, wantWitness) {
-			t.Fatalf("deploy: kind 5: witness_keys = %v, want the four reserved keys ascending %v", vec.WitnessKeys, wantWitness)
+			t.Fatalf("deploy: UPGRADE: witness_keys = %v, want the four reserved keys ascending %v", vec.WitnessKeys, wantWitness)
 		}
 
 		switch vec.Status {
 		case "SUCCESS":
 			instrumented, err := module.Instrument(moduleRaw, moduleLimits())
 			if err != nil {
-				t.Fatalf("deploy: kind 5 SUCCESS: Instrument: %v", err)
+				t.Fatalf("deploy: UPGRADE SUCCESS: Instrument: %v", err)
 			}
 			instrumentedHash := hex.EncodeToString(crypto.Hash(instrumented))
 			if instrumentedHash != vec.InstrumentedCodeHash || instrumentedHash != vec.Receipt.CodeHash {
-				t.Fatalf("deploy: kind 5 SUCCESS: sha3(instrument(module_wasm_hex)) = %s, want instrumented_code_hash %s and receipt.code_hash %s", instrumentedHash, vec.InstrumentedCodeHash, vec.Receipt.CodeHash)
+				t.Fatalf("deploy: UPGRADE SUCCESS: sha3(instrument(module_wasm_hex)) = %s, want instrumented_code_hash %s and receipt.code_hash %s", instrumentedHash, vec.InstrumentedCodeHash, vec.Receipt.CodeHash)
 			}
 
 			erBlob := mustHex(t, vec.ExecutionResultBlobHex)
 			er, err := codec.DecodeExecutionResult(erBlob, codec.Phase1RuntimeConfig)
 			if err != nil {
-				t.Fatalf("deploy: kind 5 SUCCESS: DecodeExecutionResult: %v", err)
+				t.Fatalf("deploy: UPGRADE SUCCESS: DecodeExecutionResult: %v", err)
 			}
 			if len(er.StateDiff) != 2 {
-				t.Fatalf("deploy: kind 5 SUCCESS: ExecutionResult.StateDiff has %d entries, want exactly 2", len(er.StateDiff))
+				t.Fatalf("deploy: UPGRADE SUCCESS: ExecutionResult.StateDiff has %d entries, want exactly 2", len(er.StateDiff))
 			}
 			gotByKey := make(map[string][]byte, 2)
 			for _, e := range er.StateDiff {
@@ -1214,78 +1189,74 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 			instrumentedCodeHashBytes := mustHex(t, instrumentedHash)
 			newCodeHashBytes := mustHex(t, vec.CodeHash)
 			if v, ok := gotByKey[key1]; !ok || !bytes.Equal(v, instrumentedCodeHashBytes) {
-				t.Fatalf("deploy: kind 5 SUCCESS: StateDiff[sha3(contract_id||0x0001)] = %x, want instrumented_code_hash %x", v, instrumentedCodeHashBytes)
+				t.Fatalf("deploy: UPGRADE SUCCESS: StateDiff[sha3(contract_id||0x0001)] = %x, want instrumented_code_hash %x", v, instrumentedCodeHashBytes)
 			}
 			if v, ok := gotByKey[key2]; !ok || !bytes.Equal(v, newCodeHashBytes) {
-				t.Fatalf("deploy: kind 5 SUCCESS: StateDiff[sha3(contract_id||0x0002)] = %x, want input.new_code_hash %x", v, newCodeHashBytes)
+				t.Fatalf("deploy: UPGRADE SUCCESS: StateDiff[sha3(contract_id||0x0002)] = %x, want code_hash %x", v, newCodeHashBytes)
 			}
 
 			oldHashHex, oldPresent := vec.PreState[key1]
 			if !oldPresent {
-				t.Fatalf("deploy: kind 5 SUCCESS: pre_state has no entry for sha3(contract_id||0x0001)")
+				t.Fatalf("deploy: UPGRADE SUCCESS: pre_state has no entry for sha3(contract_id||0x0001)")
 			}
 			oldHash := mustHex(t, oldHashHex)
 			wantReturnData := append(append([]byte{}, oldHash...), instrumentedCodeHashBytes...)
 			if !bytes.Equal(er.ReturnData, wantReturnData) {
-				t.Fatalf("deploy: kind 5 SUCCESS: ExecutionResult.ReturnData = %x, want old || new CodeHash %x", er.ReturnData, wantReturnData)
+				t.Fatalf("deploy: UPGRADE SUCCESS: ExecutionResult.ReturnData = %x, want old || new CodeHash %x", er.ReturnData, wantReturnData)
 			}
 			if _, present := vec.PreState[key4]; !present {
-				t.Fatalf("deploy: kind 5 SUCCESS: pre_state has no entry for sha3(contract_id||0x0004)")
+				t.Fatalf("deploy: UPGRADE SUCCESS: pre_state has no entry for sha3(contract_id||0x0004)")
 			}
 			policyHex, present := vec.PreState[key3]
 			if !present || policyHex != "01" {
-				t.Fatalf("deploy: kind 5 SUCCESS: pre_state[sha3(contract_id||0x0003)] = %q, want \"01\"", policyHex)
+				t.Fatalf("deploy: UPGRADE SUCCESS: pre_state[sha3(contract_id||0x0003)] = %q, want \"01\"", policyHex)
 			}
 		case "VALIDATION_FAILED":
 			if vec.Receipt.CodeHash != zeroHashHex {
 				// The authorized refusal: the contract is deployed and the caller is its owner.
 				oldHashHex, present := vec.PreState[key1]
 				if !present || oldHashHex != vec.Receipt.CodeHash {
-					t.Fatalf("deploy: kind 5 VALIDATION_FAILED (authorized): pre_state[sha3(contract_id||0x0001)] = %q, want receipt.code_hash %s", oldHashHex, vec.Receipt.CodeHash)
+					t.Fatalf("deploy: UPGRADE VALIDATION_FAILED (authorized): pre_state[sha3(contract_id||0x0001)] = %q, want receipt.code_hash %s", oldHashHex, vec.Receipt.CodeHash)
 				}
 				l1Sender := mustHex(t, vec.L1Sender)
 				caller := hashOf(crypto.Hash([]byte("L1_CALLER:"), l1Sender))
 				if vec.PreState[key3] != "01" || vec.PreState[key4] != hex.EncodeToString(caller[:]) {
-					t.Fatalf("deploy: kind 5 VALIDATION_FAILED (authorized): pre_state's policy leaf is %q and owner leaf is %q, want 01 and the caller %x", vec.PreState[key3], vec.PreState[key4], caller)
+					t.Fatalf("deploy: UPGRADE VALIDATION_FAILED (authorized): pre_state's policy leaf is %q and owner leaf is %q, want 01 and the caller %x", vec.PreState[key3], vec.PreState[key4], caller)
 				}
 				if vec.InstrumentedCodeHash != "" {
-					t.Fatalf("deploy: kind 5 VALIDATION_FAILED (authorized): instrumented_code_hash = %q, want empty", vec.InstrumentedCodeHash)
+					t.Fatalf("deploy: UPGRADE VALIDATION_FAILED (authorized): instrumented_code_hash = %q, want empty", vec.InstrumentedCodeHash)
 				}
 				reason := rejectionReasons[vec.ID]
 				validateErr := module.Validate(moduleRaw, moduleLimits())
 				switch {
-				case hashMismatch:
-					if reason != errAssemblyHash {
-						t.Fatalf("deploy: kind 5 VALIDATION_FAILED (authorized): new_code_hash differs from sha3(module_wasm_hex) but rejectionReasons[%s] = %v, want errAssemblyHash", vec.ID, reason)
-					}
 				case validateErr != nil:
 					if reason == nil || !errors.Is(validateErr, reason) {
-						t.Fatalf("deploy: kind 5 VALIDATION_FAILED (authorized): Validate err = %v, want errors.Is(..., %v)", validateErr, reason)
+						t.Fatalf("deploy: UPGRADE VALIDATION_FAILED (authorized): Validate err = %v, want errors.Is(..., %v)", validateErr, reason)
 					}
 				default:
 					instrumented, err := module.Instrument(moduleRaw, moduleLimits())
 					if err != nil {
-						t.Fatalf("deploy: kind 5 VALIDATION_FAILED (authorized): Instrument: %v", err)
+						t.Fatalf("deploy: UPGRADE VALIDATION_FAILED (authorized): Instrument: %v", err)
 					}
 					if hex.EncodeToString(crypto.Hash(instrumented)) != vec.Receipt.CodeHash {
-						t.Fatalf("deploy: kind 5 VALIDATION_FAILED (authorized): no section 11.3 cause holds: an authorized upgrade of a valid module, staged under its own hash, with a new CodeHash must be SUCCESS")
+						t.Fatalf("deploy: UPGRADE VALIDATION_FAILED (authorized): no deploy pipeline cause holds: an authorized upgrade of a valid module with a new CodeHash must be SUCCESS")
 					}
 				}
 				break
 			}
 			if vec.InstrumentedCodeHash != "" {
-				t.Fatalf("deploy: kind 5 VALIDATION_FAILED (undeployed): instrumented_code_hash = %q, want empty", vec.InstrumentedCodeHash)
+				t.Fatalf("deploy: UPGRADE VALIDATION_FAILED (undeployed): instrumented_code_hash = %q, want empty", vec.InstrumentedCodeHash)
 			}
 			if len(vec.PreState) != 0 {
-				t.Fatalf("deploy: kind 5 VALIDATION_FAILED (undeployed): pre_state has %d entries, want 0", len(vec.PreState))
+				t.Fatalf("deploy: UPGRADE VALIDATION_FAILED (undeployed): pre_state has %d entries, want 0", len(vec.PreState))
 			}
 			if err := module.Validate(moduleRaw, moduleLimits()); err != nil {
-				t.Fatalf("deploy: kind 5 VALIDATION_FAILED (undeployed): Validate: %v, want nil", err)
+				t.Fatalf("deploy: UPGRADE VALIDATION_FAILED (undeployed): Validate: %v, want nil", err)
 			}
 		case "UNAUTHORIZED":
 			oldHashHex, present := vec.PreState[key1]
 			if !present {
-				t.Fatalf("deploy: kind 5 UNAUTHORIZED: pre_state has no entry for sha3(contract_id||0x0001)")
+				t.Fatalf("deploy: UPGRADE UNAUTHORIZED: pre_state has no entry for sha3(contract_id||0x0001)")
 			}
 			policyHex, policyPresent := vec.PreState[key3]
 			l1Sender := mustHex(t, vec.L1Sender)
@@ -1294,59 +1265,71 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 			policyOK := policyPresent && policyHex == "01"
 			ownerOK := ownerPresent && ownerHex == hex.EncodeToString(caller[:])
 			if policyOK && ownerOK {
-				t.Fatalf("deploy: kind 5 UNAUTHORIZED: pre_state's policy leaf is 01 and owner leaf is the caller, want at least one to disqualify the caller")
+				t.Fatalf("deploy: UPGRADE UNAUTHORIZED: pre_state's policy leaf is 01 and owner leaf is the caller, want at least one to disqualify the caller")
 			}
 			if vec.Receipt.CodeHash != oldHashHex || vec.Receipt.CodeHash == zeroHashHex {
-				t.Fatalf("deploy: kind 5 UNAUTHORIZED: receipt.code_hash = %s, want pre_state's old hash %s, non-zero", vec.Receipt.CodeHash, oldHashHex)
+				t.Fatalf("deploy: UPGRADE UNAUTHORIZED: receipt.code_hash = %s, want pre_state's old hash %s, non-zero", vec.Receipt.CodeHash, oldHashHex)
 			}
 			if vec.InstrumentedCodeHash != "" {
-				t.Fatalf("deploy: kind 5 UNAUTHORIZED: instrumented_code_hash = %q, want empty", vec.InstrumentedCodeHash)
+				t.Fatalf("deploy: UPGRADE UNAUTHORIZED: instrumented_code_hash = %q, want empty", vec.InstrumentedCodeHash)
 			}
 			if err := module.Validate(moduleRaw, moduleLimits()); !errors.Is(err, wantValidateErr(vec.ID)) {
-				t.Fatalf("deploy: kind 5 UNAUTHORIZED: Validate: %v, want %v", err, wantValidateErr(vec.ID))
+				t.Fatalf("deploy: UPGRADE UNAUTHORIZED: Validate: %v, want %v", err, wantValidateErr(vec.ID))
 			}
 		default:
-			t.Fatalf("deploy: kind 5 status %s has no branch: add one with its first vector", vec.Status)
+			t.Fatalf("deploy: UPGRADE status %s has no branch: add one with its first vector", vec.Status)
 		}
 	default:
-		t.Fatalf("deploy: input_kind %d has no branch: add one with its first vector", vec.InputKind)
+		t.Fatalf("deploy: deployer_call.op = %d, want DEPLOY or UPGRADE", call.Op)
 	}
 }
 
-// checkDeployNoEffect is kind 2 and 3's shared no-effect assertion: the input's own DecodeInput
-// side effect is the whole point, so Apply's receipt is empty.
-func checkDeployNoEffect(t *testing.T, vec vectorJSON) {
+// deployerPayload returns the DeployerCall payload vec's input carries:
+// source_data_hex for a kind-8 input, input.payload_hex for a CallL2.
+// It requires input.target_contract to be WASM_DEPLOYER, computed
+// inline, and deployer_call with module_wasm_hex as its bytecode to
+// encode to exactly that payload. hashOK reports whether a kind-8
+// payload is input.total_size bytes and hashes to input.payload_hash;
+// it is true for a CallL2.
+func deployerPayload(t *testing.T, vec vectorJSON) (payload []byte, hashOK bool) {
 	t.Helper()
 
-	if vec.Status != "SUCCESS" {
-		t.Fatalf("deploy: kind %d: status = %s, want SUCCESS", vec.InputKind, vec.Status)
+	if vec.Input == nil {
+		t.Fatalf("%s: input is absent", vec.ID)
 	}
-	if vec.Receipt.ContractID != zeroHashHex || vec.Receipt.CodeHash != zeroHashHex {
-		t.Fatalf("deploy: kind %d: receipt.contract_id = %s, receipt.code_hash = %s, want both zero", vec.InputKind, vec.Receipt.ContractID, vec.Receipt.CodeHash)
+	if vec.Input.TargetContract != hex.EncodeToString(crypto.Hash([]byte("ZENON_WASM_L2:deployer"))) {
+		t.Fatalf("%s: input.target_contract = %s, want WASM_DEPLOYER", vec.ID, vec.Input.TargetContract)
 	}
-	if vec.Receipt.StateDiffHash != zeroHashHex || vec.Receipt.ReturnHash != zeroHashHex {
-		t.Fatalf("deploy: kind %d: receipt.state_diff_hash = %s, receipt.return_hash = %s, want both zero", vec.InputKind, vec.Receipt.StateDiffHash, vec.Receipt.ReturnHash)
+	switch vec.InputKind {
+	case 0:
+		if vec.Input.PayloadHex == nil {
+			t.Fatalf("%s: input.payload_hex is absent", vec.ID)
+		}
+		payload = mustHex(t, *vec.Input.PayloadHex)
+		hashOK = true
+	case 8:
+		payload = mustHex(t, vec.SourceDataHex)
+		hashOK = vec.Input.TotalSize != nil && *vec.Input.TotalSize == uint64(len(payload)) &&
+			hex.EncodeToString(crypto.Hash(payload)) == vec.Input.PayloadHash
+	default:
+		t.Fatalf("%s: input_kind = %d, want 0 or 8", vec.ID, vec.InputKind)
 	}
-	if vec.Receipt.EventCount != 0 || vec.Receipt.OutboxCount != 0 {
-		t.Fatalf("deploy: kind %d: receipt.event_count = %d, receipt.outbox_count = %d, want both 0", vec.InputKind, vec.Receipt.EventCount, vec.Receipt.OutboxCount)
+
+	if vec.DeployerCall == nil {
+		t.Fatalf("%s: deployer_call is absent", vec.ID)
 	}
-	if len(vec.WitnessKeys) != 0 {
-		t.Fatalf("deploy: kind %d: witness_keys has %d entries, want 0", vec.InputKind, len(vec.WitnessKeys))
+	var contractID types.Hash
+	copy(contractID[:], mustHex(t, vec.DeployerCall.ContractID))
+	enc := codec.DeployerCall{
+		Op:         codec.DeployerOp(vec.DeployerCall.Op),
+		ContractID: contractID,
+		Metadata:   mustHex(t, vec.DeployerCall.MetadataHex),
+		Bytecode:   mustHex(t, vec.ModuleWasmHex),
+	}.Encode()
+	if !bytes.Equal(enc, payload) {
+		t.Fatalf("%s: deployer_call with module_wasm_hex encodes to %x, want the input's payload %x", vec.ID, enc, payload)
 	}
-	if vec.PreStateRoot != vec.PostStateRoot {
-		t.Fatalf("deploy: kind %d: pre_state_root %s != post_state_root %s", vec.InputKind, vec.PreStateRoot, vec.PostStateRoot)
-	}
-	if vec.ExecutionResultBlobHex == "" {
-		t.Fatalf("deploy: kind %d: execution_result_blob_hex is absent", vec.InputKind)
-	}
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
-	if err != nil {
-		t.Fatalf("deploy: kind %d: DecodeExecutionResult: %v", vec.InputKind, err)
-	}
-	if len(er.StateDiff) != 0 || len(er.Events) != 0 || len(er.Outbox) != 0 || len(er.ReturnData) != 0 {
-		t.Fatalf("deploy: kind %d: ExecutionResult has StateDiff=%d Events=%d Outbox=%d ReturnData=%d bytes, want all empty",
-			vec.InputKind, len(er.StateDiff), len(er.Events), len(er.Outbox), len(er.ReturnData))
-	}
+	return payload, hashOK
 }
 
 // checkOwnership is the ownership shape's whole check, from the JSON
@@ -1354,11 +1337,14 @@ func checkDeployNoEffect(t *testing.T, vec vectorJSON) {
 func checkOwnership(t *testing.T, vec vectorJSON) {
 	t.Helper()
 
-	if vec.InputKind != 6 {
-		t.Fatalf("ownership: input_kind = %d, want 6", vec.InputKind)
+	if vec.InputKind != 0 && vec.InputKind != 8 {
+		t.Fatalf("ownership: input_kind = %d, want 0 or 8", vec.InputKind)
 	}
-	if vec.ModuleWasmHex != "" || vec.InputFrameHex != "" || vec.SourceDataHex != "" || vec.ContractEffectsBlobHex != "" {
-		t.Fatalf("ownership: module_wasm_hex/input_frame_hex/source_data_hex/contract_effects_blob_hex must all be empty")
+	if vec.ModuleWasmHex != "" || vec.InputFrameHex != "" || vec.ContractEffectsBlobHex != "" {
+		t.Fatalf("ownership: module_wasm_hex/input_frame_hex/contract_effects_blob_hex must all be empty")
+	}
+	if (vec.SourceDataHex != "") != (vec.InputKind == 8) {
+		t.Fatalf("ownership: source_data_hex present = %v, want (input_kind == 8) = %v", vec.SourceDataHex != "", vec.InputKind == 8)
 	}
 	if vec.GasUsed != 0 || vec.Receipt.GasUsed != 0 {
 		t.Fatalf("ownership: gas_used = %d, receipt.gas_used = %d, want both 0", vec.GasUsed, vec.Receipt.GasUsed)
@@ -1366,14 +1352,32 @@ func checkOwnership(t *testing.T, vec vectorJSON) {
 	if vec.Input == nil {
 		t.Fatalf("ownership: input is absent")
 	}
-	if vec.Input.ContractID != vec.Receipt.ContractID {
-		t.Fatalf("ownership: input.contract_id = %s, want receipt.contract_id %s", vec.Input.ContractID, vec.Receipt.ContractID)
+	payload, hashOK := deployerPayload(t, vec)
+	if !hashOK {
+		t.Fatalf("ownership: the payload is not input.total_size bytes hashing to input.payload_hash")
 	}
-	if vec.Receipt.EventCount != 0 || vec.Receipt.OutboxCount != 0 {
-		t.Fatalf("ownership: receipt.event_count = %d, receipt.outbox_count = %d, want both 0", vec.Receipt.EventCount, vec.Receipt.OutboxCount)
+	call, err := codec.DecodeDeployerCall(payload)
+	if err != nil {
+		t.Fatalf("ownership: DecodeDeployerCall: %v", err)
+	}
+	if call.Op != codec.DeployerTransferOwnership {
+		t.Fatalf("ownership: deployer_call.op = %d, want TRANSFER_OWNERSHIP", call.Op)
+	}
+	contractID := call.ContractID[:]
+	if hex.EncodeToString(contractID) != vec.Receipt.ContractID {
+		t.Fatalf("ownership: deployer_call.contract_id = %x, want receipt.contract_id %s", contractID, vec.Receipt.ContractID)
+	}
+	if vec.Receipt.EventCount != 0 {
+		t.Fatalf("ownership: receipt.event_count = %d, want 0", vec.Receipt.EventCount)
+	}
+	if vec.Input.DepositAmount == "" || vec.Input.DepositAmount == zeroHashHex {
+		if vec.Receipt.OutboxCount != 0 {
+			t.Fatalf("ownership: receipt.outbox_count = %d, want 0 with no deposit", vec.Receipt.OutboxCount)
+		}
+	} else {
+		checkFullRefund(t, vec)
 	}
 
-	contractID := mustHex(t, vec.Input.ContractID)
 	key1 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x01}))
 	key3 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x03}))
 	key4 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x04}))
@@ -1436,12 +1440,11 @@ func checkOwnership(t *testing.T, vec vectorJSON) {
 			t.Fatalf("ownership: SUCCESS: ExecutionResult.ReturnData = %x, want empty", er.ReturnData)
 		}
 
-		if vec.Input.NewOwner != "" && vec.Input.NewOwner != zeroAddrHex {
+		if !bytes.Equal(call.Metadata, make([]byte, len(call.Metadata))) {
 			if len(er.StateDiff) != 1 {
 				t.Fatalf("ownership: SUCCESS non-zero new_owner: ExecutionResult.StateDiff has %d entries, want exactly 1", len(er.StateDiff))
 			}
-			newOwner := mustHex(t, vec.Input.NewOwner)
-			wantOwner := hashOf(crypto.Hash([]byte("L1_CALLER:"), newOwner))
+			wantOwner := hashOf(crypto.Hash([]byte("L1_CALLER:"), call.Metadata))
 			if hex.EncodeToString(er.StateDiff[0].Key[:]) != key4 || !bytes.Equal(er.StateDiff[0].Value, wantOwner[:]) {
 				t.Fatalf("ownership: SUCCESS non-zero new_owner: StateDiff[0] = %+v, want {0x0004, caller(new_owner) %x}", er.StateDiff[0], wantOwner[:])
 			}
@@ -1562,9 +1565,6 @@ func checkUndeployedTarget(t *testing.T, vec vectorJSON) {
 	if vec.ModuleWasmHex != "" || vec.CodeHash != "" || vec.InstrumentedCodeHash != "" || vec.InputFrameHex != "" || vec.SourceDataHex != "" || vec.ContractEffectsBlobHex != "" {
 		t.Fatalf("undeployed_target: module_wasm_hex/code_hash/instrumented_code_hash/input_frame_hex/source_data_hex/contract_effects_blob_hex must all be empty")
 	}
-	if vec.PendingMetadataHex != nil {
-		t.Fatalf("undeployed_target: pending_metadata_hex = %q, want absent", *vec.PendingMetadataHex)
-	}
 	if vec.Status != "VALIDATION_FAILED" || vec.GasUsed != 0 || vec.Receipt.AbortCode != 0 {
 		t.Fatalf("undeployed_target: status = %s, gas_used = %d, receipt.abort_code = %d, want VALIDATION_FAILED, 0, 0", vec.Status, vec.GasUsed, vec.Receipt.AbortCode)
 	}
@@ -1623,16 +1623,15 @@ func checkUndeployedRow(t *testing.T, vec vectorJSON, kind uint8) {
 }
 
 // checkValidationRejection is the validation_rejection shape's whole
-// check: a kind-4 finalize rejected by a module the validator refuses,
-// by a validated module that module.Instrument refuses, by pending
-// metadata that DecodeContractMetadata rejects, or by staged bytes
-// that do not hash to input.code_hash, exactly one of the four, with
-// the rule it refuses it by named in rejectionReasons.
+// check: a chunked DEPLOY whose module the validator refuses, whose
+// validated module module.Instrument refuses, or whose metadata
+// DecodeContractMetadata rejects, exactly one of the three, with the rule
+// named in rejectionReasons.
 func checkValidationRejection(t *testing.T, vec vectorJSON) {
 	t.Helper()
 
-	if vec.InputKind != 4 {
-		t.Fatalf("validation_rejection: input_kind = %d, want 4", vec.InputKind)
+	if vec.InputKind != 8 {
+		t.Fatalf("validation_rejection: input_kind = %d, want 8", vec.InputKind)
 	}
 	if vec.Status != "VALIDATION_FAILED" {
 		t.Fatalf("validation_rejection: status = %s, want VALIDATION_FAILED", vec.Status)
@@ -1640,8 +1639,11 @@ func checkValidationRejection(t *testing.T, vec vectorJSON) {
 	if vec.GasUsed != 0 {
 		t.Fatalf("validation_rejection: gas_used = %d, want 0", vec.GasUsed)
 	}
-	if vec.InputFrameHex != "" || vec.SourceDataHex != "" || vec.ContractEffectsBlobHex != "" || vec.InstrumentedCodeHash != "" {
-		t.Fatalf("validation_rejection: input_frame_hex/source_data_hex/contract_effects_blob_hex/instrumented_code_hash must all be empty")
+	if vec.InputFrameHex != "" || vec.ContractEffectsBlobHex != "" || vec.InstrumentedCodeHash != "" {
+		t.Fatalf("validation_rejection: input_frame_hex/contract_effects_blob_hex/instrumented_code_hash must all be empty")
+	}
+	if vec.SourceDataHex == "" {
+		t.Fatalf("validation_rejection: source_data_hex is absent")
 	}
 	if vec.ModuleWasmHex == "" {
 		t.Fatalf("validation_rejection: module_wasm_hex is absent")
@@ -1651,12 +1653,16 @@ func checkValidationRejection(t *testing.T, vec vectorJSON) {
 	if moduleHash != vec.CodeHash {
 		t.Fatalf("validation_rejection: sha3(module_wasm_hex) = %s, want code_hash %s", moduleHash, vec.CodeHash)
 	}
-	if vec.Input == nil {
-		t.Fatalf("validation_rejection: input is absent")
+	payload, hashOK := deployerPayload(t, vec)
+	if !hashOK {
+		t.Fatalf("validation_rejection: the payload is not input.total_size bytes hashing to input.payload_hash")
 	}
-	var hashErr error
-	if vec.Input.CodeHash != vec.CodeHash {
-		hashErr = errAssemblyHash
+	call, err := codec.DecodeDeployerCall(payload)
+	if err != nil {
+		t.Fatalf("validation_rejection: DecodeDeployerCall: %v", err)
+	}
+	if call.Op != codec.DeployerDeploy {
+		t.Fatalf("validation_rejection: deployer_call.op = %d, want DEPLOY", call.Op)
 	}
 	if vec.Receipt.ContractID != zeroHashHex || vec.Receipt.CodeHash != zeroHashHex {
 		t.Fatalf("validation_rejection: receipt.contract_id = %s, receipt.code_hash = %s, want both zero", vec.Receipt.ContractID, vec.Receipt.CodeHash)
@@ -1672,30 +1678,98 @@ func checkValidationRejection(t *testing.T, vec vectorJSON) {
 	if !ok {
 		t.Fatalf("validation_rejection: %s: add its rule to rejectionReasons", vec.ID)
 	}
-	if vec.PendingMetadataHex == nil {
-		t.Fatalf("validation_rejection: %s: pending_metadata_hex is absent", vec.ID)
-	}
 
 	validateErr := module.Validate(moduleRaw, moduleLimits())
 	var instrumentErr error
 	if validateErr == nil {
 		_, instrumentErr = module.Instrument(moduleRaw, moduleLimits())
 	}
-	_, metadataErr := codec.DecodeContractMetadata(mustHex(t, *vec.PendingMetadataHex))
+	_, metadataErr := codec.DecodeContractMetadata(call.Metadata)
 
 	var cause error
 	causes := 0
-	for _, err := range []error{validateErr, instrumentErr, metadataErr, hashErr} {
+	for _, err := range []error{validateErr, instrumentErr, metadataErr} {
 		if err != nil {
 			cause = err
 			causes++
 		}
 	}
 	if causes != 1 {
-		t.Fatalf("validation_rejection: %s: got Validate=%v Instrument=%v DecodeContractMetadata=%v assemblyHash=%v, want exactly one non-nil", vec.ID, validateErr, instrumentErr, metadataErr, hashErr)
+		t.Fatalf("validation_rejection: %s: got Validate=%v Instrument=%v DecodeContractMetadata=%v, want exactly one non-nil", vec.ID, validateErr, instrumentErr, metadataErr)
 	}
 	if !errors.Is(cause, want) {
 		t.Fatalf("validation_rejection: %s: cause = %v, want errors.Is(..., %v)", vec.ID, cause, want)
+	}
+}
+
+// checkDeployerRejection is the deployer_rejection shape's whole check: a
+// call to WASM_DEPLOYER refused before any state read, with a zero
+// code_hash. Exactly one cause holds: a kind-8 payload that fails its
+// payload_hash, a payload that fails DecodeDeployerCall, or a DEPLOY or
+// UPGRADE in a CallL2.
+func checkDeployerRejection(t *testing.T, vec vectorJSON) {
+	t.Helper()
+
+	if vec.InputKind != 0 && vec.InputKind != 8 {
+		t.Fatalf("deployer_rejection: input_kind = %d, want 0 or 8", vec.InputKind)
+	}
+	if vec.Status != "VALIDATION_FAILED" {
+		t.Fatalf("deployer_rejection: status = %s, want VALIDATION_FAILED", vec.Status)
+	}
+	if vec.GasUsed != 0 || vec.Receipt.GasUsed != 0 {
+		t.Fatalf("deployer_rejection: gas_used = %d, receipt.gas_used = %d, want both 0", vec.GasUsed, vec.Receipt.GasUsed)
+	}
+	if vec.InputFrameHex != "" || vec.ContractEffectsBlobHex != "" || vec.InstrumentedCodeHash != "" {
+		t.Fatalf("deployer_rejection: input_frame_hex/contract_effects_blob_hex/instrumented_code_hash must all be empty")
+	}
+	if (vec.SourceDataHex != "") != (vec.InputKind == 8) {
+		t.Fatalf("deployer_rejection: source_data_hex present = %v, want (input_kind == 8) = %v", vec.SourceDataHex != "", vec.InputKind == 8)
+	}
+	if vec.ModuleWasmHex != "" {
+		if hex.EncodeToString(crypto.Hash(mustHex(t, vec.ModuleWasmHex))) != vec.CodeHash {
+			t.Fatalf("deployer_rejection: sha3(module_wasm_hex) != code_hash %s", vec.CodeHash)
+		}
+	} else if vec.CodeHash != "" {
+		t.Fatalf("deployer_rejection: code_hash = %s with no module_wasm_hex, want empty", vec.CodeHash)
+	}
+	if vec.Receipt.CodeHash != zeroHashHex {
+		t.Fatalf("deployer_rejection: receipt.code_hash = %s, want zero", vec.Receipt.CodeHash)
+	}
+	if len(vec.WitnessKeys) != 0 {
+		t.Fatalf("deployer_rejection: witness_keys has %d entries, want 0", len(vec.WitnessKeys))
+	}
+	if vec.Receipt.EventCount != 0 {
+		t.Fatalf("deployer_rejection: receipt.event_count = %d, want 0", vec.Receipt.EventCount)
+	}
+	if vec.Input.DepositAmount == "" || vec.Input.DepositAmount == zeroHashHex {
+		if vec.Receipt.OutboxCount != 0 {
+			t.Fatalf("deployer_rejection: receipt.outbox_count = %d, want 0 with no deposit", vec.Receipt.OutboxCount)
+		}
+	} else {
+		checkFullRefund(t, vec)
+	}
+
+	payload, hashOK := deployerPayload(t, vec)
+	call, decodeErr := codec.DecodeDeployerCall(payload)
+	causeHash := vec.InputKind == 8 && !hashOK
+	causeDecode := hashOK && decodeErr != nil
+	causePlain := vec.InputKind == 0 && decodeErr == nil && (call.Op == codec.DeployerDeploy || call.Op == codec.DeployerUpgrade)
+	causes := 0
+	for _, c := range []bool{causeHash, causeDecode, causePlain} {
+		if c {
+			causes++
+		}
+	}
+	if causes != 1 {
+		t.Fatalf("deployer_rejection: %s: hash cause = %v, decode cause = %v (err %v), plain cause = %v, want exactly one", vec.ID, causeHash, causeDecode, decodeErr, causePlain)
+	}
+
+	wantContractID := zeroHashHex
+	if causePlain && call.Op == codec.DeployerUpgrade {
+		wantContractID = hex.EncodeToString(call.ContractID[:])
+	}
+	if vec.Receipt.ContractID != wantContractID {
+		t.Fatalf("deployer_rejection: receipt.contract_id = %s, want %s", vec.Receipt.ContractID, wantContractID)
 	}
 }
 
@@ -4090,39 +4164,140 @@ func instrumentedHashOf(t *testing.T, vec vectorJSON, moduleRaw []byte) string {
 	return hex.EncodeToString(crypto.Hash(instrumented))
 }
 
-// checkCVDEPLOY3 is the CV-DEPLOY-3 invariant: the module spans exactly two chunks, and
-// assembling them in descending chunk_index order would not hash to input.code_hash.
-func checkCVDEPLOY3(t *testing.T, vec vectorJSON) {
-	t.Helper()
-	requireStatus(t, vec, "SUCCESS")
-	if vec.InputKind != 4 {
-		t.Fatalf("CV-DEPLOY-3: input_kind = %d, want 4", vec.InputKind)
-	}
-	raw := mustHex(t, vec.ModuleWasmHex)
-	if len(raw) <= MaxDeployChunkData || len(raw) > 2*MaxDeployChunkData {
-		t.Fatalf("CV-DEPLOY-3: len(module) = %d, want in (%d, %d]", len(raw), MaxDeployChunkData, 2*MaxDeployChunkData)
-	}
-	swapped := append(append([]byte{}, raw[MaxDeployChunkData:]...), raw[:MaxDeployChunkData]...)
-	if hex.EncodeToString(crypto.Hash(swapped)) == vec.Input.CodeHash {
-		t.Fatalf("CV-DEPLOY-3: descending-order assembly hashes to input.code_hash, want a different hash")
-	}
-}
-
-// checkCVDEPLOYHASH1 is the CV-DEPLOY-HASH-1 invariant: the assembly hash is the only
+// checkCVDEPLOYHASH1 is the CV-DEPLOY-HASH-1 invariant: the payload hash is the only
 // failing check.
 func checkCVDEPLOYHASH1(t *testing.T, vec vectorJSON) {
 	t.Helper()
 	requireStatus(t, vec, "VALIDATION_FAILED")
-	if vec.InputKind != 4 {
-		t.Fatalf("CV-DEPLOY-HASH-1: input_kind = %d, want 4", vec.InputKind)
+	if vec.InputKind != 8 {
+		t.Fatalf("CV-DEPLOY-HASH-1: input_kind = %d, want 8", vec.InputKind)
 	}
-	raw := mustHex(t, vec.ModuleWasmHex)
-	if hex.EncodeToString(crypto.Hash(raw)) == vec.Input.CodeHash {
-		t.Fatalf("CV-DEPLOY-HASH-1: sha3(module) equals input.code_hash, want a mismatch")
+	payload, hashOK := deployerPayload(t, vec)
+	if hashOK {
+		t.Fatalf("CV-DEPLOY-HASH-1: the payload hashes to input.payload_hash, want a mismatch")
 	}
-	requireValid(t, vec, raw)
-	if _, err := codec.DecodeContractMetadata(mustHex(t, *vec.PendingMetadataHex)); err != nil {
+	if *vec.Input.TotalSize != uint64(len(payload)) {
+		t.Fatalf("CV-DEPLOY-HASH-1: input.total_size = %d, want the payload's %d bytes", *vec.Input.TotalSize, len(payload))
+	}
+	call, err := codec.DecodeDeployerCall(payload)
+	if err != nil || call.Op != codec.DeployerDeploy {
+		t.Fatalf("CV-DEPLOY-HASH-1: DecodeDeployerCall: %v, op %d, want a DEPLOY", err, call.Op)
+	}
+	if _, err := codec.DecodeContractMetadata(call.Metadata); err != nil {
 		t.Fatalf("CV-DEPLOY-HASH-1: DecodeContractMetadata: %v, want nil", err)
+	}
+	requireValid(t, vec, call.Bytecode)
+}
+
+// checkCVDEPLOYERROW1 is the CV-DEPLOYER-ROW-1 invariant: the payload is an UPGRADE with
+// metadata, so the row check alone refuses it; the contract is deployed and the module is not
+// its current one, so a decode that skipped the row check would succeed.
+func checkCVDEPLOYERROW1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	if vec.InputKind != 8 {
+		t.Fatalf("CV-DEPLOYER-ROW-1: input_kind = %d, want 8", vec.InputKind)
+	}
+	payload, hashOK := deployerPayload(t, vec)
+	if !hashOK {
+		t.Fatalf("CV-DEPLOYER-ROW-1: the payload does not hash to input.payload_hash, want a match")
+	}
+	if payload[0] != 1 {
+		t.Fatalf("CV-DEPLOYER-ROW-1: op = %d, want 1 (UPGRADE)", payload[0])
+	}
+	if _, err := codec.DecodeDeployerCall(payload); !errors.Is(err, codec.ErrDeployerRow) {
+		t.Fatalf("CV-DEPLOYER-ROW-1: DecodeDeployerCall: %v, want ErrDeployerRow", err)
+	}
+	contractID := mustHex(t, vec.DeployerCall.ContractID)
+	key1 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x01}))
+	key2 := hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x02}))
+	if _, ok := vec.PreState[key1]; !ok {
+		t.Fatalf("CV-DEPLOYER-ROW-1: pre_state has no 0x0001 leaf for deployer_call.contract_id")
+	}
+	if hex.EncodeToString(crypto.Hash(mustHex(t, vec.ModuleWasmHex))) == vec.PreState[key2] {
+		t.Fatalf("CV-DEPLOYER-ROW-1: the module is the contract's current module, want a different one")
+	}
+}
+
+// checkCVDEPLOYERPLAIN1 is the CV-DEPLOYER-PLAIN-1 invariant: a plain UPGRADE by a non-owner
+// carries the op's contract_id, and its deposit of 7 is refunded.
+func checkCVDEPLOYERPLAIN1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	if vec.InputKind != 0 {
+		t.Fatalf("CV-DEPLOYER-PLAIN-1: input_kind = %d, want 0", vec.InputKind)
+	}
+	payload, _ := deployerPayload(t, vec)
+	call, err := codec.DecodeDeployerCall(payload)
+	if err != nil || call.Op != codec.DeployerUpgrade {
+		t.Fatalf("CV-DEPLOYER-PLAIN-1: DecodeDeployerCall: %v, op %d, want an UPGRADE", err, call.Op)
+	}
+	if hex.EncodeToString(call.ContractID[:]) != vec.Receipt.ContractID {
+		t.Fatalf("CV-DEPLOYER-PLAIN-1: receipt.contract_id = %s, want the call's %x", vec.Receipt.ContractID, call.ContractID)
+	}
+	checkUpgradeCaller(t, vec, false)
+	if new(big.Int).SetBytes(mustHex(t, vec.Input.DepositAmount)).Cmp(big.NewInt(7)) != 0 {
+		t.Fatalf("CV-DEPLOYER-PLAIN-1: input.deposit_amount = %s, want 7", vec.Input.DepositAmount)
+	}
+	if vec.Receipt.OutboxCount != 1 {
+		t.Fatalf("CV-DEPLOYER-PLAIN-1: receipt.outbox_count = %d, want 1", vec.Receipt.OutboxCount)
+	}
+}
+
+// checkCVDEPLOYERPLAIN2 is the CV-DEPLOYER-PLAIN-2 invariant: a plain DEPLOY whose metadata
+// and module are valid, so the plain call is the only cause; it names no contract.
+func checkCVDEPLOYERPLAIN2(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	if vec.InputKind != 0 {
+		t.Fatalf("CV-DEPLOYER-PLAIN-2: input_kind = %d, want 0", vec.InputKind)
+	}
+	payload, _ := deployerPayload(t, vec)
+	call, err := codec.DecodeDeployerCall(payload)
+	if err != nil || call.Op != codec.DeployerDeploy {
+		t.Fatalf("CV-DEPLOYER-PLAIN-2: DecodeDeployerCall: %v, op %d, want a DEPLOY", err, call.Op)
+	}
+	if _, err := codec.DecodeContractMetadata(call.Metadata); err != nil {
+		t.Fatalf("CV-DEPLOYER-PLAIN-2: DecodeContractMetadata: %v, want nil", err)
+	}
+	requireValid(t, vec, call.Bytecode)
+	if vec.Receipt.ContractID != zeroHashHex {
+		t.Fatalf("CV-DEPLOYER-PLAIN-2: receipt.contract_id = %s, want zero", vec.Receipt.ContractID)
+	}
+	if len(vec.PreState) != 0 {
+		t.Fatalf("CV-DEPLOYER-PLAIN-2: pre_state has %d entries, want none", len(vec.PreState))
+	}
+}
+
+// checkCVDEPLOYERTRANSFERCHUNKED1 is the CV-DEPLOYER-TRANSFER-CHUNKED-1 invariant: a
+// successful TRANSFER_OWNERSHIP in a kind-8 input.
+func checkCVDEPLOYERTRANSFERCHUNKED1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	if vec.InputKind != 8 {
+		t.Fatalf("CV-DEPLOYER-TRANSFER-CHUNKED-1: input_kind = %d, want 8", vec.InputKind)
+	}
+	if vec.DeployerCall == nil || vec.DeployerCall.Op != uint8(codec.DeployerTransferOwnership) {
+		t.Fatalf("CV-DEPLOYER-TRANSFER-CHUNKED-1: deployer_call = %+v, want op TRANSFER_OWNERSHIP", vec.DeployerCall)
+	}
+}
+
+// checkCVDEPLOYERREFUND1 is the CV-DEPLOYER-REFUND-1 invariant: a successful plain
+// TRANSFER_OWNERSHIP with a deposit of 7 that is refunded in full.
+func checkCVDEPLOYERREFUND1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	if vec.InputKind != 0 {
+		t.Fatalf("CV-DEPLOYER-REFUND-1: input_kind = %d, want 0", vec.InputKind)
+	}
+	if vec.DeployerCall == nil || vec.DeployerCall.Op != uint8(codec.DeployerTransferOwnership) {
+		t.Fatalf("CV-DEPLOYER-REFUND-1: deployer_call = %+v, want op TRANSFER_OWNERSHIP", vec.DeployerCall)
+	}
+	if new(big.Int).SetBytes(mustHex(t, vec.Input.DepositAmount)).Cmp(big.NewInt(7)) != 0 {
+		t.Fatalf("CV-DEPLOYER-REFUND-1: input.deposit_amount = %s, want 7", vec.Input.DepositAmount)
+	}
+	if vec.Receipt.OutboxCount != 1 {
+		t.Fatalf("CV-DEPLOYER-REFUND-1: receipt.outbox_count = %d, want 1", vec.Receipt.OutboxCount)
 	}
 }
 
@@ -4161,27 +4336,7 @@ func checkCVUPGRADEINVALID1(t *testing.T, vec vectorJSON) {
 	}
 }
 
-// checkCVUPGRADEHASH1 is the CV-UPGRADE-HASH-1 invariant: the module is valid and
-// instruments to a new CodeHash, so the assembly hash is the only cause of the refusal.
-func checkCVUPGRADEHASH1(t *testing.T, vec vectorJSON) {
-	t.Helper()
-	requireStatus(t, vec, "VALIDATION_FAILED")
-	checkUpgradeCaller(t, vec, true)
-	raw := mustHex(t, vec.ModuleWasmHex)
-	if hex.EncodeToString(crypto.Hash(raw)) == vec.Input.NewCodeHash {
-		t.Fatalf("CV-UPGRADE-HASH-1: sha3(module) equals input.new_code_hash, want a mismatch")
-	}
-	requireValid(t, vec, raw)
-	key1, _ := upgradeKeys(t, vec)
-	if instrumentedHashOf(t, vec, raw) == vec.PreState[key1] {
-		t.Fatalf("CV-UPGRADE-HASH-1: the module instruments to the current CodeHash, want a new one")
-	}
-	if vec.Receipt.CodeHash != vec.PreState[key1] {
-		t.Fatalf("CV-UPGRADE-HASH-1: receipt.code_hash = %s, want pre_state's %s", vec.Receipt.CodeHash, vec.PreState[key1])
-	}
-}
-
-// checkCVUPGRADESAMEHASH1 is the CV-UPGRADE-SAMEHASH-1 invariant: the staged module is the
+// checkCVUPGRADESAMEHASH1 is the CV-UPGRADE-SAMEHASH-1 invariant: the upgrade module is the
 // contract's current module.
 func checkCVUPGRADESAMEHASH1(t *testing.T, vec vectorJSON) {
 	t.Helper()
@@ -4198,7 +4353,7 @@ func checkCVUPGRADESAMEHASH1(t *testing.T, vec vectorJSON) {
 	}
 }
 
-// checkCVUPGRADESAMEHASH2 is the CV-UPGRADE-SAMEHASH-2 invariant: the staged module differs
+// checkCVUPGRADESAMEHASH2 is the CV-UPGRADE-SAMEHASH-2 invariant: the upgrade module differs
 // from the current one in its source bytes but instruments to the current CodeHash.
 func checkCVUPGRADESAMEHASH2(t *testing.T, vec vectorJSON) {
 	t.Helper()
@@ -4250,92 +4405,95 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-QUOTA-2": func(t *testing.T, vec vectorJSON) {
 		checkPathGas(t, vec, 1, 0, []byte{0x42, 0x0B})
 	},
-	"CV-QUOTA-4":            checkCVQUOTA4ZeroDelta,
-	"CV-DEPLOY-3":           checkCVDEPLOY3,
-	"CV-DEPLOY-HASH-1":      checkCVDEPLOYHASH1,
-	"CV-UPGRADE-UNAUTH-2":   checkCVUPGRADEUNAUTH2,
-	"CV-UPGRADE-ORDER-1":    checkCVUPGRADEORDER1,
-	"CV-UPGRADE-INVALID-1":  checkCVUPGRADEINVALID1,
-	"CV-UPGRADE-HASH-1":     checkCVUPGRADEHASH1,
-	"CV-UPGRADE-SAMEHASH-1": checkCVUPGRADESAMEHASH1,
-	"CV-UPGRADE-SAMEHASH-2": checkCVUPGRADESAMEHASH2,
-	"CV-QUOTA-5":            checkCVQUOTA5ReservedQuotaKey,
-	"CV-CAP-1":              checkCVCAP1,
-	"CV-CAP-2":              checkCVCAP2,
-	"CV-CAP-3":              checkCVCAP3,
-	"CV-CAP-4":              checkCVCAP4,
-	"CV-CAP-5":              checkCVCAP5,
-	"CV-CAP-6":              checkCVCAP6,
-	"CV-CAP-7":              checkCVCAP7,
-	"CV-CAP-8":              checkCVCAP8,
-	"CV-CAP-9":              checkCVCAP9,
-	"CV-CAP-10":             checkCVCAP10,
-	"CV-CAP-11":             checkCVCAP11,
-	"CV-CAP-12":             checkCVCAP12,
-	"CV-ASSETS-3":           checkCVASSETS3,
-	"CV-ASSETS-4":           checkCVASSETS4,
-	"CV-ASSETS-5":           checkCVASSETS5,
-	"CV-ORDER-1":            checkCVORDER1,
-	"CV-ORDER-2":            checkCVORDER2,
-	"CV-ORDER-3":            checkCVORDER3,
-	"CV-ORDER-4":            checkCVORDER4,
-	"CV-ORDER-5":            checkCVORDER5,
-	"CV-ORDER-6":            checkCVORDER6,
-	"CV-ORDER-7":            checkCVORDER7,
-	"CV-ORDER-8":            checkCVORDER8,
-	"CV-ORDER-9":            checkCVORDER9,
-	"CV-ORDER-10":           checkCVORDER10,
-	"CV-ORDER-11":           checkCVORDER11,
-	"CV-ORDER-12":           checkCVORDER12,
-	"CV-ORDER-13":           checkCVORDER13,
-	"CV-ORDER-14":           checkCVORDER14,
-	"CV-ORDER-15":           checkCVORDER15,
-	"CV-ORDER-16":           checkCVORDER16,
-	"CV-ATTR-1":             checkCVATTR1,
-	"CV-ATTR-2":             checkCVATTR2,
-	"CV-ATTR-3":             checkCVATTR3,
-	"CV-DECODE-1":           checkCVDECODE1,
-	"CV-DECODE-2":           checkCVDECODE2,
-	"CV-DECODE-3":           checkCVDECODE3,
-	"CV-DECODE-4":           checkCVDECODE4,
-	"CV-DECODE-5":           checkCVDECODE5,
-	"CV-DECODE-6":           checkCVDECODE6,
-	"CV-DECODE-7":           checkCVDECODE7,
-	"CV-DECODE-8":           checkCVDECODE8,
-	"CV-DECODE-9":           checkCVDECODE9,
-	"CV-DECODE-10":          checkCVDECODE10,
-	"CV-DECODE-11":          checkCVDECODE11,
-	"CV-LIMIT-1":            checkCVLIMIT1,
-	"CV-LIMIT-2":            checkCVLIMIT2,
-	"CV-LIMIT-3":            checkCVLIMIT3,
-	"CV-LIMIT-4":            checkCVLIMIT4,
-	"CV-LIMIT-5":            checkCVLIMIT5,
-	"CV-LIMIT-6":            checkCVLIMIT6,
-	"CV-LIMIT-7":            checkCVLIMIT7,
-	"CV-LIMIT-8":            checkCVLIMIT8,
-	"CV-LIMIT-9":            checkCVLIMIT9,
-	"CV-LIMIT-10":           checkCVLIMIT10,
-	"CV-LIMIT-11":           checkCVLIMIT11,
-	"CV-LIMIT-12":           checkCVLIMIT12,
-	"CV-LIMIT-13":           checkCVLIMIT13,
-	"CV-DECODE-12":          checkCVDECODE12,
-	"CV-DECODE-13":          checkCVDECODE13,
-	"CV-DECODE-14":          checkCVDECODE14,
-	"CV-DECODE-15":          checkCVDECODE15,
-	"CV-DECODE-16":          checkCVDECODE16,
-	"CV-DECODE-17":          checkCVDECODE17,
-	"CV-DECODE-18":          checkCVDECODE18,
-	"CV-DECODE-19":          checkCVDECODE19,
-	"CV-STATE-1":            checkCVSTATE1,
-	"CV-STATE-2":            checkCVSTATE2,
-	"CV-STATE-3":            checkCVSTATE3,
-	"CV-RESERVED-1":         checkCVRESERVED1,
-	"CV-QUOTA-9":            checkCVQUOTA9,
-	"EXEC-DEP-6":            checkEXECDEP6,
-	"EXEC-DEP-7":            checkEXECDEP7,
-	"EXEC-DEP-8":            checkEXECDEP8,
-	"EXEC-DEP-9":            checkEXECDEP9,
-	"EXEC-DEP-10":           checkEXECDEP10,
+	"CV-QUOTA-4":                     checkCVQUOTA4ZeroDelta,
+	"CV-DEPLOY-HASH-1":               checkCVDEPLOYHASH1,
+	"CV-DEPLOYER-ROW-1":              checkCVDEPLOYERROW1,
+	"CV-DEPLOYER-PLAIN-1":            checkCVDEPLOYERPLAIN1,
+	"CV-DEPLOYER-PLAIN-2":            checkCVDEPLOYERPLAIN2,
+	"CV-DEPLOYER-TRANSFER-CHUNKED-1": checkCVDEPLOYERTRANSFERCHUNKED1,
+	"CV-DEPLOYER-REFUND-1":           checkCVDEPLOYERREFUND1,
+	"CV-UPGRADE-UNAUTH-2":            checkCVUPGRADEUNAUTH2,
+	"CV-UPGRADE-ORDER-1":             checkCVUPGRADEORDER1,
+	"CV-UPGRADE-INVALID-1":           checkCVUPGRADEINVALID1,
+	"CV-UPGRADE-SAMEHASH-1":          checkCVUPGRADESAMEHASH1,
+	"CV-UPGRADE-SAMEHASH-2":          checkCVUPGRADESAMEHASH2,
+	"CV-QUOTA-5":                     checkCVQUOTA5ReservedQuotaKey,
+	"CV-CAP-1":                       checkCVCAP1,
+	"CV-CAP-2":                       checkCVCAP2,
+	"CV-CAP-3":                       checkCVCAP3,
+	"CV-CAP-4":                       checkCVCAP4,
+	"CV-CAP-5":                       checkCVCAP5,
+	"CV-CAP-6":                       checkCVCAP6,
+	"CV-CAP-7":                       checkCVCAP7,
+	"CV-CAP-8":                       checkCVCAP8,
+	"CV-CAP-9":                       checkCVCAP9,
+	"CV-CAP-10":                      checkCVCAP10,
+	"CV-CAP-11":                      checkCVCAP11,
+	"CV-CAP-12":                      checkCVCAP12,
+	"CV-ASSETS-3":                    checkCVASSETS3,
+	"CV-ASSETS-4":                    checkCVASSETS4,
+	"CV-ASSETS-5":                    checkCVASSETS5,
+	"CV-ORDER-1":                     checkCVORDER1,
+	"CV-ORDER-2":                     checkCVORDER2,
+	"CV-ORDER-3":                     checkCVORDER3,
+	"CV-ORDER-4":                     checkCVORDER4,
+	"CV-ORDER-5":                     checkCVORDER5,
+	"CV-ORDER-6":                     checkCVORDER6,
+	"CV-ORDER-7":                     checkCVORDER7,
+	"CV-ORDER-8":                     checkCVORDER8,
+	"CV-ORDER-9":                     checkCVORDER9,
+	"CV-ORDER-10":                    checkCVORDER10,
+	"CV-ORDER-11":                    checkCVORDER11,
+	"CV-ORDER-12":                    checkCVORDER12,
+	"CV-ORDER-13":                    checkCVORDER13,
+	"CV-ORDER-14":                    checkCVORDER14,
+	"CV-ORDER-15":                    checkCVORDER15,
+	"CV-ORDER-16":                    checkCVORDER16,
+	"CV-ATTR-1":                      checkCVATTR1,
+	"CV-ATTR-2":                      checkCVATTR2,
+	"CV-ATTR-3":                      checkCVATTR3,
+	"CV-DECODE-1":                    checkCVDECODE1,
+	"CV-DECODE-2":                    checkCVDECODE2,
+	"CV-DECODE-3":                    checkCVDECODE3,
+	"CV-DECODE-4":                    checkCVDECODE4,
+	"CV-DECODE-5":                    checkCVDECODE5,
+	"CV-DECODE-6":                    checkCVDECODE6,
+	"CV-DECODE-7":                    checkCVDECODE7,
+	"CV-DECODE-8":                    checkCVDECODE8,
+	"CV-DECODE-9":                    checkCVDECODE9,
+	"CV-DECODE-10":                   checkCVDECODE10,
+	"CV-DECODE-11":                   checkCVDECODE11,
+	"CV-LIMIT-1":                     checkCVLIMIT1,
+	"CV-LIMIT-2":                     checkCVLIMIT2,
+	"CV-LIMIT-3":                     checkCVLIMIT3,
+	"CV-LIMIT-4":                     checkCVLIMIT4,
+	"CV-LIMIT-5":                     checkCVLIMIT5,
+	"CV-LIMIT-6":                     checkCVLIMIT6,
+	"CV-LIMIT-7":                     checkCVLIMIT7,
+	"CV-LIMIT-8":                     checkCVLIMIT8,
+	"CV-LIMIT-9":                     checkCVLIMIT9,
+	"CV-LIMIT-10":                    checkCVLIMIT10,
+	"CV-LIMIT-11":                    checkCVLIMIT11,
+	"CV-LIMIT-12":                    checkCVLIMIT12,
+	"CV-LIMIT-13":                    checkCVLIMIT13,
+	"CV-DECODE-12":                   checkCVDECODE12,
+	"CV-DECODE-13":                   checkCVDECODE13,
+	"CV-DECODE-14":                   checkCVDECODE14,
+	"CV-DECODE-15":                   checkCVDECODE15,
+	"CV-DECODE-16":                   checkCVDECODE16,
+	"CV-DECODE-17":                   checkCVDECODE17,
+	"CV-DECODE-18":                   checkCVDECODE18,
+	"CV-DECODE-19":                   checkCVDECODE19,
+	"CV-STATE-1":                     checkCVSTATE1,
+	"CV-STATE-2":                     checkCVSTATE2,
+	"CV-STATE-3":                     checkCVSTATE3,
+	"CV-RESERVED-1":                  checkCVRESERVED1,
+	"CV-QUOTA-9":                     checkCVQUOTA9,
+	"EXEC-DEP-6":                     checkEXECDEP6,
+	"EXEC-DEP-7":                     checkEXECDEP7,
+	"EXEC-DEP-8":                     checkEXECDEP8,
+	"EXEC-DEP-9":                     checkEXECDEP9,
+	"EXEC-DEP-10":                    checkEXECDEP10,
 	"CV-ABORT-1": func(t *testing.T, vec vectorJSON) {
 		checkAbortRow(t, vec, "REVERT", 7, abortGas(t, vec, 40))
 		checkRevertData(t, vec, 40)
@@ -5523,8 +5681,8 @@ func checkCVSTRUCTTOTALLOCALS1(t *testing.T, vec vectorJSON) {
 
 func checkCVSTRUCTATCAP1(t *testing.T, vec vectorJSON) {
 	requireStatus(t, vec, "SUCCESS")
-	if vec.InputKind != 4 {
-		t.Fatalf("%s: input_kind = %d, want 4", vec.ID, vec.InputKind)
+	if vec.InputKind != 8 {
+		t.Fatalf("%s: input_kind = %d, want 8", vec.ID, vec.InputKind)
 	}
 	requireCount(t, vec, 1, MaxTypeCount)
 	requireCount(t, vec, 3, MaxFunctions)

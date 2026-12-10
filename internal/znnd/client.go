@@ -297,6 +297,63 @@ func (c *Client) AccountBlockAtHeight(addr types.Address, height uint64) (*nom.A
 	return b, nil
 }
 
+// ConfirmedBlock is an account block and the height of the momentum
+// that confirmed it, 0 when no momentum has.
+type ConfirmedBlock struct {
+	Block       *nom.AccountBlock
+	ConfirmedAt uint64
+}
+
+// AccountBlocksByHeight returns addr's blocks at heights from, from+1,
+// ..., at most count of them, ascending
+// (ledger.getAccountBlocksByHeight).
+func (c *Client) AccountBlocksByHeight(addr types.Address, from, count uint64) ([]ConfirmedBlock, error) {
+	raw, err := c.call("ledger.getAccountBlocksByHeight", addr, from, count)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	// nom.AccountBlock has a custom UnmarshalJSON, so the list is decoded twice: once for the
+	// blocks and once for the confirmation details.
+	var blocks struct {
+		List []*nom.AccountBlock `json:"list"`
+	}
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return nil, fmt.Errorf("znnd: ledger.getAccountBlocksByHeight: decode result: %w", err)
+	}
+	var details struct {
+		List []struct {
+			Hash               types.Hash `json:"hash"`
+			ConfirmationDetail *struct {
+				MomentumHeight uint64 `json:"momentumHeight"`
+			} `json:"confirmationDetail"`
+		} `json:"list"`
+	}
+	if err := json.Unmarshal(raw, &details); err != nil {
+		return nil, fmt.Errorf("znnd: ledger.getAccountBlocksByHeight: decode result: %w", err)
+	}
+	if len(blocks.List) != len(details.List) {
+		return nil, fmt.Errorf("znnd: ledger.getAccountBlocksByHeight: the two decodes of %s from height %d differ in length", addr, from)
+	}
+	out := make([]ConfirmedBlock, len(blocks.List))
+	for i, b := range blocks.List {
+		height := from + uint64(i)
+		if b == nil {
+			return nil, fmt.Errorf("znnd: ledger.getAccountBlocksByHeight: node returned a null block for %s at height %d", addr, height)
+		}
+		if b.Address != addr || b.Height != height {
+			return nil, fmt.Errorf("znnd: ledger.getAccountBlocksByHeight: node returned height %d of %s for height %d of %s", b.Height, b.Address, height, addr)
+		}
+		if details.List[i].Hash != b.Hash {
+			return nil, fmt.Errorf("znnd: ledger.getAccountBlocksByHeight: the two decodes of %s at height %d disagree on its hash", addr, height)
+		}
+		out[i].Block = b
+		if d := details.List[i].ConfirmationDetail; d != nil {
+			out[i].ConfirmedAt = d.MomentumHeight
+		}
+	}
+	return out, nil
+}
+
 // PlasmaRequirement is the part of the embedded.plasma.getRequiredPoWForAccountBlock result
 // a fused-plasma send needs.
 type PlasmaRequirement struct {

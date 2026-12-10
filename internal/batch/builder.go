@@ -220,12 +220,12 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 	}
 
 	receipts := make([]codec.Receipt, len(records))
-	inputElems := make([][]byte, len(records))
 	receiptElems := make([][]byte, len(records))
-	var allEventElems, allOutboxElems [][]byte
+	var allOutboxElems [][]byte
 	bundleRecords := make([]codec.BundleInputRecord, len(records))
 
 	totals := batchTotals{}
+	feeTotal := new(big.Int)
 
 	for i := range records {
 		rec := records[i]
@@ -236,19 +236,11 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 		}
 		receipts[i] = receipt
 
-		inputElems[i] = rec.inputData
-
 		encReceipt, err := receipt.Encode()
 		if err != nil {
 			return Batch{}, fmt.Errorf("batch: encode receipt: %w", err)
 		}
 		receiptElems[i] = encReceipt
-
-		eventElems, err := encodeAll(rec.eff.Events, func(e codec.Event) ([]byte, error) { return e.Encode(d.cfg.RuntimeConfig) })
-		if err != nil {
-			return Batch{}, fmt.Errorf("batch: encode event: %w", err)
-		}
-		allEventElems = append(allEventElems, eventElems...)
 
 		outboxElems, err := encodeAll(rec.eff.OutboxMessages, func(m codec.OutboxMessage) ([]byte, error) { return m.Encode() })
 		if err != nil {
@@ -257,9 +249,10 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 		allOutboxElems = append(allOutboxElems, outboxElems...)
 
 		totals.apply(&rec)
+		feeTotal.Add(feeTotal, new(big.Int).SetBytes(rec.input.Fee[:]))
 
 		var chunkData []byte
-		if len(rec.inputData) > 0 && rec.inputData[0] == 3 {
+		if codec.HasChunkData(rec.inputData) {
 			chunkData = rec.input.Ctx.SourceData
 		}
 		bundleRecords[i] = codec.BundleInputRecord{
@@ -267,13 +260,18 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 			InputData:        rec.inputData,
 			Witnesses:        rec.witnesses,
 			ExecutionResult:  rec.encodedResult,
-			DeployChunkData:  chunkData,
+			ChunkData:        chunkData,
 		}
 	}
 
 	summary, err := totals.assetFlowSummary()
 	if err != nil {
 		return Batch{}, err
+	}
+
+	fee, err := codec.U256FromBig(feeTotal)
+	if err != nil {
+		return Batch{}, fmt.Errorf("batch: fee total: %w", err)
 	}
 
 	bundle, err := codec.EncodeBundle(bundleRecords, d.cfg.RuntimeConfig)
@@ -299,15 +297,9 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 
 	commitment := codec.BatchCommitment{
 		Versions: codec.Versions{
-			ProtocolVersion:        codec.ProtocolVersion,
-			RuntimeProfileVersion:  codec.RuntimeProfileVersion,
-			MeteringVersion:        codec.MeteringVersion,
-			SerializationVersion:   codec.SerializationVersion,
-			StateDiffVersion:       codec.StateDiffVersion,
-			ExecutionResultVersion: codec.ExecutionResultVersion,
-			ReceiptVersion:         codec.ReceiptVersion,
-			OutboxVersion:          codec.OutboxVersion,
-			DAModeVersion:          codec.DAModeVersion,
+			ProtocolVersion: codec.ProtocolVersion,
+			OutboxVersion:   codec.OutboxVersion,
+			DAModeVersion:   codec.DAModeVersion,
 		},
 		DomainID:          d.cfg.DomainID,
 		BatchID:           d.batchID,
@@ -315,15 +307,14 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 		LastInputSeq:      last.input.Ctx.GlobalInputIndex,
 		PreStateRoot:      first.preStateRoot,
 		PostStateRoot:     last.postStateRoot,
-		InputRoot:         codec.MerkleRoot(inputElems),
 		ReceiptRoot:       receiptRoot,
-		EventRoot:         codec.MerkleRoot(allEventElems),
 		OutboxRoot:        codec.MerkleRoot(allOutboxElems),
 		DAHash:            daHash,
 		DAMode:            DAMode,
 		ExecutorID:        d.cfg.ExecutorID,
 		SubmittedAtHeight: 0,
 		AssetFlowSummary:  summary,
+		FeeTotal:          fee,
 		ProofData:         nil,
 	}
 

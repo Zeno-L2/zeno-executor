@@ -206,7 +206,7 @@ func TestGetInputsByContract(t *testing.T) {
 		batch    uint64
 		verified bool
 		kind     uint8
-	}{{1, false, 5}, {0, true, 0}, {0, true, 4}} {
+	}{{1, false, 8}, {0, true, 0}, {0, true, 8}} {
 		var it inputItem
 		if err := json.Unmarshal(l.Items[i], &it); err != nil {
 			t.Fatal(err)
@@ -283,12 +283,12 @@ func TestGetInputsFilters(t *testing.T) {
 
 	requireList(t, "contract, kind 0", pend(`,"contractId":"`+x+`","inputKind":0`), []uint64{3}, "")
 	requireList(t, "contract, sender", pend(`,"contractId":"`+x+`","sender":"`+senderOf(hashOfIndex(2)).String()+`"`), []uint64{2}, "")
-	requireList(t, "contract, kind and sender", pend(`,"contractId":"`+x+`","inputKind":4,"sender":"`+senderOf(hashOfIndex(3)).String()+`"`), []uint64{}, "")
+	requireList(t, "contract, kind and sender", pend(`,"contractId":"`+x+`","inputKind":8,"sender":"`+senderOf(hashOfIndex(3)).String()+`"`), []uint64{}, "")
 	s4 := senderOf(hashOfIndex(4)).String()
 	requireList(t, "sender", pend(`,"sender":"`+s4+`"`), []uint64{4}, "")
-	requireList(t, "sender, kind", pend(`,"sender":"`+s4+`","inputKind":4`), []uint64{}, "")
+	requireList(t, "sender, kind", pend(`,"sender":"`+s4+`","inputKind":8`), []uint64{}, "")
 	requireList(t, "kind 0", pend(`,"inputKind":0`), []uint64{4, 3, 1}, "")
-	requireList(t, "kind 4", pend(`,"inputKind":4`), []uint64{2}, "")
+	requireList(t, "kind 8", pend(`,"inputKind":8`), []uint64{5, 2}, "")
 	requireList(t, "kind 9", pend(`,"inputKind":9`), []uint64{}, "")
 
 	requireList(t, "limit 2", pend(`,"limit":2`), []uint64{5, 4}, cur(4))
@@ -583,8 +583,8 @@ func TestListScanBudget(t *testing.T) {
 
 	srv.scanKeys = 2
 	x := hashHex(types.Hash{0xD1})
-	f := `{"domainId":1,"contractId":"` + x + `","inputKind":4`
-	requireList(t, "keys without a match", list(t, srv, m, f+`}`), []uint64{}, cur(3))
+	f := `{"domainId":1,"contractId":"` + x + `","inputKind":8`
+	requireList(t, "keys without a match", list(t, srv, m, f+`}`), []uint64{5}, cur(3))
 	requireList(t, "resumed", list(t, srv, m, f+`,"cursor":"`+cur(3)+`"}`), []uint64{2}, "")
 
 	// A request that reads no key answers normally once the budget

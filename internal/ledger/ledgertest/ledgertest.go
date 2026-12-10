@@ -23,13 +23,15 @@ func SendData(domainID uint32, payload []byte) []byte {
 // Assign stands in for Settlement's assignment over moms, which ascend from height 1. Every
 // top-level block whose Data unpacks as a CallL2 call is an accepted send, received in the
 // momentum that holds it. Global indices count every domain's sends and ordinals count
-// domainID's, both from 0, in moms order and then AccountBlocks order.
+// domainID's, both from 0, in moms order and then AccountBlocks order. Each entry carries the
+// input chain value after its input, folded from the zero hash under Phase1RuntimeConfig.
 func Assign(moms []*nom.DetailedMomentum, domainID uint32, height uint64, hash types.Hash, nextOrdinal uint64) ([]ledger.AssignmentEntry, error) {
 	var (
 		entries []ledger.AssignmentEntry
 		global  uint64
 		ordinal uint64
 		found   bool
+		chain   types.Hash
 	)
 	for _, dm := range moms {
 		h := dm.Momentum.Height
@@ -56,12 +58,26 @@ func Assign(moms []*nom.DetailedMomentum, domainID uint32, height uint64, hash t
 				continue
 			}
 			if p.DomainId == domainID {
+				var value types.Hash
+				if in, err := ledger.DecodeAssignedInput(domainID, dm, global, b.Hash, codec.Phase1RuntimeConfig, nil); err == nil {
+					chain = codec.NextInputChainValue(chain, codec.InputRecord{
+						InputEncoding:  in.Payload,
+						MomentumHeight: in.Ctx.MomentumHeight,
+						MomentumTime:   in.Ctx.MomentumTime,
+						MomentumHash:   in.Ctx.MomentumHash,
+						L1Sender:       in.Ctx.L1Sender,
+						UsedPlasma:     in.Ctx.UsedPlasma,
+						Fee:            in.Fee,
+					})
+					value = chain
+				}
 				if h == height {
 					entries = append(entries, ledger.AssignmentEntry{
 						Ordinal:                ordinal,
 						GlobalInputIndex:       global,
 						SourceAccountBlockHash: b.Hash,
 						SendMomentumHeight:     height,
+						InputChainValueAfter:   value,
 					})
 				}
 				ordinal++

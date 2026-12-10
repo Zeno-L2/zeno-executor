@@ -140,28 +140,11 @@ func (s *Session) apply(args codec.InputArgs, sender types.Address, sourceData [
 	return eff, nil
 }
 
-// stage sends DeployStart and every DeployChunk for raw, as sender.
-func (s *Session) stage(raw, metadata []byte, sender types.Address) (types.Hash, *execError) {
-	codeHash := wasm.CodeHash(raw)
-	var chunks [][]byte
-	for i := 0; i < len(raw); i += wasm.MaxDeployChunkData {
-		chunks = append(chunks, raw[i:min(i+wasm.MaxDeployChunkData, len(raw))])
-	}
-	if _, e := s.apply(codec.DeployStartArgs{
-		CodeHash:     codeHash,
-		MetadataHash: sha3(metadata),
-		TotalSize:    uint64(len(raw)),
-		ChunkCount:   uint32(len(chunks)),
-		Metadata:     metadata,
-	}, sender, nil); e != nil {
-		return codeHash, e
-	}
-	for i, c := range chunks {
-		if _, e := s.apply(codec.DeployChunkArgs{CodeHash: codeHash, ChunkIndex: uint32(i), ChunkHash: sha3(c)}, sender, c); e != nil {
-			return codeHash, e
-		}
-	}
-	return codeHash, nil
+// deployer applies call as a chunked input to WASM_DEPLOYER from
+// sender.
+func (s *Session) deployer(call codec.DeployerCall, sender types.Address) (domain.Effects, *execError) {
+	payload := call.Encode()
+	return s.apply(codec.ChunkedInputFinalizeArgs{TargetContract: codec.WasmDeployer, PayloadHash: sha3(payload), TotalSize: uint64(len(payload))}, sender, payload)
 }
 
 // Exec runs one command line and returns its result value.
@@ -188,11 +171,7 @@ func (s *Session) receipt(eff domain.Effects) (receiptResult, *execError) {
 func (s *Session) run(c command) (any, *execError) {
 	switch c.op {
 	case "deploy":
-		codeHash, e := s.stage(c.module, c.metadata, c.sender)
-		if e != nil {
-			return nil, e
-		}
-		eff, e := s.apply(codec.DeployFinalizeArgs{CodeHash: codeHash}, c.sender, nil)
+		eff, e := s.deployer(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: c.metadata, Bytecode: c.module}, c.sender)
 		if e != nil {
 			return nil, e
 		}
@@ -208,16 +187,13 @@ func (s *Session) run(c command) (any, *execError) {
 		}
 		return res, nil
 	case "upgrade":
-		if _, e := s.stage(c.module, c.metadata, c.sender); e != nil {
-			return nil, e
-		}
-		eff, e := s.apply(codec.UpgradeArgs{ContractID: c.contractID, NewCodeHash: wasm.CodeHash(c.module)}, c.sender, nil)
+		eff, e := s.deployer(codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: c.contractID, Bytecode: c.module}, c.sender)
 		if e != nil {
 			return nil, e
 		}
 		return s.receipt(eff)
 	case "transferOwnership":
-		return s.applyReceipt(codec.TransferOwnershipArgs{ContractID: c.contractID, NewOwner: c.newOwner}, c.sender)
+		return s.applyReceipt(codec.CallL2Args{TargetContract: codec.WasmDeployer, Payload: codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: c.contractID, Metadata: c.newOwner[:]}.Encode()}, c.sender)
 	case "buyStorage":
 		return s.applyReceipt(codec.BuyStorageArgs{ContractID: c.contractID, Bytes: c.bytes}, c.sender)
 	case "call":

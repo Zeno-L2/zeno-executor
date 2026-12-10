@@ -841,9 +841,7 @@ func TestChainPendingCommitmentRoots(t *testing.T) {
 		field string
 		edit  func(*codec.BatchCommitment)
 	}{
-		{"inputRoot", func(cm *codec.BatchCommitment) { cm.InputRoot = types.Hash{0xAB} }},
 		{"receiptRoot", func(cm *codec.BatchCommitment) { cm.ReceiptRoot = types.Hash{0xAB} }},
-		{"eventRoot", func(cm *codec.BatchCommitment) { cm.EventRoot = types.Hash{0xAB} }},
 		{"outboxRoot", func(cm *codec.BatchCommitment) { cm.OutboxRoot = types.Hash{0xAB} }},
 	}
 	for _, tc := range cases {

@@ -2,6 +2,7 @@ package wasm
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -215,10 +216,8 @@ func TestToCallArgs(t *testing.T) {
 
 	t.Run("OtherKinds", func(t *testing.T) {
 		others := []codec.InputArgs{
-			codec.DeployStartArgs{},
-			codec.DeployChunkArgs{},
-			codec.DeployFinalizeArgs{},
-			codec.UpgradeArgs{},
+			codec.BuyStorageArgs{},
+			codec.ChunkedInputFinalizeArgs{},
 		}
 		for _, a := range others {
 			if _, ok := toCallArgs(a); ok {
@@ -841,4 +840,182 @@ func TestDecodeShapeRejects(t *testing.T) {
 			t.Errorf("%s: decodeShape ok = true, want false", name)
 		}
 	}
+}
+
+// chunkedFixture is a stored module whose run returns a fixed ContractEffects blob with no
+// claimed deposit, so a kind-8 input, which carries none, runs to SUCCESS.
+func chunkedFixture(t *testing.T) (*Plugin, successFixture) {
+	t.Helper()
+	contractID := types.Hash{7, 7, 7}
+	decoded := codec.ContractEffects{
+		Version:          codec.ExecutionResultVersion,
+		GlobalInputIndex: 3,
+		StateDiff:        []codec.LocalStateDiffEntry{{LocalKey: []byte("k"), Value: []byte("v")}},
+		ReturnData:       []byte("ok"),
+	}
+	blob := encodeEffects(t, decoded)
+	// Past the largest frame a test writes at memory offset 0.
+	offset := uint32(32768)
+	body := appendVarS64([]byte{0x42}, (int64(offset)<<32)|int64(len(blob)))
+	body = append(body, 0x0B)
+	raw := buildModule(&dataSeg{offset: offset, bytes: blob}, []byte{0x00}, body, 1)
+	instrumented, err := module.Instrument(raw, moduleLimits())
+	if err != nil {
+		t.Fatalf("Instrument: %v", err)
+	}
+	f := successFixture{
+		contractID: contractID, globalInputIndex: 3, raw: raw, instrumented: instrumented,
+		codeHash: CodeHash(instrumented), preCodeHash: CodeHash(raw), blob: blob, decoded: decoded,
+	}
+	p := newTestPlugin(t)
+	if err := p.store.put(entryAssembledModule, f.preCodeHash[:], f.raw); err != nil {
+		t.Fatalf("store.put assembled: %v", err)
+	}
+	if err := p.store.put(entryInstrumentedModule, f.codeHash[:], f.instrumented); err != nil {
+		t.Fatalf("store.put instrumented: %v", err)
+	}
+	return p, f
+}
+
+func TestApplyChunkedFinalize(t *testing.T) {
+	const plasma = 10_000_000
+	ctxWith := func(data []byte) domain.InputContext {
+		return domain.InputContext{GlobalInputIndex: 3, MomentumHeight: 5, MomentumTime: 6, L1Sender: types.Address{1, 2, 3}, SourceData: data}
+	}
+	finalize := func(f successFixture, payload []byte, totalSize uint64, hash types.Hash) Input {
+		return Input{Ctx: ctxWith(payload), Args: codec.ChunkedInputFinalizeArgs{TargetContract: f.contractID, PlasmaLimit: plasma, PayloadHash: hash, TotalSize: totalSize}}
+	}
+	payloadOf := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(i * 7)
+		}
+		return b
+	}
+
+	t.Run("matching payload runs like the equivalent call", func(t *testing.T) {
+		p, f := chunkedFixture(t)
+		payload := payloadOf(300)
+		got, err := p.Apply(f.state(), finalize(f, payload, uint64(len(payload)), hashOf(crypto.Hash(payload))))
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		call := Input{Ctx: ctxWith(nil), Args: codec.CallL2Args{TargetContract: f.contractID, PlasmaLimit: plasma, Payload: payload}}
+		want, err := p.Apply(f.state(), call)
+		if err != nil {
+			t.Fatalf("Apply CallL2: %v", err)
+		}
+		if want.Status != codec.StatusSuccess {
+			t.Fatalf("CallL2 status %d, want SUCCESS", want.Status)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("Effects = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("payload above max_call_payload runs", func(t *testing.T) {
+		p, f := chunkedFixture(t)
+		payload := payloadOf(9000)
+		eff, err := p.Apply(f.state(), finalize(f, payload, uint64(len(payload)), hashOf(crypto.Hash(payload))))
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if eff.Status != codec.StatusSuccess {
+			t.Fatalf("Status = %d, want SUCCESS", eff.Status)
+		}
+	})
+
+	// The assembled payload reaches the module as the frame payload: a frame that no longer
+	// fits the module's one memory page is RUNTIME_FAULT, which only a payload carried in the
+	// frame can cause.
+	t.Run("payload is the frame payload", func(t *testing.T) {
+		p, f := chunkedFixture(t)
+		payload := payloadOf(70_000)
+		eff, err := p.Apply(f.state(), finalize(f, payload, uint64(len(payload)), hashOf(crypto.Hash(payload))))
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if eff.Status != codec.StatusRuntimeFault {
+			t.Fatalf("Status = %d, want RUNTIME_FAULT for a frame larger than the module's memory", eff.Status)
+		}
+	})
+
+	for _, delta := range []int{-1, 1} {
+		t.Run(fmt.Sprintf("total_size %+d off a payload that hashes to payload_hash is VALIDATION_FAILED", delta), func(t *testing.T) {
+			p, f := chunkedFixture(t)
+			payload := payloadOf(300)
+			eff, err := p.Apply(f.state(), finalize(f, payload, uint64(len(payload)+delta), hashOf(crypto.Hash(payload))))
+			if err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			if eff.Status != codec.StatusValidationFailed || eff.GasUsed != 0 {
+				t.Fatalf("Status = %d, GasUsed = %d, want VALIDATION_FAILED with gas 0", eff.Status, eff.GasUsed)
+			}
+		})
+	}
+
+	mismatches := []struct {
+		name    string
+		payload func(good []byte) []byte
+	}{
+		{"payload one byte short", func(good []byte) []byte { return good[:len(good)-1] }},
+		{"payload one byte longer", func(good []byte) []byte { return append(append([]byte(nil), good...), 0) }},
+		{"payload with one byte changed", func(good []byte) []byte {
+			b := append([]byte(nil), good...)
+			b[17] ^= 1
+			return b
+		}},
+	}
+	for _, row := range mismatches {
+		t.Run(row.name+" is VALIDATION_FAILED", func(t *testing.T) {
+			p, f := chunkedFixture(t)
+			good := payloadOf(300)
+			state := f.state()
+			eff, err := p.Apply(state, finalize(f, row.payload(good), uint64(len(good)), hashOf(crypto.Hash(good))))
+			if err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			if eff.Status != codec.StatusValidationFailed {
+				t.Fatalf("Status = %d, want VALIDATION_FAILED", eff.Status)
+			}
+			if eff.GasUsed != 0 {
+				t.Fatalf("GasUsed = %d, want 0", eff.GasUsed)
+			}
+			if eff.ContractID != f.contractID {
+				t.Fatalf("ContractID = %x, want %x", eff.ContractID, f.contractID)
+			}
+			if len(eff.StateDiff) != 0 || len(eff.Events) != 0 || len(eff.OutboxMessages) != 0 {
+				t.Fatalf("Effects carry a diff, events or outbox: %+v", eff)
+			}
+			if eff.CodeHash != f.codeHash {
+				t.Fatalf("CodeHash = %x, want the target's %x", eff.CodeHash, f.codeHash)
+			}
+			wantReads := []domain.Path{derive(f.contractID, keyCodeHash), derive(f.contractID, keyPreCodeHash)}
+			if !reflect.DeepEqual(state.reads, wantReads) {
+				t.Fatalf("state reads = %v, want %v", state.reads, wantReads)
+			}
+		})
+	}
+
+	t.Run("mismatch against an undeployed target has a zero code hash", func(t *testing.T) {
+		p, f := chunkedFixture(t)
+		good := payloadOf(300)
+		undeployed := types.Hash{9, 9, 9}
+		in := Input{Ctx: ctxWith(good[:len(good)-1]), Args: codec.ChunkedInputFinalizeArgs{TargetContract: undeployed, PlasmaLimit: plasma, PayloadHash: hashOf(crypto.Hash(good)), TotalSize: uint64(len(good))}}
+		state := f.state()
+		eff, err := p.Apply(state, in)
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if eff.Status != codec.StatusValidationFailed || eff.GasUsed != 0 {
+			t.Fatalf("Status = %d, GasUsed = %d, want VALIDATION_FAILED with gas 0", eff.Status, eff.GasUsed)
+		}
+		if eff.ContractID != undeployed || eff.CodeHash != (types.Hash{}) {
+			t.Fatalf("ContractID = %x, CodeHash = %x, want the target and a zero code hash", eff.ContractID, eff.CodeHash)
+		}
+		wantReads := []domain.Path{derive(undeployed, keyCodeHash), derive(undeployed, keyPreCodeHash)}
+		if !reflect.DeepEqual(state.reads, wantReads) {
+			t.Fatalf("state reads = %v, want %v", state.reads, wantReads)
+		}
+	})
 }

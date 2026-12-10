@@ -104,6 +104,21 @@ func (r *Reader) CheckNode(confirmationDepth uint64) error {
 // does not export.
 const pillarInfoVariableName = "pillarInfo"
 
+// receivedInputCounterKey and receivedInputCounterVariableName are
+// go-zenon's storage key and ABI variable name for the global
+// received-input counter, which go-zenon does not export.
+var receivedInputCounterKey = []byte{0x04}
+
+const receivedInputCounterVariableName = "receivedInputCounter"
+
+// chunkedInputRecordVariableName and chunkedInputChunkVariableName are
+// go-zenon's ABI variable names for a chunked-input record and a chunk
+// entry, which go-zenon does not export.
+const (
+	chunkedInputRecordVariableName = "chunkedInputRecord"
+	chunkedInputChunkVariableName  = "chunkedInputChunk"
+)
+
 // read returns the proven value stored under key in Settlement storage, or nil when the key is
 // proven absent.
 func (v *View) read(key []byte) ([]byte, error) {
@@ -220,6 +235,66 @@ func (v *View) DomainInputCounter(domainID uint32) (uint64, error) {
 	}
 	c := new(definition.DomainInputCounter)
 	if err := v.unpack(c, definition.DomainInputCounterVariableName, value); err != nil {
+		return 0, err
+	}
+	return c.Count, nil
+}
+
+// ChunkedInputRecord returns the chunked-input record stored under
+// (domainID, caller, payloadHash), or false when none is. It does not
+// judge expiry.
+func (v *View) ChunkedInputRecord(domainID uint32, caller types.Address, payloadHash types.Hash) (*definition.ChunkedInputRecord, bool, error) {
+	key := definition.ChunkedInputRecordKey{DomainId: domainID, Caller: caller, PayloadHash: payloadHash}
+	value, err := v.read(key.Key())
+	if err != nil || value == nil {
+		return nil, false, err
+	}
+	rec := new(definition.ChunkedInputRecord)
+	if err := v.unpack(rec, chunkedInputRecordVariableName, value); err != nil {
+		return nil, false, err
+	}
+	rec.ChunkedInputRecordKey = key
+	return rec, true, nil
+}
+
+// ChunkedInputChunk returns the ChunkHash stored under key, or false
+// when none is.
+func (v *View) ChunkedInputChunk(key definition.ChunkedInputChunkKey) (types.Hash, bool, error) {
+	value, err := v.read(key.Key())
+	if err != nil || value == nil {
+		return types.Hash{}, false, err
+	}
+	c := new(definition.ChunkedInputChunk)
+	if err := v.unpack(c, chunkedInputChunkVariableName, value); err != nil {
+		return types.Hash{}, false, err
+	}
+	return c.ChunkHash, true, nil
+}
+
+// InputChainHead returns the domain's input chain value after its last
+// admitted input, the zero hash before the first. Settlement never
+// deletes it.
+func (v *View) InputChainHead(domainID uint32) (types.Hash, error) {
+	value, err := v.read(definition.InputChainHeadKey(domainID))
+	if err != nil || value == nil {
+		return types.Hash{}, err
+	}
+	h := new(definition.InputChainHead)
+	if err := v.unpack(h, definition.InputChainHeadVariableName, value); err != nil {
+		return types.Hash{}, err
+	}
+	return h.Value, nil
+}
+
+// ReceivedInputCounter returns how many inputs Settlement has admitted
+// across every domain: the next global input index.
+func (v *View) ReceivedInputCounter() (uint64, error) {
+	value, err := v.read(receivedInputCounterKey)
+	if err != nil || value == nil {
+		return 0, err
+	}
+	c := new(definition.ReceivedInputCounter)
+	if err := v.unpack(c, receivedInputCounterVariableName, value); err != nil {
 		return 0, err
 	}
 	return c.Count, nil

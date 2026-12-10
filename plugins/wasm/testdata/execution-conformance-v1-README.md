@@ -62,17 +62,18 @@ vectors.
 Declared as Go structs (`vectorFile`, `vectorJSON`, `vectorInput`, `vectorReceipt`) in
 `../vectors_test.go`.
 
-Seven vector shapes, distinguished by `shape`:
+Eight vector shapes, distinguished by `shape`:
 
 | Shape | `input_frame_hex` | `module_wasm_hex` | `source_data_hex` | `input` | notes |
 |---|---|---|---|---|---|
 | `call` (kinds 0/1) | present | present | absent | present | full pipeline |
-| `deploy` (kinds 2-5) | absent | present | present iff kind 3 | present | code-store seeding, §15 identity; ReturnData = code_hash ‖ CodeHash (§11.3, §12) on a SUCCESS finalize or upgrade only — a rejected upgrade carries no ReturnData and no state diff, and an UNAUTHORIZED one, or a VALIDATION_FAILED one against a deployed contract, carries the target's unchanged receipt.code_hash; `pending_metadata_hex` for kinds 4/5 |
-| `ownership` (kind 6) | absent | absent | absent | present | frame absent, module absent, source data absent, input present |
-| `validation_rejection` | absent | present | absent | present | kind 4; module never runs; `VALIDATION_FAILED` with exactly one cause: the module's validation, its instrumentation, the pending metadata, or the assembly hash (`code_hash` ≠ `input.code_hash`) |
+| `deploy` (kind 8 to `WASM_DEPLOYER`, `DEPLOY` or `UPGRADE`) | absent | present | present | present | code-store seeding, §15 identity; ReturnData = code_hash ‖ CodeHash (§11.3, §12) on a SUCCESS `DEPLOY` or `UPGRADE` only — a rejected upgrade carries no ReturnData and no state diff, and an UNAUTHORIZED one, or a VALIDATION_FAILED one against a deployed contract, carries the target's unchanged receipt.code_hash; `deployer_call` present; a `DEPLOY` reads no state |
+| `ownership` (kind 0 or 8 to `WASM_DEPLOYER`, `TRANSFER_OWNERSHIP`) | absent | absent | present iff kind 8 | present | module absent, input present; a deposit is refunded in full at `outbox_index` 0 on every status |
+| `validation_rejection` (kind 8 `DEPLOY`) | absent | present | present | present | module never runs; `VALIDATION_FAILED` with exactly one cause: the module's validation, its instrumentation, or the metadata |
+| `deployer_rejection` (kind 0 or 8 to `WASM_DEPLOYER`) | absent | present iff the call carries bytecode | present iff kind 8 | present | `VALIDATION_FAILED` before any state read with a zero `code_hash`, and a zero `contract_id` except for a `CallL2` `UPGRADE`, whose `contract_id` is the op's; a deposit is refunded in full at `outbox_index` 0; exactly one cause: a kind-8 payload that is not `total_size` bytes or does not hash to `payload_hash`, a payload that does not decode as a `DeployerCall`, or a `DEPLOY` or `UPGRADE` in a `CallL2` |
 | `buy_storage` (kind 7) | absent | absent | absent | present | frame absent, module absent, source data absent, input present; witness set is the `0x0001` and `0x0005` leaves on every outcome |
 | `undeployed_target` (kinds 0/1) | absent | absent | absent | present | the target has no `0x0001` leaf, so no module or frame exists and nothing runs; `VALIDATION_FAILED` at `gas_used` 0 with a zero `receipt.code_hash`; the full deposit is refunded; witness set is exactly the target's `0x0001` and `0x0002` leaves, both absent |
-| `unsupported_kind` (kind 8) | absent | absent | absent | absent | `canonical_input_hex` is §27.5's 33-byte prefix |
+| `unsupported_kind` (kind 9) | absent | absent | absent | absent | `canonical_input_hex` is §27.5's 33-byte prefix |
 
 Encoding rules:
 
@@ -82,8 +83,10 @@ Encoding rules:
 - `pre_state` and `witness_keys` are always marshalled, and the generator always assigns a
   non-nil map/slice, so a shape with neither renders `{}` and `[]`, never `null`.
 - `input`'s numeric/string fields that can legitimately be zero or empty for a kind that carries
-  them (`plasma_limit`, `total_size`, `chunk_count`, `chunk_index`, `payload_hex`, `bytes`) are pointer
+  them (`plasma_limit`, `total_size`, `payload_hex`, `bytes`) are pointer
   types, so `omitempty` cannot be confused with a genuinely absent field.
+- `deployer_call` renders a `WASM_DEPLOYER` call's `op`, `contract_id` and `metadata_hex`; with
+  `module_wasm_hex` as the bytecode (empty when absent) it encodes to the call's payload.
 - `contract_effects_blob_hex` absent means the run returned no blob or a zero-length blob.
   `CV-DECODE-9`'s module returns a zero-length blob, which renders the same as no blob; its
   status (`RUNTIME_FAULT`, because an empty blob does not decode) and its `gas_used` pin the
@@ -245,9 +248,7 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-ABORT-6` | abort's data charge is unaffordable though its base is not: `OUT_OF_GAS` |
 | `EXEC-DEP-11` | a payable `CallL2` that aborts with revert data: `REVERT`, and the full deposit refund sits beside the revert data |
 | `EXEC-UNSUP-1` | an unrecognized `input_kind` is refused deterministically as `UNSUPPORTED_OPERATION` |
-| `CV-DEPLOY-1` | single-chunk deployment start: `chunk_count` 1 for a module within `MaxDeployChunkData` |
-| `CV-DEPLOY-2` | the single deploy chunk carrying the whole module at `chunk_index` 0 |
-| `EXEC-DEPLOY-1` | deploy finalize: the three reserved leaves are written and `ReturnData` is `code_hash` then `CodeHash` |
+| `EXEC-DEPLOY-1` | a chunked `DEPLOY` through `WASM_DEPLOYER`: the three reserved leaves are written and `ReturnData` is `code_hash` then `CodeHash` |
 | `EXEC-UPGRADE-1` | an authorized upgrade rewrites both code-hash leaves and returns the old then the new `CodeHash` |
 | `CV-UPGRADE-UNDEPLOYED-1` | an upgrade naming a `contract_id` with no code-hash leaf is `VALIDATION_FAILED`, not `UNAUTHORIZED` |
 | `CV-UPGRADE-UNAUTH-1` | an upgrade of a deployed contract with no upgrade-policy leaf is `UNAUTHORIZED` and its receipt carries the unchanged `CodeHash` |
@@ -260,26 +261,24 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `EXEC-DEPLOY-2` | an `OWNER_UPGRADEABLE` deploy writes the policy and owner leaves alongside the two code-hash leaves |
 | `EXEC-UPGRADE-2` | an authorized upgrade of an `OWNER_UPGRADEABLE` contract leaves its policy and owner leaves untouched |
 | `EXEC-TRANSFER-1` | an owner's transfer rewrites only the owner leaf |
-| `EXEC-TRANSFER-2` | a renounce (zero `new_owner`) sets the policy to `IMMUTABLE` and deletes the owner leaf |
+| `EXEC-TRANSFER-2` | a renounce (20 zero bytes of new-owner metadata) sets the policy to `IMMUTABLE` and deletes the owner leaf |
 | `CV-UPGRADE-RENOUNCED-1` | an upgrade against a renounced (`IMMUTABLE`, no owner leaf) contract is `UNAUTHORIZED` |
 | `CV-TRANSFER-UNAUTH-1` | a transfer by a non-owner is `UNAUTHORIZED` and its receipt carries the unchanged `CodeHash` |
 | `CV-TRANSFER-UNDEPLOYED-1` | a transfer naming a `contract_id` with no code-hash leaf is `VALIDATION_FAILED` |
-| `CV-DEPLOY-META-1` | a deploy finalize against pending metadata with an unknown version is `VALIDATION_FAILED` |
-| `CV-DEPLOY-META-2` | a deploy finalize against truncated pending metadata is `VALIDATION_FAILED` |
-| `CV-DEPLOY-META-3` | a deploy finalize against pending metadata with trailing bytes is `VALIDATION_FAILED` |
-| `CV-DEPLOY-META-4` | a deploy finalize against pending metadata with an unlisted `upgrade_policy` is `VALIDATION_FAILED` |
-| `CV-DEPLOY-META-5` | a deploy finalize against `IMMUTABLE` pending metadata carrying a non-zero owner is `VALIDATION_FAILED` |
-| `CV-DEPLOY-META-6` | a deploy finalize against `OWNER_UPGRADEABLE` pending metadata carrying a zero owner is `VALIDATION_FAILED` |
+| `CV-DEPLOY-META-1` | a chunked `DEPLOY` whose metadata has an unknown version is `VALIDATION_FAILED` |
+| `CV-DEPLOY-META-2` | a chunked `DEPLOY` whose metadata is truncated is `VALIDATION_FAILED` |
+| `CV-DEPLOY-META-3` | a chunked `DEPLOY` whose metadata has trailing bytes is `VALIDATION_FAILED` |
+| `CV-DEPLOY-META-4` | a chunked `DEPLOY` whose metadata has an unlisted `upgrade_policy` is `VALIDATION_FAILED` |
+| `CV-DEPLOY-META-5` | a chunked `DEPLOY` whose metadata is `IMMUTABLE` with a non-zero owner is `VALIDATION_FAILED` |
+| `CV-DEPLOY-META-6` | a chunked `DEPLOY` whose metadata is `OWNER_UPGRADEABLE` with a zero owner is `VALIDATION_FAILED` |
 | `CV-QUOTA-6` | `BuyStorage` adds `bytes` to `purchased` and leaves `used` unchanged |
 | `CV-QUOTA-7` | `BuyStorage` naming a `contract_id` with no code-hash leaf is `VALIDATION_FAILED` |
 | `CV-QUOTA-8` | `BuyStorage` whose `purchased + bytes` is `2^64` is `VALIDATION_FAILED`, and its receipt carries the unchanged `CodeHash` |
-| `CV-DEPLOY-3` | a deploy finalize of a module longer than `MaxDeployChunkData`: its two chunks assemble in ascending `chunk_index` and the deploy succeeds |
-| `CV-DEPLOY-HASH-1` | a deploy finalize whose staged chunks pass every per-chunk check but assemble to bytes that do not hash to `code_hash` is `VALIDATION_FAILED` and creates no contract |
+| `CV-DEPLOY-HASH-1` | a chunked input to `WASM_DEPLOYER` whose payload does not hash to its `payload_hash` is `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and creates no contract |
 | `CV-UPGRADE-UNAUTH-2` | an upgrade of an `OWNER_UPGRADEABLE` contract by a caller other than its owner is `UNAUTHORIZED` and its receipt carries the unchanged `CodeHash` |
 | `CV-UPGRADE-ORDER-1` | an upgrade by a non-owner whose new module also fails validation is `UNAUTHORIZED`, not `VALIDATION_FAILED`: authorization precedes the §11.3 pipeline |
 | `CV-UPGRADE-INVALID-1` | an authorized upgrade whose new module fails validation is `VALIDATION_FAILED`, with no code change and the unchanged `CodeHash` in its receipt |
-| `CV-UPGRADE-HASH-1` | an authorized upgrade whose staged chunks assemble to bytes that do not hash to `new_code_hash` is `VALIDATION_FAILED`, with no code change and the unchanged `CodeHash` in its receipt |
-| `CV-UPGRADE-SAMEHASH-1` | an authorized upgrade that re-stages the contract's current module is `VALIDATION_FAILED`: an upgrade must produce a new `CodeHash` |
+| `CV-UPGRADE-SAMEHASH-1` | an authorized upgrade to the contract's current module is `VALIDATION_FAILED`: an upgrade must produce a new `CodeHash` |
 | `CV-UPGRADE-SAMEHASH-2` | an authorized upgrade to a different module that instruments to the contract's current `CodeHash` is `VALIDATION_FAILED`: the comparison is on `CodeHash`, not `code_hash` |
 | `EXEC-FAIL-OUTBOX-1` | a failed input carrying a deposit, proving §14.3's discard |
 | `CV-FRAME-1` | the contract returns the frame's `momentum_hash` as its `ReturnData` and takes its `input_index` from the frame: `SUCCESS`, and `return_hash` commits the momentum hash |
@@ -343,27 +342,23 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-LEB-PADDED-1` | a deploy of a module whose only defect is `run`'s locals vector count 0 encoded in two bytes (`80 00`), within Core 1.0's five-byte limit, is `VALIDATION_FAILED`: every LEB128 integer must use its shortest encoding |
 | `CV-DEPOSIT-UNDEPLOYED-1` | a `Deposit` of 1000 naming a `target_contract` with no code-hash leaf is `VALIDATION_FAILED` at `gas_used` 0 with a zero receipt `code_hash`; the full deposit is refunded as the only outbox message, and the witness set is exactly the target's absent `0x0001` and `0x0002` leaves |
 | `CV-CALL-UNDEPLOYED-1` | a payable `CallL2` with a payload and a deposit of 1000 naming a `target_contract` with no code-hash leaf has the same outcome as a `Deposit`: `VALIDATION_FAILED` at `gas_used` 0, the full deposit refunded, and a witness set of exactly the target's absent `0x0001` and `0x0002` leaves |
+| `CV-DEPLOYER-ROW-1` | a chunked `UPGRADE` whose metadata is 1 byte breaks its op's row: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no state is read although the contract is deployed |
+| `CV-DEPLOYER-PLAIN-1` | an `UPGRADE` sent as a plain `CallL2` by a non-owner with 7 units attached is `VALIDATION_FAILED`, not `UNAUTHORIZED`: `contract_id` is the op's, `code_hash` is zero, no state is read, and all 7 are refunded at `outbox_index` 0 |
+| `CV-DEPLOYER-PLAIN-2` | a `DEPLOY` sent as a plain `CallL2` is `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, reads no state, and creates no contract |
+| `CV-DEPLOYER-TRANSFER-CHUNKED-1` | a `TRANSFER_OWNERSHIP` sent as a chunked input by the owner succeeds as a plain one does: only the owner leaf is rewritten |
+| `CV-DEPLOYER-REFUND-1` | a `TRANSFER_OWNERSHIP` by the owner with 7 units attached succeeds and refunds all 7 at `outbox_index` 0 |
 
-`CV-DEPLOY-1` and `CV-DEPLOY-2` together are the single-chunk sizing case: the kind-2 record
-declaring `chunk_count == 1` and the kind-3 chunk that carries the whole module.
+Four index slots in the deploy block hold no vector, so `global_input_index` has intentional gaps in
+the deploy block.
 
-A kind-4 or kind-5 vector's pending record is staged by `l1_sender` under `input.code_hash`
-(kind 4) or `input.new_code_hash` (kind 5). Its `total_size` is the length of `module_wasm_hex`,
-its `chunk_count` is `ceil(total_size / MaxDeployChunkData)` and its metadata is
-`pending_metadata_hex`. Chunk `i` is the bytes of `module_wasm_hex` from `i ×
-MaxDeployChunkData` up to the next multiple of `MaxDeployChunkData` or the end. The top-level
-`code_hash` is `SHA3-256(module_wasm_hex)`. Only `CV-DEPLOY-HASH-1` and `CV-UPGRADE-HASH-1`
-stage bytes whose `code_hash` differs from the one their input names.
+A `WASM_DEPLOYER` vector's payload is its call: `source_data_hex` for a kind-8 input,
+`input.payload_hex` for a `CallL2`. The top-level `code_hash` is `SHA3-256(module_wasm_hex)`. Only
+`CV-DEPLOY-HASH-1` carries a payload that does not hash to its `payload_hash`. No vector stages
+chunks: Settlement assembles the payload and the runtime receives it whole.
 
-Two §11.3 assembly checks have no vector, because no input sequence Settlement accepts can fail
-them. A length mismatch cannot arise: §11.2 fixes every chunk's size, so the accepted chunks
-always total `total_size`. A `total_size` or `chunk_count` out of bounds cannot arise: §11.1
-rejects that start at its receive. zeno-executor still checks both
-(`TestApplyDeployFinalizeAssemblyVerification` and `TestApplyDeployFinalizeRecordBounds` in
-`../deploy_test.go`).
-
-`MaxCodeSize` has no rejection vector for the same reason: §11.1 rejects a start whose
-`total_size` exceeds it, so no finalize assembles a larger module. `MaxTotalLocals` has a vector
+`MaxCodeSize` has no rejection vector: Settlement rejects a chunked input whose `total_size` exceeds
+`max_chunked_payload` (256 KiB), and a `DEPLOY`'s payload carries at least 41 bytes of framing, so no
+module above `MaxCodeSize` arrives. `MaxTotalLocals` has a vector
 one above the cap and none at it: a module at the cap drives about 55 MB of allocation per
 engine compile (`../limits.go`), and the generator and the determinism matrix derive every
 deploy vector 13 times, compiling its module twice each time. No vector deploys a module

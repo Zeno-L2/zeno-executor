@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/big"
+	"sync"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -15,13 +18,48 @@ import (
 // AnchorSource reads each domain's recovery anchor from Settlement storage at the confirmed
 // height, which is the frontier minus the confirmation depth.
 type AnchorSource struct {
-	r     *Reader
-	depth uint64
+	r      *Reader
+	depth  uint64
+	prefix *finalizedPrefix // shared by copies of the source
 }
 
 // NewAnchorSource returns an anchor source over r.
 func NewAnchorSource(r *Reader, confirmationDepth uint64) AnchorSource {
-	return AnchorSource{r: r, depth: confirmationDepth}
+	return AnchorSource{r: r, depth: confirmationDepth, prefix: &finalizedPrefix{known: map[uint32]prefixMark{}}}
+}
+
+// finalizedPrefix remembers, per domain, how many leading batches a
+// Settled read found finalized and the height it read them at. Entries
+// are never deleted or rewritten and finality never reverts as the
+// height rises, so the count holds at that height and every later one.
+type finalizedPrefix struct {
+	mu    sync.Mutex
+	known map[uint32]prefixMark
+}
+
+type prefixMark struct{ height, count uint64 }
+
+// start returns the remembered count for domainID when it was read at
+// or below height, and 0 otherwise.
+func (p *finalizedPrefix) start(domainID uint32, height uint64) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m, ok := p.known[domainID]
+	if !ok || m.height > height {
+		return 0
+	}
+	return m.count
+}
+
+// record stores (height, count) for domainID when count is above the
+// remembered one.
+func (p *finalizedPrefix) record(domainID uint32, height, count uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if m, ok := p.known[domainID]; ok && m.count >= count {
+		return
+	}
+	p.known[domainID] = prefixMark{height: height, count: count}
 }
 
 // Settled is a domain's recovery anchor and Settlement's batch cursor, read in one view.
@@ -42,7 +80,13 @@ func (a AnchorSource) Settled(domainID uint32) (Settled, error) {
 	if err != nil {
 		return Settled{}, err
 	}
-	return settled(v, h, domainID)
+	start := a.prefix.start(domainID, h)
+	s, known, err := settled(v, h, domainID, start)
+	if err != nil {
+		return Settled{}, err
+	}
+	a.prefix.record(domainID, h, known)
+	return s, nil
 }
 
 // DomainAt is a domain's record read at the confirmed height.
@@ -341,40 +385,90 @@ func tip(v batchReader, height uint64, domainID uint32) (Tip, error) {
 	return t, nil
 }
 
-// settled walks the domain's batches in order from batch 0 and returns the last one finalized at
-// height, stopping at the first that is not, with the cursor's nextBatchId.
-func settled(v batchReader, height uint64, domainID uint32) (Settled, error) {
+// settled returns the last of the domain's batches finalized at height
+// such that every batch below it is finalized too, with the cursor's
+// nextBatchId and known, the number of leading batches finalized at
+// height. start is a count of leading batches the caller already knows
+// are finalized at height, 0 when it knows none.
+//
+// The walk runs forward from start and stops at the first batch not
+// finalized. When start is 0 and height is at least
+// WithdrawalDelayMax, it first finds a floor: walking down from
+// nextBatchId-1, the first entry with SubmittedAtHeight +
+// WithdrawalDelayMax <= height is finalized, and so is every batch
+// below it, because no withdrawal delay exceeds WithdrawalDelayMax and
+// acceptance heights never decrease in batchId order. So a walk reads
+// at most the batches accepted in the last WithdrawalDelayMax heights,
+// plus one, whatever nextBatchId is.
+func settled(v batchReader, height uint64, domainID uint32, start uint64) (s Settled, known uint64, err error) {
 	cur, err := v.InputSequenceCursor(domainID)
 	if err != nil {
-		return Settled{}, err
+		return Settled{}, 0, err
 	}
 	if cur.NextBatchId == 0 {
-		return Settled{}, nil
+		return Settled{}, 0, nil
+	}
+	if start > cur.NextBatchId {
+		start = 0
+	}
+
+	entry := func(b uint64) (*definition.BatchEntry, error) {
+		e, ok, err := v.BatchEntry(domainID, b)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, halted(height, "domain %d batch %d is below nextBatchId %d but has no entry", domainID, b, cur.NextBatchId)
+		}
+		return e, nil
 	}
 
 	var last *definition.BatchEntry
-	for b := uint64(0); b < cur.NextBatchId; b++ {
-		e, ok, err := v.BatchEntry(domainID, b)
+	if start > 0 {
+		e, err := entry(start - 1)
 		if err != nil {
-			return Settled{}, err
+			return Settled{}, 0, err
 		}
-		if !ok {
-			return Settled{}, halted(height, "domain %d batch %d is below nextBatchId %d but has no entry", domainID, b, cur.NextBatchId)
+		if e.IsFinalized(height) {
+			last = e
+		} else {
+			start = 0
+		}
+	}
+	if start == 0 && height >= constants.WithdrawalDelayMax {
+		for b := cur.NextBatchId; b > 0; b-- {
+			e, err := entry(b - 1)
+			if err != nil {
+				return Settled{}, 0, err
+			}
+			if e.SubmittedAtHeight <= height-constants.WithdrawalDelayMax {
+				start, last = b, e
+				break
+			}
+		}
+	}
+
+	known = start
+	for b := start; b < cur.NextBatchId; b++ {
+		e, err := entry(b)
+		if err != nil {
+			return Settled{}, 0, err
 		}
 		if !e.IsFinalized(height) {
 			break
 		}
 		last = e
+		known = b + 1
 	}
 
 	if last == nil {
-		return Settled{NextBatchID: cur.NextBatchId}, nil
+		return Settled{NextBatchID: cur.NextBatchId}, 0, nil
 	}
 	return Settled{
 		Anchor:      recovery.Anchor{PostStateRoot: last.PostStateRoot, LastInputSeq: last.LastInputSeq},
 		HaveAnchor:  true,
 		NextBatchID: cur.NextBatchId,
-	}, nil
+	}, known, nil
 }
 
 // acceptedEntry reads the cursor and the entry for batchID from one view.
@@ -421,7 +515,7 @@ func acceptedEntries(v batchReader, height uint64, domainID uint32, from uint64,
 }
 
 // EntryMatches returns nil when e equals c on the protocol version, the input range, the four
-// roots, the data-availability hash and mode, the asset flow summary and the proof data, else an
+// roots, the data-availability hash and mode, the asset flow summary, the fee total and the proof data, else an
 // error naming the first differing field. It ignores the fields Settlement assigns on
 // acceptance. The error is not wrapped in recovery.ErrHalted.
 func EntryMatches(e *definition.BatchEntry, c codec.BatchCommitment) error {
@@ -458,6 +552,13 @@ func EntryMatches(e *definition.BatchEntry, c codec.BatchCommitment) error {
 	}
 	if !bytes.Equal(e.AssetFlowSummary, flow) {
 		return errors.New("assetFlowSummary differs")
+	}
+	fee := e.FeeTotal
+	if fee == nil {
+		fee = new(big.Int)
+	}
+	if want := new(big.Int).SetBytes(c.FeeTotal[:]); fee.Cmp(want) != 0 {
+		return fmt.Errorf("feeTotal %s, want %s", fee, want)
 	}
 	if !bytes.Equal(e.ProofData, c.ProofData) {
 		return errors.New("proofData differs")

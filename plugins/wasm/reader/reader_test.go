@@ -20,7 +20,10 @@ import (
 )
 
 // fakeContext is a domain.ReadContext over inputs in ascending global
-// index order, a leaf map and a chunk map.
+// index order, a leaf map and a map of chunked payloads. Its index
+// reads follow the gateway's rules: only a successful call to
+// WASM_DEPLOYER whose payload decodes is a deploy, upgrade or ownership
+// transfer.
 type fakeContext struct {
 	inputs []domain.IndexedInput
 	leaves map[domain.Path][]byte
@@ -28,6 +31,10 @@ type fakeContext struct {
 	reads  []domain.Path
 	// ownerErr is returned by LastOwnerInput when set.
 	ownerErr error
+	// codeAt and ownerAt name the input FirstCodeInput and
+	// LastOwnerInput return for a key, in place of the index rules.
+	codeAt  map[types.Hash]uint64
+	ownerAt map[types.Hash]uint64
 }
 
 func newFake() *fakeContext {
@@ -65,9 +72,42 @@ func (f *fakeContext) InputsBySender(sender types.Address, before uint64, fn fun
 	return f.visit(func(in domain.IndexedInput) bool { return in.Sender == sender }, before, fn)
 }
 
+// deployerCall returns the call of a successful input to
+// WASM_DEPLOYER, from a CallL2's payload or a chunked payload.
+func (f *fakeContext) deployerCall(in domain.IndexedInput) (codec.DeployerCall, bool) {
+	if in.Receipt.Status != codec.StatusSuccess {
+		return codec.DeployerCall{}, false
+	}
+	dec, err := codec.DecodeInput(in.InputData, codec.Phase1RuntimeConfig)
+	if err != nil {
+		return codec.DeployerCall{}, false
+	}
+	var payload []byte
+	switch a := dec.Args.(type) {
+	case codec.CallL2Args:
+		if a.TargetContract != codec.WasmDeployer {
+			return codec.DeployerCall{}, false
+		}
+		payload = a.Payload
+	case codec.ChunkedInputFinalizeArgs:
+		if a.TargetContract != codec.WasmDeployer {
+			return codec.DeployerCall{}, false
+		}
+		var ok bool
+		if payload, ok = f.chunks[in.GlobalInputIndex]; !ok {
+			return codec.DeployerCall{}, false
+		}
+	default:
+		return codec.DeployerCall{}, false
+	}
+	call, err := codec.DecodeDeployerCall(payload)
+	return call, err == nil
+}
+
 func (f *fakeContext) Deploys(deployer types.Address, before uint64, fn func(domain.IndexedInput) (bool, error)) error {
 	return f.visit(func(in domain.IndexedInput) bool {
-		return in.Sender == deployer && in.InputData[0] == byte(codec.DeployFinalize) && in.Receipt.Status == codec.StatusSuccess
+		call, ok := f.deployerCall(in)
+		return ok && in.Sender == deployer && call.Op == codec.DeployerDeploy
 	}, before, fn)
 }
 
@@ -75,11 +115,14 @@ func (f *fakeContext) LastOwnerInput(contract types.Hash) (domain.IndexedInput, 
 	if f.ownerErr != nil {
 		return domain.IndexedInput{}, false, f.ownerErr
 	}
+	if g, ok := f.ownerAt[contract]; ok {
+		return f.inputs[g-1], true, nil
+	}
 	var out domain.IndexedInput
 	found := false
 	_ = f.visit(func(in domain.IndexedInput) bool {
-		k := in.InputData[0]
-		return (k == byte(codec.DeployFinalize) || k == byte(codec.TransferOwnership)) && in.Receipt.Status == codec.StatusSuccess && in.Receipt.ContractID == contract
+		call, ok := f.deployerCall(in)
+		return ok && (call.Op == codec.DeployerDeploy || call.Op == codec.DeployerTransferOwnership) && in.Receipt.ContractID == contract
 	}, math.MaxUint64, func(in domain.IndexedInput) (bool, error) {
 		out, found = in, true
 		return false, nil
@@ -88,23 +131,13 @@ func (f *fakeContext) LastOwnerInput(contract types.Hash) (domain.IndexedInput, 
 }
 
 func (f *fakeContext) FirstCodeInput(h types.Hash) (domain.IndexedInput, bool, error) {
+	if g, ok := f.codeAt[h]; ok {
+		return f.inputs[g-1], true, nil
+	}
 	for _, in := range f.inputs {
-		if in.Receipt.Status != codec.StatusSuccess {
-			continue
-		}
-		dec, err := codec.DecodeInput(in.InputData, codec.Phase1RuntimeConfig)
-		if err != nil {
-			continue
-		}
-		switch a := dec.Args.(type) {
-		case codec.DeployFinalizeArgs:
-			if a.CodeHash == h {
-				return in, true, nil
-			}
-		case codec.UpgradeArgs:
-			if a.NewCodeHash == h {
-				return in, true, nil
-			}
+		call, ok := f.deployerCall(in)
+		if ok && (call.Op == codec.DeployerDeploy || call.Op == codec.DeployerUpgrade) && types.NewHash(call.Bytecode) == h {
+			return in, true, nil
 		}
 	}
 	return domain.IndexedInput{}, false, nil
@@ -136,32 +169,37 @@ func (f *fakeContext) add(sender types.Address, args codec.InputArgs, status cod
 	return g
 }
 
-func (f *fakeContext) start(sender types.Address, code types.Hash, total uint64, count uint32, owner types.Address) uint64 {
-	meta := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyOwnerUpgradeable, Owner: owner}.Encode()
-	return f.add(sender, codec.DeployStartArgs{CodeHash: code, MetadataHash: h32(meta), TotalSize: total, ChunkCount: count, Metadata: meta}, codec.StatusSuccess, types.Hash{})
-}
-
-func (f *fakeContext) chunk(sender types.Address, code types.Hash, idx uint32, data []byte) uint64 {
-	g := f.add(sender, codec.DeployChunkArgs{CodeHash: code, ChunkIndex: idx, ChunkHash: h32(data)}, codec.StatusSuccess, types.Hash{})
-	f.chunks[g] = data
+// send appends an input to WASM_DEPLOYER that carries call, as a
+// chunked input or a CallL2, and returns its global index.
+func (f *fakeContext) send(sender types.Address, call codec.DeployerCall, chunked bool, status codec.Status, contract types.Hash) uint64 {
+	payload := call.Encode()
+	if !chunked {
+		return f.add(sender, codec.CallL2Args{TargetContract: codec.WasmDeployer, Payload: payload}, status, contract)
+	}
+	g := f.add(sender, codec.ChunkedInputFinalizeArgs{TargetContract: codec.WasmDeployer, PayloadHash: types.NewHash(payload), TotalSize: uint64(len(payload))}, status, contract)
+	f.chunks[g] = payload
 	return g
 }
 
-func (f *fakeContext) finalize(sender types.Address, code, contract types.Hash) uint64 {
-	return f.add(sender, codec.DeployFinalizeArgs{CodeHash: code}, codec.StatusSuccess, contract)
+// deploy appends a successful DEPLOY of bytecode whose metadata names
+// owner.
+func (f *fakeContext) deploy(sender, owner types.Address, bytecode []byte, contract types.Hash, chunked bool) uint64 {
+	meta := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyOwnerUpgradeable, Owner: owner}.Encode()
+	return f.send(sender, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: meta, Bytecode: bytecode}, chunked, codec.StatusSuccess, contract)
 }
 
-func (f *fakeContext) transfer(sender types.Address, contract types.Hash, to types.Address) uint64 {
-	return f.add(sender, codec.TransferOwnershipArgs{ContractID: contract, NewOwner: to}, codec.StatusSuccess, contract)
+// upgrade appends a successful UPGRADE of contract to bytecode.
+func (f *fakeContext) upgrade(sender types.Address, contract types.Hash, bytecode []byte, chunked bool) uint64 {
+	return f.send(sender, codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: contract, Bytecode: bytecode}, chunked, codec.StatusSuccess, contract)
+}
+
+// transfer appends a successful TRANSFER_OWNERSHIP of contract to to.
+func (f *fakeContext) transfer(sender types.Address, contract types.Hash, to types.Address, chunked bool) uint64 {
+	return f.send(sender, codec.DeployerCall{Op: codec.DeployerTransferOwnership, ContractID: contract, Metadata: to[:]}, chunked, codec.StatusSuccess, contract)
 }
 
 func (f *fakeContext) setLeaf(contract types.Hash, key, v []byte) {
 	f.leaves[keys.Derive(contract, key)] = v
-}
-
-func (f *fakeContext) setOwner(contract types.Hash, owner types.Address) {
-	c := keys.Caller(owner)
-	f.setLeaf(contract, keys.Owner, c[:])
 }
 
 func view(t *testing.T, name string) domain.View {
@@ -190,8 +228,6 @@ func TestDescribeInput(t *testing.T) {
 	src := types.Hash{0x51}
 	target := types.Hash{0xC0}
 	asset := codec.AssetID{31: 7}
-	meta := []byte{1, 2, 3}
-	owner := addr(9)
 	head := func(name string, kind int) string {
 		return fmt.Sprintf(`{"kind":%q,"inputKind":%d,"sourceAccountBlockHash":%q`, name, kind, src)
 	}
@@ -204,18 +240,10 @@ func TestDescribeInput(t *testing.T) {
 			head("CallL2", 0) + fmt.Sprintf(`,"targetContract":%q,"plasmaLimit":5000,"depositAsset":%q,"depositAmount":"5","payload":"abcd"}`, target, assetHex)},
 		{codec.DepositArgs{TargetContract: target, PlasmaLimit: 7, DepositAsset: asset, DepositAmount: codec.U256{30: 1}},
 			head("Deposit", 1) + fmt.Sprintf(`,"targetContract":%q,"plasmaLimit":7,"depositAsset":%q,"depositAmount":"256"}`, target, assetHex)},
-		{codec.DeployStartArgs{CodeHash: types.Hash{1}, MetadataHash: types.Hash{2}, TotalSize: 40000, ChunkCount: 3, Metadata: meta},
-			head("DeployContractStart", 2) + fmt.Sprintf(`,"codeHash":%q,"metadataHash":%q,"totalSize":40000,"chunkCount":3,"metadata":"010203"}`, types.Hash{1}, types.Hash{2})},
-		{codec.DeployChunkArgs{CodeHash: types.Hash{1}, ChunkIndex: 2, ChunkHash: types.Hash{3}},
-			head("DeployContractChunk", 3) + fmt.Sprintf(`,"codeHash":%q,"chunkIndex":2,"chunkHash":%q}`, types.Hash{1}, types.Hash{3})},
-		{codec.DeployFinalizeArgs{CodeHash: types.Hash{1}},
-			head("DeployContractFinalize", 4) + fmt.Sprintf(`,"codeHash":%q}`, types.Hash{1})},
-		{codec.UpgradeArgs{ContractID: types.Hash{4}, NewCodeHash: types.Hash{5}},
-			head("UpgradeContract", 5) + fmt.Sprintf(`,"contractId":%q,"newCodeHash":%q}`, types.Hash{4}, types.Hash{5})},
-		{codec.TransferOwnershipArgs{ContractID: types.Hash{4}, NewOwner: owner},
-			head("TransferContractOwnership", 6) + fmt.Sprintf(`,"contractId":%q,"newOwner":%q}`, types.Hash{4}, owner)},
 		{codec.BuyStorageArgs{ContractID: types.Hash{4}, Bytes: 1 << 40},
 			head("BuyStorage", 7) + fmt.Sprintf(`,"contractId":%q,"bytes":1099511627776}`, types.Hash{4})},
+		{codec.ChunkedInputFinalizeArgs{TargetContract: target, PlasmaLimit: 9, PayloadHash: types.Hash{6}, TotalSize: 4096},
+			head("ChunkedInputFinalize", 8) + fmt.Sprintf(`,"targetContract":%q,"plasmaLimit":9,"payloadHash":%q,"totalSize":4096}`, target, types.Hash{6})},
 	}
 	r := New("test")
 	for _, c := range cases {
@@ -235,9 +263,14 @@ func TestDescribeInput(t *testing.T) {
 			t.Errorf("kind %d:\n got %s\nwant %s", c.args.Kind(), enc, c.want)
 		}
 	}
-	bad := append([]byte{8}, src[:]...)
+	// Kind 6 has no description, whether the codec decodes it or not.
+	retired := append([]byte{6}, make([]byte, 84)...)
+	if _, err := r.DescribeInput(retired, codec.Phase1RuntimeConfig); err == nil {
+		t.Fatal("a kind 6 encoding was described")
+	}
+	bad := append([]byte{9}, src[:]...)
 	if _, err := r.DescribeInput(bad, codec.Phase1RuntimeConfig); !errors.Is(err, codec.ErrInvalidKind) {
-		t.Fatalf("kind 8: err = %v, want ErrInvalidKind", err)
+		t.Fatalf("kind 9: err = %v, want ErrInvalidKind", err)
 	}
 	if _, err := r.DescribeInput([]byte{0}, codec.Phase1RuntimeConfig); err == nil {
 		t.Fatal("a truncated input decoded")
@@ -354,41 +387,35 @@ func TestContractView(t *testing.T) {
 }
 
 func TestOwner(t *testing.T) {
-	code := types.Hash{0xAA}
+	bytecode := []byte("module")
 	d, o1, o2, n := addr(1), addr(2), addr(3), addr(4)
 	c1, c2 := types.Hash{0xC1}, types.Hash{0xC2}
 
+	t.Run("deploy metadata", func(t *testing.T) {
+		for _, chunked := range []bool{true, false} {
+			f := newFake()
+			f.deploy(d, o1, bytecode, c1, chunked)
+			got, err := ownerOf(f, c1, keys.Caller(o1))
+			if err != nil || got != o1 {
+				t.Fatalf("chunked %v: owner = %v, %v; want %v", chunked, got, err, o1)
+			}
+		}
+	})
 	t.Run("transfer is newest", func(t *testing.T) {
-		f := newFake()
-		f.start(d, code, 4, 1, o1)
-		f.chunk(d, code, 0, []byte("abcd"))
-		f.finalize(d, code, c1)
-		f.transfer(o1, c1, n)
-		f.setOwner(c1, n)
-		got, err := ownerOf(f, c1, keys.Caller(n))
-		if err != nil || got != n {
-			t.Fatalf("owner = %v, %v; want %v", got, err, n)
+		for _, chunked := range []bool{true, false} {
+			f := newFake()
+			f.deploy(d, o1, bytecode, c1, true)
+			f.transfer(o1, c1, n, chunked)
+			got, err := ownerOf(f, c1, keys.Caller(n))
+			if err != nil || got != n {
+				t.Fatalf("chunked %v: owner = %v, %v; want %v", chunked, got, err, n)
+			}
 		}
 	})
-	t.Run("two starts before one finalize", func(t *testing.T) {
+	t.Run("redeploy of one bytecode", func(t *testing.T) {
 		f := newFake()
-		f.start(d, code, 4, 1, o1)
-		f.start(d, code, 4, 1, o2)
-		f.chunk(d, code, 0, []byte("abcd"))
-		f.finalize(d, code, c1)
-		got, err := ownerOf(f, c1, keys.Caller(o2))
-		if err != nil || got != o2 {
-			t.Fatalf("owner = %v, %v; want %v", got, err, o2)
-		}
-	})
-	t.Run("redeploy of one code hash", func(t *testing.T) {
-		f := newFake()
-		f.start(d, code, 4, 1, o1)
-		f.chunk(d, code, 0, []byte("abcd"))
-		f.finalize(d, code, c1)
-		f.start(d, code, 4, 1, o2)
-		f.chunk(d, code, 0, []byte("abcd"))
-		f.finalize(d, code, c2)
+		f.deploy(d, o1, bytecode, c1, true)
+		f.deploy(d, o2, bytecode, c2, true)
 		if got, err := ownerOf(f, c1, keys.Caller(o1)); err != nil || got != o1 {
 			t.Fatalf("first contract: owner = %v, %v; want %v", got, err, o1)
 		}
@@ -398,8 +425,7 @@ func TestOwner(t *testing.T) {
 	})
 	t.Run("failed caller check", func(t *testing.T) {
 		f := newFake()
-		f.start(d, code, 4, 1, o1)
-		f.finalize(d, code, c1)
+		f.deploy(d, o1, bytecode, c1, true)
 		_, err := ownerOf(f, c1, keys.Caller(o2))
 		if err == nil || !strings.Contains(err.Error(), c1.String()) {
 			t.Fatalf("err = %v, want an error naming the contract", err)
@@ -408,10 +434,20 @@ func TestOwner(t *testing.T) {
 			t.Fatalf("err wraps a sentinel: %v", err)
 		}
 	})
-	t.Run("missing start", func(t *testing.T) {
+	t.Run("missing payload", func(t *testing.T) {
 		f := newFake()
-		f.finalize(d, code, c1)
-		if _, err := ownerOf(f, c1, keys.Caller(o1)); err == nil || !strings.Contains(err.Error(), "no DeployContractStart") {
+		g := f.deploy(d, o1, bytecode, c1, true)
+		delete(f.chunks, g)
+		f.ownerAt = map[types.Hash]uint64{c1: g}
+		if _, err := ownerOf(f, c1, keys.Caller(o1)); err == nil || !strings.Contains(err.Error(), c1.String()) {
+			t.Fatalf("err = %v, want an error naming the contract", err)
+		}
+	})
+	t.Run("an upgrade is not an owner input", func(t *testing.T) {
+		f := newFake()
+		f.deploy(d, o1, bytecode, c1, true)
+		f.ownerAt = map[types.Hash]uint64{c1: f.upgrade(o1, c1, []byte("module-two"), true)}
+		if _, err := ownerOf(f, c1, keys.Caller(o1)); err == nil || !strings.Contains(err.Error(), "is an upgrade") {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -423,8 +459,7 @@ func TestOwner(t *testing.T) {
 	})
 	t.Run("undecodable metadata", func(t *testing.T) {
 		f := newFake()
-		f.add(d, codec.DeployStartArgs{CodeHash: code, TotalSize: 4, ChunkCount: 1, Metadata: []byte{9}}, codec.StatusSuccess, types.Hash{})
-		f.finalize(d, code, c1)
+		f.send(d, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: []byte{9}, Bytecode: bytecode}, true, codec.StatusSuccess, c1)
 		if _, err := ownerOf(f, c1, keys.Caller(o1)); err == nil {
 			t.Fatal("undecodable metadata gave an owner")
 		}
@@ -459,133 +494,65 @@ func moduleOf(t *testing.T, f *fakeContext, h types.Hash) ([]byte, error) {
 }
 
 func TestModuleView(t *testing.T) {
-	d, u := addr(1), addr(2)
-	parts := [][]byte{[]byte("alpha-"), []byte("beta-"), []byte("gamma")}
+	d := addr(1)
 	full := []byte("alpha-beta-gamma")
-	code := h32(full)
+	code := types.NewHash(full)
+	c1 := types.Hash{0xC1}
 
-	stage := func(f *fakeContext, sender types.Address, order ...int) {
-		f.start(sender, code, uint64(len(full)), 3, sender)
-		for _, i := range order {
-			f.chunk(sender, code, uint32(i), parts[i])
-		}
-	}
-
-	t.Run("out of order", func(t *testing.T) {
+	t.Run("deploy", func(t *testing.T) {
 		f := newFake()
-		stage(f, d, 2, 0, 1)
-		f.finalize(d, code, types.Hash{0xC1})
+		f.deploy(d, d, full, c1, true)
 		got, err := moduleOf(t, f, code)
 		if err != nil || string(got) != string(full) {
 			t.Fatalf("module = %q, %v", got, err)
 		}
 	})
-	t.Run("re-sent index takes the newest", func(t *testing.T) {
+	t.Run("upgrade", func(t *testing.T) {
 		f := newFake()
-		f.start(d, code, uint64(len(full)), 3, d)
-		f.chunk(d, code, 0, parts[0])
-		f.chunk(d, code, 1, []byte("WRONG"))
-		f.chunk(d, code, 1, parts[1])
-		f.chunk(d, code, 2, parts[2])
-		f.finalize(d, code, types.Hash{0xC1})
+		f.deploy(d, d, []byte("first"), c1, true)
+		f.upgrade(d, c1, full, true)
 		got, err := moduleOf(t, f, code)
 		if err != nil || string(got) != string(full) {
 			t.Fatalf("module = %q, %v", got, err)
 		}
 	})
-	t.Run("chunk before the newest start is ignored", func(t *testing.T) {
+	t.Run("the older of two deploys", func(t *testing.T) {
 		f := newFake()
-		f.chunk(d, code, 1, parts[1])
-		f.start(d, code, uint64(len(full)), 3, d)
-		f.chunk(d, code, 0, parts[0])
-		f.chunk(d, code, 2, parts[2])
-		f.finalize(d, code, types.Hash{0xC1})
-		if _, err := moduleOf(t, f, code); err == nil || !strings.Contains(err.Error(), "chunk 1") {
-			t.Fatalf("err = %v, want chunk 1 missing", err)
-		}
-	})
-	t.Run("interleaved staging from one sender", func(t *testing.T) {
-		fullB := []byte("bravo-one-bravo-two")
-		codeB := h32(fullB)
-		f := newFake()
-		f.start(d, code, uint64(len(full)), 3, d)
-		f.start(d, codeB, uint64(len(fullB)), 2, d)
-		f.chunk(d, code, 0, parts[0])
-		f.chunk(d, codeB, 0, fullB[:10])
-		f.chunk(d, code, 1, parts[1])
-		f.chunk(d, codeB, 1, fullB[10:])
-		f.chunk(d, code, 2, parts[2])
-		f.finalize(d, code, types.Hash{0xC1})
-		f.finalize(d, codeB, types.Hash{0xC2})
-		if got, err := moduleOf(t, f, code); err != nil || string(got) != string(full) {
-			t.Fatalf("module A = %q, %v", got, err)
-		}
-		if got, err := moduleOf(t, f, codeB); err != nil || string(got) != string(fullB) {
-			t.Fatalf("module B = %q, %v", got, err)
-		}
-	})
-	t.Run("chunk at chunk_count is ignored", func(t *testing.T) {
-		f := newFake()
-		stage(f, d, 0, 1, 2)
-		f.chunk(d, code, 3, []byte("extra"))
-		f.finalize(d, code, types.Hash{0xC1})
+		f.deploy(d, d, full, c1, true)
+		f.deploy(addr(2), addr(2), full, types.Hash{0xC2}, true)
 		if got, err := moduleOf(t, f, code); err != nil || string(got) != string(full) {
 			t.Fatalf("module = %q, %v", got, err)
 		}
-	})
-	t.Run("an upgrader's chunks", func(t *testing.T) {
-		f := newFake()
-		stage(f, u, 0, 1, 2)
-		f.add(u, codec.UpgradeArgs{ContractID: types.Hash{0xC1}, NewCodeHash: code}, codec.StatusSuccess, types.Hash{0xC1})
-		if got, err := moduleOf(t, f, code); err != nil || string(got) != string(full) {
-			t.Fatalf("module = %q, %v", got, err)
+		if first, _, _ := f.FirstCodeInput(code); first.GlobalInputIndex != 1 {
+			t.Fatalf("first code input = %d, want 1", first.GlobalInputIndex)
 		}
 	})
-	t.Run("a failed finalize is not a deploy", func(t *testing.T) {
+	t.Run("a failed deploy is not a deploy", func(t *testing.T) {
 		f := newFake()
-		stage(f, d, 0, 1, 2)
-		f.add(d, codec.DeployFinalizeArgs{CodeHash: code}, codec.StatusValidationFailed, types.Hash{0xC1})
+		f.send(d, codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: []byte{}, Bytecode: full}, true, codec.StatusValidationFailed, c1)
 		if _, err := moduleOf(t, f, code); !errors.Is(err, domain.ErrNotFound) {
 			t.Fatalf("err = %v, want ErrNotFound", err)
 		}
 	})
 	t.Run("failures", func(t *testing.T) {
 		missing := newFake()
-		stage(missing, d, 0, 2)
-		missing.finalize(d, code, types.Hash{0xC1})
+		missing.codeAt = map[types.Hash]uint64{code: missing.deploy(d, d, full, c1, true)}
+		delete(missing.chunks, 1)
+
+		notCall := newFake()
+		g := notCall.deploy(d, d, full, c1, true)
+		notCall.chunks[g] = []byte{0xFF}
+		notCall.codeAt = map[types.Hash]uint64{code: g}
+
+		transfer := newFake()
+		transfer.codeAt = map[types.Hash]uint64{code: transfer.transfer(d, c1, d, true)}
 
 		mismatch := newFake()
-		mismatch.start(d, code, uint64(len(full)), 3, d)
-		mismatch.chunk(d, code, 0, parts[0])
-		mismatch.chunk(d, code, 1, parts[1])
-		mismatch.chunk(d, code, 2, []byte("GAMMA"))
-		mismatch.finalize(d, code, types.Hash{0xC1})
+		mismatch.codeAt = map[types.Hash]uint64{code: mismatch.deploy(d, d, []byte("other"), c1, true)}
 
-		long := newFake()
-		long.start(d, code, 3, 3, d)
-		for i := range parts {
-			long.chunk(d, code, uint32(i), parts[i])
-		}
-		long.finalize(d, code, types.Hash{0xC1})
-
-		count := newFake()
-		count.start(d, code, 100, maxChunkCount+1, d)
-		count.finalize(d, code, types.Hash{0xC1})
-
-		zero := newFake()
-		zero.start(d, code, 100, 0, d)
-		zero.finalize(d, code, types.Hash{0xC1})
-
-		size := newFake()
-		size.start(d, code, maxCodeSize+1, 3, d)
-		size.finalize(d, code, types.Hash{0xC1})
-
-		nostart := newFake()
-		nostart.finalize(d, code, types.Hash{0xC1})
-
-		for name, f := range map[string]*fakeContext{"missing index": missing, "hash mismatch": mismatch, "longer than total_size": long, "chunk_count too high": count, "chunk_count zero": zero, "total_size too high": size, "no start": nostart} {
+		for name, f := range map[string]*fakeContext{"missing payload": missing, "not a deployer call": notCall, "transfer": transfer, "hash mismatch": mismatch} {
 			_, err := moduleOf(t, f, code)
-			if err == nil || !strings.Contains(err.Error(), code.String()) && name != "no start" {
+			if err == nil || !strings.Contains(err.Error(), code.String()) && name != "missing payload" {
 				t.Errorf("%s: err = %v, want an error naming the code hash", name, err)
 			}
 			if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrInvalidParams) {
@@ -628,9 +595,9 @@ func TestContractsByDeployer(t *testing.T) {
 	f := newFake()
 	var gs []uint64
 	for i := 0; i < 101; i++ {
-		gs = append(gs, f.finalize(d, types.Hash{byte(i)}, types.Hash{0xC0, byte(i)}))
+		gs = append(gs, f.deploy(d, d, []byte{byte(i)}, types.Hash{0xC0, byte(i)}, true))
 	}
-	f.finalize(addr(2), types.Hash{0xFF}, types.Hash{0xCF})
+	f.deploy(addr(2), addr(2), []byte{0xFF}, types.Hash{0xCF}, true)
 	read := func(args map[string]any) (deployerJSON, error) {
 		res, err := view(t, "contractsByDeployer").Read(f, args)
 		if err != nil {
@@ -673,12 +640,9 @@ func TestContractsByDeployer(t *testing.T) {
 func TestCode(t *testing.T) {
 	d := addr(1)
 	full := []byte("alpha-beta-gamma")
-	code := h32(full)
+	code := types.NewHash(full)
 	f := newFake()
-	f.start(d, code, uint64(len(full)), 2, d)
-	f.chunk(d, code, 0, full[:6])
-	f.chunk(d, code, 1, full[6:])
-	f.finalize(d, code, types.Hash{0xC1})
+	f.deploy(d, d, full, types.Hash{0xC1}, true)
 
 	var src domain.CodeSource = New("testnet")
 	got, err := src.Code(f, code)
@@ -691,5 +655,37 @@ func TestCode(t *testing.T) {
 	}
 	if _, err := src.Code(f, types.Hash{0xFF}); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("unknown hash: err = %v, want ErrNotFound", err)
+	}
+}
+
+// TestDeployerCallTarget checks that a payload that decodes as a
+// DeployerCall is read only from an input addressed to WASM_DEPLOYER.
+func TestDeployerCallTarget(t *testing.T) {
+	d := addr(1)
+	bytecode := []byte("module")
+	code := types.NewHash(bytecode)
+	c1, other := types.Hash{0xC1}, types.Hash{0xC0}
+	meta := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyOwnerUpgradeable, Owner: d}.Encode()
+	payload := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: meta, Bytecode: bytecode}.Encode()
+
+	for _, chunked := range []bool{true, false} {
+		f := newFake()
+		var g uint64
+		if chunked {
+			g = f.add(d, codec.ChunkedInputFinalizeArgs{TargetContract: other, PayloadHash: types.NewHash(payload), TotalSize: uint64(len(payload))}, codec.StatusSuccess, c1)
+			f.chunks[g] = payload
+		} else {
+			g = f.add(d, codec.CallL2Args{TargetContract: other, Payload: payload}, codec.StatusSuccess, c1)
+		}
+		f.codeAt = map[types.Hash]uint64{code: g}
+		f.ownerAt = map[types.Hash]uint64{c1: g}
+
+		_, err := moduleOf(t, f, code)
+		if err == nil || errors.Is(err, domain.ErrNotFound) || !strings.Contains(err.Error(), "is not a call to WASM_DEPLOYER") {
+			t.Fatalf("chunked %v: module err = %v, want an internal error", chunked, err)
+		}
+		if _, err := ownerOf(f, c1, keys.Caller(d)); err == nil || !strings.Contains(err.Error(), "is not a call to WASM_DEPLOYER") {
+			t.Fatalf("chunked %v: owner err = %v", chunked, err)
+		}
 	}
 }

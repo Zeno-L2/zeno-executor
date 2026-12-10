@@ -2180,8 +2180,8 @@ func capsOf(capValue uint64, assets ...codec.AssetID) capTable {
 	return out
 }
 
-// unsupportedVector returns EXEC-UNSUP-1's vectorSpec: input_kind 8 is
-// outside the implemented set {0..7}, so DecodeInput returns
+// unsupportedVector returns EXEC-UNSUP-1's vectorSpec: input_kind 9 is
+// outside the implemented set {0..8}, so DecodeInput returns
 // Input{Unsupported: true} and Apply commits UNSUPPORTED_OPERATION.
 func unsupportedVector() vectorSpec {
 	return vectorSpec{

@@ -48,7 +48,7 @@ type fixtureInput struct {
 	// args is the input's kind-specific tail; nil keeps a CallL2 to
 	// {0xC0}.
 	args codec.InputArgs
-	// chunk is the input's source data, a deploy chunk's bytes.
+	// chunk is the input's source data, a chunked call's payload.
 	chunk []byte
 }
 
@@ -836,23 +836,55 @@ func synthInput(t *testing.T, g uint64, sendHash types.Hash, kind byte, status c
 	}
 }
 
+// deployerInput returns the chunked WASM_DEPLOYER input args that carry
+// call, and call's payload.
+func deployerInput(call codec.DeployerCall) (codec.InputArgs, []byte) {
+	payload := call.Encode()
+	return codec.ChunkedInputFinalizeArgs{
+		TargetContract: codec.WasmDeployer,
+		PayloadHash:    types.NewHash(payload),
+		TotalSize:      uint64(len(payload)),
+	}, payload
+}
+
+// immutableMetadata is the encoding of an immutable contract's
+// metadata.
+func immutableMetadata() []byte {
+	return codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
+}
+
+// synthDeploy is a successful synthetic kind-8 input g to WASM_DEPLOYER
+// that deploys an immutable contract, with send hash sendHash.
+func synthDeploy(t *testing.T, g uint64, sendHash types.Hash, contract types.Hash) batchInput {
+	t.Helper()
+	in := synthInput(t, g, sendHash, 8, codec.StatusSuccess, contract, nil)
+	args, payload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata(), Bytecode: []byte("module")})
+	data, err := codec.Input{SourceAccountBlockHash: sendHash, Args: args}.Encode(codec.Phase1RuntimeConfig)
+	if err != nil {
+		t.Fatalf("encode deployer input: %v", err)
+	}
+	in.inputData, in.chunk = data, payload
+	return in
+}
+
 // historyC is two batches of contract activity: a deploy, calls and
 // an upgrade. No input writes state.
 func historyC() [][]fixtureInput {
 	x, y := types.Hash{0xD1}, types.Hash{0xD2}
-	h, h2 := types.Hash{0xE1}, types.Hash{0xE3}
 	call := func(c types.Hash) codec.InputArgs {
 		return codec.CallL2Args{TargetContract: c, DepositAsset: fixtureAsset, DepositAmount: fixtureDeposit}
 	}
+	deployArgs, deployPayload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata(), Bytecode: []byte("module-one")})
+	upgradeArgs, upgradePayload := deployerInput(codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: x, Bytecode: []byte("module-two")})
 	return [][]fixtureInput{
 		{
 			{index: 1, args: call(x), effects: domain.Effects{Status: codec.StatusValidationFailed, ContractID: x}},
-			{index: 2, args: codec.DeployFinalizeArgs{CodeHash: h}, effects: domain.Effects{Status: codec.StatusSuccess, ContractID: x, CodeHash: types.Hash{0xE2}}},
+			{index: 2, args: deployArgs, chunk: deployPayload, effects: domain.Effects{Status: codec.StatusSuccess, ContractID: x, CodeHash: types.Hash{0xE2}}},
 			{index: 3, args: call(x), effects: domain.Effects{Status: codec.StatusRevert, ContractID: x, ReturnData: []byte("r"), AbortCode: 1}},
 		},
 		{
 			{index: 4, args: call(y), effects: domain.Effects{Status: codec.StatusSuccess, ContractID: y}},
-			{index: 5, args: codec.UpgradeArgs{ContractID: x, NewCodeHash: h2}, effects: domain.Effects{Status: codec.StatusSuccess, ContractID: x, CodeHash: types.Hash{0xE4}}},
+			{index: 5, args: upgradeArgs, chunk: upgradePayload, effects: domain.Effects{Status: codec.StatusSuccess, ContractID: x, CodeHash: types.Hash{0xE4}}},
 		},
 	}
 }

@@ -1,12 +1,10 @@
 package reader
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
 
-	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -17,13 +15,6 @@ import (
 // maxDeploysPage is the most contracts one contractsByDeployer page
 // holds.
 const maxDeploysPage = 100
-
-// maxChunkCount and maxCodeSize bound a staged deployment's chunk_count
-// and total_size, at the WASM runtime's values.
-const (
-	maxChunkCount = 18
-	maxCodeSize   = 256 << 10
-)
 
 // Views returns the views the domain serves, in order.
 func (r *Reader) Views() []domain.View {
@@ -231,38 +222,17 @@ func moduleView(rc domain.ReadContext, args map[string]any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: module %s", domain.ErrNotFound, h)
 	}
-	start, chunks, err := stagedDeploy(rc, first, h)
+	call, err := deployerCallOf(rc, first)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("module %s: %w", h, err)
 	}
-	if start.ChunkCount < 1 || start.ChunkCount > maxChunkCount {
-		return nil, fmt.Errorf("module %s: chunk_count %d is outside 1 to %d", h, start.ChunkCount, maxChunkCount)
+	if call.Op != codec.DeployerDeploy && call.Op != codec.DeployerUpgrade {
+		return nil, fmt.Errorf("module %s: input %d is not a deploy or upgrade", h, first.GlobalInputIndex)
 	}
-	if start.TotalSize < 1 || start.TotalSize > maxCodeSize {
-		return nil, fmt.Errorf("module %s: total_size %d is outside 1 to %d", h, start.TotalSize, maxCodeSize)
+	if types.NewHash(call.Bytecode) != h {
+		return nil, fmt.Errorf("module %s: the bytecode of input %d does not hash to the code hash", h, first.GlobalInputIndex)
 	}
-	module := make([]byte, 0, start.TotalSize)
-	for i := uint32(0); i < start.ChunkCount; i++ {
-		g, ok := chunks[i]
-		if !ok {
-			return nil, fmt.Errorf("module %s: chunk %d of %d is missing", h, i, start.ChunkCount)
-		}
-		data, err := rc.ChunkData(g)
-		if err != nil {
-			return nil, err
-		}
-		if uint64(len(module)+len(data)) > start.TotalSize {
-			return nil, fmt.Errorf("module %s: the chunks are longer than total_size %d", h, start.TotalSize)
-		}
-		module = append(module, data...)
-	}
-	if uint64(len(module)) != start.TotalSize {
-		return nil, fmt.Errorf("module %s: the chunks hold %d bytes, not total_size %d", h, len(module), start.TotalSize)
-	}
-	if !bytes.Equal(crypto.Hash(module), h[:]) {
-		return nil, fmt.Errorf("module %s: the chunks do not hash to the code hash", h)
-	}
-	return moduleJSON{h, module}, nil
+	return moduleJSON{h, call.Bytecode}, nil
 }
 
 // Code returns the as-deployed module whose hash is sourceCodeHash at
@@ -275,79 +245,68 @@ func (r *Reader) Code(rc domain.ReadContext, sourceCodeHash types.Hash) ([]byte,
 	return res.(moduleJSON).Module, nil
 }
 
-// stagedDeploy scans in.Sender's inputs below in, newest first, to the
-// newest DeployContractStart for codeHash. chunks maps each chunk index
-// below start.ChunkCount to the global index of the newest
-// DeployContractChunk for codeHash above that start.
-func stagedDeploy(rc domain.ReadContext, in domain.IndexedInput, codeHash types.Hash) (start codec.DeployStartArgs, chunks map[uint32]uint64, err error) {
-	chunks = make(map[uint32]uint64)
-	found := false
-	err = rc.InputsBySender(in.Sender, in.GlobalInputIndex, func(x domain.IndexedInput) (bool, error) {
-		dec, err := codec.DecodeInput(x.InputData, rc.RuntimeConfig())
-		if err != nil {
-			return true, nil
-		}
-		switch a := dec.Args.(type) {
-		case codec.DeployChunkArgs:
-			if _, seen := chunks[a.ChunkIndex]; a.CodeHash == codeHash && !seen {
-				chunks[a.ChunkIndex] = x.GlobalInputIndex
-			}
-		case codec.DeployStartArgs:
-			if a.CodeHash == codeHash {
-				start, found = a, true
-				return false, nil
-			}
-		}
-		return true, nil
-	})
-	if err != nil {
-		return start, nil, err
-	}
-	if !found {
-		return start, nil, fmt.Errorf("no DeployContractStart for code hash %s below input %d of sender %s", codeHash, in.GlobalInputIndex, in.Sender)
-	}
-	for i := range chunks {
-		if i >= start.ChunkCount {
-			delete(chunks, i)
-		}
-	}
-	return start, chunks, nil
-}
-
 // ownerOf returns the owner address of contract, checked against the
 // owner leaf's caller hash ownerCaller. The address comes from the
-// newest finalize or ownership transfer of the contract.
+// newest WASM_DEPLOYER deploy or ownership transfer of the contract.
 func ownerOf(rc domain.ReadContext, contract, ownerCaller types.Hash) (types.Address, error) {
 	in, ok, err := rc.LastOwnerInput(contract)
 	if err != nil {
 		return types.Address{}, fmt.Errorf("owner of contract %s: %w", contract, err)
 	}
 	if !ok {
-		return types.Address{}, fmt.Errorf("owner of contract %s: no finalize or ownership transfer is indexed", contract)
+		return types.Address{}, fmt.Errorf("owner of contract %s: no deploy or ownership transfer is indexed", contract)
 	}
-	dec, err := codec.DecodeInput(in.InputData, rc.RuntimeConfig())
+	call, err := deployerCallOf(rc, in)
 	if err != nil {
-		return types.Address{}, fmt.Errorf("owner of contract %s: input %d: %w", contract, in.GlobalInputIndex, err)
+		return types.Address{}, fmt.Errorf("owner of contract %s: %w", contract, err)
 	}
 	var owner types.Address
-	switch a := dec.Args.(type) {
-	case codec.TransferOwnershipArgs:
-		owner = a.NewOwner
-	case codec.DeployFinalizeArgs:
-		start, _, err := stagedDeploy(rc, in, a.CodeHash)
-		if err != nil {
-			return types.Address{}, fmt.Errorf("owner of contract %s: %w", contract, err)
-		}
-		meta, err := codec.DecodeContractMetadata(start.Metadata)
+	switch call.Op {
+	case codec.DeployerDeploy:
+		meta, err := codec.DecodeContractMetadata(call.Metadata)
 		if err != nil {
 			return types.Address{}, fmt.Errorf("owner of contract %s: %w", contract, err)
 		}
 		owner = meta.Owner
+	case codec.DeployerTransferOwnership:
+		copy(owner[:], call.Metadata)
 	default:
-		return types.Address{}, fmt.Errorf("owner of contract %s: input %d is of kind %d", contract, in.GlobalInputIndex, dec.Args.Kind())
+		return types.Address{}, fmt.Errorf("owner of contract %s: input %d is an upgrade", contract, in.GlobalInputIndex)
 	}
 	if keys.Caller(owner) != ownerCaller {
 		return types.Address{}, fmt.Errorf("owner of contract %s: the derived owner does not match the owner leaf", contract)
 	}
 	return owner, nil
+}
+
+// deployerCallOf returns the WASM_DEPLOYER call that in carries: a
+// CallL2's payload, or a chunked call's payload from the index.
+func deployerCallOf(rc domain.ReadContext, in domain.IndexedInput) (codec.DeployerCall, error) {
+	dec, err := codec.DecodeInput(in.InputData, rc.RuntimeConfig())
+	if err != nil {
+		return codec.DeployerCall{}, fmt.Errorf("input %d: %w", in.GlobalInputIndex, err)
+	}
+	var payload []byte
+	switch a := dec.Args.(type) {
+	case codec.CallL2Args:
+		if a.TargetContract != codec.WasmDeployer {
+			return codec.DeployerCall{}, fmt.Errorf("input %d is not a call to WASM_DEPLOYER", in.GlobalInputIndex)
+		}
+		payload = a.Payload
+	case codec.ChunkedInputFinalizeArgs:
+		if a.TargetContract != codec.WasmDeployer {
+			return codec.DeployerCall{}, fmt.Errorf("input %d is not a call to WASM_DEPLOYER", in.GlobalInputIndex)
+		}
+		payload, err = rc.ChunkData(in.GlobalInputIndex)
+		if err != nil {
+			return codec.DeployerCall{}, err
+		}
+	default:
+		return codec.DeployerCall{}, fmt.Errorf("input %d is not a call to WASM_DEPLOYER", in.GlobalInputIndex)
+	}
+	call, err := codec.DecodeDeployerCall(payload)
+	if err != nil {
+		return codec.DeployerCall{}, fmt.Errorf("input %d: %w", in.GlobalInputIndex, err)
+	}
+	return call, nil
 }

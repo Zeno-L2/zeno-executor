@@ -2,10 +2,13 @@ package codec
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 )
 
 func sampleInputs() []Input {
@@ -27,43 +30,6 @@ func sampleInputs() []Input {
 				PlasmaLimit:    2000,
 				DepositAsset:   AssetIDFromZTS(types.QsrTokenStandard),
 				DepositAmount:  U256{31: 6},
-			},
-		},
-		{
-			SourceAccountBlockHash: fillHash(0x05),
-			Args: DeployStartArgs{
-				CodeHash:     fillHash(0x06),
-				MetadataHash: fillHash(0x07),
-				TotalSize:    4096,
-				ChunkCount:   3,
-			},
-		},
-		{
-			SourceAccountBlockHash: fillHash(0x08),
-			Args: DeployChunkArgs{
-				CodeHash:   fillHash(0x09),
-				ChunkIndex: 1,
-				ChunkHash:  fillHash(0x0A),
-			},
-		},
-		{
-			SourceAccountBlockHash: fillHash(0x0B),
-			Args: DeployFinalizeArgs{
-				CodeHash: fillHash(0x0C),
-			},
-		},
-		{
-			SourceAccountBlockHash: fillHash(0x0D),
-			Args: UpgradeArgs{
-				ContractID:  fillHash(0x0E),
-				NewCodeHash: fillHash(0x0F),
-			},
-		},
-		{
-			SourceAccountBlockHash: fillHash(0x10),
-			Args: TransferOwnershipArgs{
-				ContractID: fillHash(0x11),
-				NewOwner:   fillAddress(0x12),
 			},
 		},
 		{
@@ -113,16 +79,6 @@ func argsTypeName(a InputArgs) string {
 		return "CallL2"
 	case DepositArgs:
 		return "Deposit"
-	case DeployStartArgs:
-		return "DeployStart"
-	case DeployChunkArgs:
-		return "DeployChunk"
-	case DeployFinalizeArgs:
-		return "DeployFinalize"
-	case UpgradeArgs:
-		return "Upgrade"
-	case TransferOwnershipArgs:
-		return "TransferOwnership"
 	case BuyStorageArgs:
 		return "BuyStorage"
 	default:
@@ -131,10 +87,29 @@ func argsTypeName(a InputArgs) string {
 }
 
 func TestInputUnknownKind(t *testing.T) {
-	b := []byte{0x08} // kind 8 is out of the 0..7 range
+	b := []byte{0x09} // kind 9 is outside the defined kinds
 	b = append(b, make([]byte, 32)...)
 	if _, err := DecodeInput(b, Phase1RuntimeConfig); !errors.Is(err, ErrInvalidKind) {
 		t.Fatalf("got %v, want ErrInvalidKind", err)
+	}
+}
+
+func TestInputRetiredKinds(t *testing.T) {
+	for kind := byte(2); kind <= 6; kind++ {
+		prefix := append([]byte{kind}, make([]byte, 32)...)
+		longer := append(append([]byte{}, prefix...), make([]byte, 32)...)
+		for _, payload := range [][]byte{prefix, longer} {
+			if _, err := DecodeInput(payload, Phase1RuntimeConfig); !errors.Is(err, ErrInvalidKind) {
+				t.Fatalf("kind %d, %d bytes: got %v, want ErrInvalidKind", kind, len(payload), err)
+			}
+			got, err := CanonicalInput(payload, Phase1RuntimeConfig)
+			if err != nil {
+				t.Fatalf("kind %d, %d bytes: CanonicalInput: %v", kind, len(payload), err)
+			}
+			if !bytes.Equal(got, prefix) {
+				t.Errorf("kind %d, %d bytes: CanonicalInput %x, want the 33-byte prefix %x", kind, len(payload), got, prefix)
+			}
+		}
 	}
 }
 
@@ -162,9 +137,14 @@ func TestInputBuyStorageZeroBytes(t *testing.T) {
 }
 
 func TestInputTruncatedTail(t *testing.T) {
-	// DeployFinalizeArgs' tail is a single fixed-width hash, so truncating its last byte
-	// hits the fixed-width check (ErrTruncated) rather than a length-prefix overflow check.
-	in := sampleInputs()[4]
+	// BuyStorageArgs' tail is fixed-width, so truncating its last byte hits the
+	// fixed-width check (ErrTruncated) rather than a length-prefix overflow check.
+	var in Input
+	for _, c := range sampleInputs() {
+		if _, ok := c.Args.(BuyStorageArgs); ok {
+			in = c
+		}
+	}
 	b, err := in.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
@@ -242,4 +222,93 @@ func refMerkleRoot(elements [][]byte) types.Hash {
 		level = next
 	}
 	return level[0]
+}
+
+func TestChunkedInputFinalizeMatchesSettlement(t *testing.T) {
+	rows := []struct {
+		name   string
+		cfg    RuntimeConfig
+		src    types.Hash
+		args   ChunkedInputFinalizeArgs
+		wanted string
+	}{
+		{
+			name: "fixed",
+			cfg:  Phase1RuntimeConfig,
+			src:  fillHash(0x24),
+			args: ChunkedInputFinalizeArgs{TargetContract: fillHash(0x25), PlasmaLimit: 100, PayloadHash: fillHash(0x26), TotalSize: 4096},
+			wanted: "08" + hex.EncodeToString(bytes.Repeat([]byte{0x24}, 32)) +
+				hex.EncodeToString(bytes.Repeat([]byte{0x25}, 32)) + "0000000000000064" +
+				hex.EncodeToString(bytes.Repeat([]byte{0x26}, 32)) + "0000000000001000",
+		},
+		{
+			name: "maximum",
+			cfg:  func() RuntimeConfig { c := Phase1RuntimeConfig; c.MaxChunkedPayload = math.MaxUint32; return c }(),
+			src:  fillHash(0xFF),
+			args: ChunkedInputFinalizeArgs{TargetContract: fillHash(0xFF), PlasmaLimit: math.MaxUint64, PayloadHash: fillHash(0xFF), TotalSize: math.MaxUint32},
+		},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			got, err := Input{SourceAccountBlockHash: row.src, Args: row.args}.Encode(row.cfg)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			if len(got) != 113 {
+				t.Fatalf("len = %d, want 113", len(got))
+			}
+			if row.wanted != "" && hex.EncodeToString(got) != row.wanted {
+				t.Fatalf("encoding = %x, want %s", got, row.wanted)
+			}
+			rec := &definition.ChunkedInputRecord{
+				ChunkedInputRecordKey: definition.ChunkedInputRecordKey{PayloadHash: row.args.PayloadHash},
+				TargetContract:        row.args.TargetContract,
+				PlasmaLimit:           row.args.PlasmaLimit,
+				TotalSize:             row.args.TotalSize,
+			}
+			if want := rec.InputEncoding(row.src); !bytes.Equal(got, want) {
+				t.Fatalf("encoding = %x, go-zenon InputEncoding = %x", got, want)
+			}
+			in, err := DecodeInput(got, row.cfg)
+			if err != nil {
+				t.Fatalf("DecodeInput: %v", err)
+			}
+			if in.SourceAccountBlockHash != row.src || in.Args != row.args {
+				t.Fatalf("DecodeInput = %+v, want %+v", in, row.args)
+			}
+			canon, err := CanonicalInput(got, row.cfg)
+			if err != nil {
+				t.Fatalf("CanonicalInput: %v", err)
+			}
+			if !bytes.Equal(canon, got) {
+				t.Fatalf("CanonicalInput = %x, want %x", canon, got)
+			}
+		})
+	}
+}
+
+func TestChunkedInputFinalizeBounds(t *testing.T) {
+	over := ChunkedInputFinalizeArgs{TargetContract: fillHash(1), PayloadHash: fillHash(2), TotalSize: uint64(Phase1RuntimeConfig.MaxChunkedPayload) + 1}
+	src := fillHash(3)
+	if _, err := (Input{SourceAccountBlockHash: src, Args: over}).Encode(Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("Encode over bound: got %v, want ErrLimitExceeded", err)
+	}
+	raised := Phase1RuntimeConfig
+	raised.MaxChunkedPayload++
+	raw, err := Input{SourceAccountBlockHash: src, Args: over}.Encode(raised)
+	if err != nil {
+		t.Fatalf("Encode under raised bound: %v", err)
+	}
+	if _, err := DecodeInput(raw, Phase1RuntimeConfig); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("DecodeInput over bound: got %v, want ErrLimitExceeded", err)
+	}
+	if _, err := DecodeInput(raw, raised); err != nil {
+		t.Fatalf("DecodeInput under raised bound: %v", err)
+	}
+	if _, err := DecodeInput(raw[:112], raised); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("112 bytes: got %v, want ErrTruncated", err)
+	}
+	if _, err := DecodeInput(append(append([]byte{}, raw...), 0), raised); !errors.Is(err, ErrTrailingBytes) {
+		t.Fatalf("114 bytes: got %v, want ErrTrailingBytes", err)
+	}
 }

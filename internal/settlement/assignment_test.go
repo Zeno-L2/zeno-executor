@@ -12,6 +12,7 @@ import (
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/trie"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/znnd"
@@ -29,10 +30,18 @@ func hashOf(t *testing.T, fx *znndtest.Fixture, height uint64) types.Hash {
 	return fx.DetailedMomentum(t, height).Momentum.Hash
 }
 
-func wantEntries(fx *znndtest.Fixture) []ledger.AssignmentEntry {
+func wantEntries(t *testing.T, fx *znndtest.Fixture) []ledger.AssignmentEntry {
+	t.Helper()
 	var out []ledger.AssignmentEntry
 	for _, e := range fx.Assignment.Entries {
-		out = append(out, ledger.AssignmentEntry(e))
+		e.InputChainValueAfter = fx.OrdinalRecord(t, fx.Assignment.ReceiveHeight, fx.DomainID, e.Ordinal).InputChainValueAfter
+		out = append(out, ledger.AssignmentEntry{
+			Ordinal:                e.Ordinal,
+			GlobalInputIndex:       e.GlobalInputIndex,
+			SourceAccountBlockHash: e.SourceAccountBlockHash,
+			SendMomentumHeight:     e.SendMomentumHeight,
+			InputChainValueAfter:   e.InputChainValueAfter,
+		})
 	}
 	return out
 }
@@ -55,7 +64,7 @@ func TestAssignmentAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Assignment: %v", err)
 	}
-	if want := wantEntries(fx); !reflect.DeepEqual(got, want) {
+	if want := wantEntries(t, fx); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Assignment = %+v, want %+v", got, want)
 	}
 	if len(got) != 2 {
@@ -215,7 +224,7 @@ func TestCheckedMomentumAndSettlementReceives(t *testing.T) {
 	hash := hashOf(t, fx, rh)
 
 	dm := fx.DetailedMomentum(t, rh)
-	m, ran, received, err := settlementReceives([]*nom.DetailedMomentum{dm}, rh, hash)
+	m, ran, received, receives, err := settlementReceives([]*nom.DetailedMomentum{dm}, rh, hash)
 	if err != nil || !ran || m.Hash != hash {
 		t.Fatalf("settlementReceives = %v, %v, %v; want the momentum and ran", m, ran, err)
 	}
@@ -226,6 +235,18 @@ func TestCheckedMomentumAndSettlementReceives(t *testing.T) {
 	for _, s := range sends {
 		if !received[s] {
 			t.Fatalf("received set lacks send %s", s)
+		}
+	}
+	inReceives := map[types.Hash]bool{}
+	for i, b := range receives {
+		if i > 0 && receives[i-1].Height >= b.Height {
+			t.Fatalf("receives not ascending by Height at index %d", i)
+		}
+		inReceives[b.FromBlockHash] = true
+	}
+	for _, s := range sends {
+		if !inReceives[s] {
+			t.Fatalf("receives lacks a block for send %s", s)
 		}
 	}
 
@@ -277,7 +298,7 @@ func TestCheckedMomentumAndSettlementReceives(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ms, h, hh := tc.mutate(fx.DetailedMomentum(t, rh))
-			_, _, _, err := settlementReceives(ms, h, hh)
+			_, _, _, _, err := settlementReceives(ms, h, hh)
 			mustPlain(t, tc.name, err)
 		})
 	}
@@ -381,7 +402,7 @@ func TestAssignmentSweptPreviousOrdinal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Assignment with a swept previous ordinal: %v", err)
 	}
-	if want := wantEntries(fx); !reflect.DeepEqual(got, want) {
+	if want := wantEntries(t, fx); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Assignment = %+v, want %+v", got, want)
 	}
 }
@@ -455,4 +476,371 @@ func TestOneInputPerSend(t *testing.T) {
 	if !strings.Contains(err.Error(), "4") || !strings.Contains(err.Error(), "6") {
 		t.Fatalf("err = %v, want it to name ordinals 4 and 6", err)
 	}
+}
+
+func TestAdmittedPositions(t *testing.T) {
+	pack := func(name string, args ...any) []byte {
+		return definition.ABISettlement.PackMethodPanic(name, args...)
+	}
+	h := func(b byte) types.Hash { return types.Hash{b} }
+	ok := []byte{0, 0, 0, 0, 0, 0, 0, 1}
+	fail := []byte{0, 0, 0, 0, 0, 0, 0, 2}
+	deposit := func(d uint32) []byte {
+		return pack(definition.SettlementDepositMethodName, d, h(0xaa), uint64(1))
+	}
+	callL2 := func(d uint32) []byte {
+		return pack(definition.SettlementCallL2MethodName, d, h(0xaa), uint64(1), []byte{1})
+	}
+	receipts := []settlementReceipt{
+		{status: ok, send: h(1), sendData: deposit(2)},
+		{status: fail, send: h(2)},
+		{status: ok, send: h(3), sendData: pack(definition.SettlementSubmitBatchMethodName, []byte{1})},
+		{status: ok, send: h(4), sendData: nil},
+		{status: ok, send: h(5), sendData: pack(definition.SettlementChunkedInputStartMethodName, uint32(1), h(0xaa), uint64(1), h(0xbb), uint64(1), uint32(1))},
+		{status: ok, send: h(6), sendData: callL2(1)},
+		{status: ok, send: h(7), sendData: pack(definition.SettlementSubmitBatchMethodName, []byte{2})},
+		{status: fail, send: h(8)},
+		{status: ok, send: h(9), sendData: deposit(2)},
+		{status: ok, send: h(10), sendData: pack(definition.SettlementBuyStorageMethodName, uint32(1), h(0xaa), uint64(1))},
+	}
+	got, err := admittedPositions(50, 1, receipts, 10, 6)
+	if err != nil {
+		t.Fatalf("admittedPositions: %v", err)
+	}
+	want := []admitted{{send: h(6), global: 7}, {send: h(10), global: 9}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("admittedPositions = %+v, want %+v", got, want)
+	}
+
+	_, err = admittedPositions(50, 1, receipts, 3, 0)
+	mustHaltWith(t, "counter below total", err, "is below the 4 inputs")
+
+	_, err = admittedPositions(50, 1, receipts, 10, 5)
+	mustHaltWith(t, "counter change disagrees", err, "moved from 5 to 10 across this momentum, but Settlement admitted 4")
+
+	none := []settlementReceipt{receipts[1], receipts[2], receipts[3], receipts[4], receipts[6], receipts[7]}
+	got, err = admittedPositions(50, 1, none, 0, 0)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("no admitting receipts: %+v, %v; want an empty list", got, err)
+	}
+}
+
+func TestSettlementReceivesSortedWhateverOrderTheNodeReturns(t *testing.T) {
+	fx := znndtest.Load(t)
+	rh := fx.Assignment.ReceiveHeight
+	dm := fx.DetailedMomentum(t, rh)
+	c := dm.Momentum.Content
+	for i, j := 0, len(c)-1; i < j; i, j = i+1, j-1 {
+		c[i], c[j] = c[j], c[i]
+	}
+	dm.Momentum.Hash = dm.Momentum.ComputeHash()
+	_, _, _, receives, err := settlementReceives([]*nom.DetailedMomentum{dm}, rh, dm.Momentum.Hash)
+	if err != nil || len(receives) < 2 {
+		t.Fatalf("settlementReceives = %d receives, %v; want at least 2", len(receives), err)
+	}
+	for i := 1; i < len(receives); i++ {
+		if receives[i-1].Height >= receives[i].Height {
+			t.Fatalf("receives not ascending by Height at index %d", i)
+		}
+	}
+}
+
+func TestAdmittedPositionsUndecodableArguments(t *testing.T) {
+	data := definition.ABISettlement.PackMethodPanic(definition.SettlementDepositMethodName, uint32(1), types.Hash{0xaa}, uint64(1))
+	receipts := []settlementReceipt{{status: receiveSuccess, send: types.Hash{1}, sendData: data[:len(data)-8]}}
+	_, err := admittedPositions(50, 1, receipts, 1, 0)
+	mustHaltWith(t, "truncated arguments", err, "arguments do not decode")
+}
+
+func TestAdmittingMethodsMatchSettlement(t *testing.T) {
+	nonAdmitting := map[string]bool{
+		definition.SettlementUpdateMethodName:              true,
+		definition.SettlementReleaseWithdrawalsMethodName:  true,
+		definition.SettlementCollectRewardMethodName:       true,
+		definition.SettlementRegisterExecutorMethodName:    true,
+		definition.SettlementSetPeripheryConfigMethodName:  true,
+		definition.SettlementInitiateEscapeHatchMethodName: true,
+		definition.SettlementRegisterDomainMethodName:      true,
+		definition.SettlementSetDomainConfigMethodName:     true,
+		definition.SettlementSetAssetConfigMethodName:      true,
+		definition.SettlementSetApprovedDAModesMethodName:  true,
+		definition.SettlementSubmitBatchMethodName:         true,
+		definition.SettlementRelayMessageMethodName:        true,
+		definition.SettlementPauseMethodName:               true,
+		definition.SettlementChunkedInputStartMethodName:   true,
+		definition.SettlementChunkedInputChunkMethodName:   true,
+	}
+	for name := range definition.ABISettlement.Methods {
+		if !admittingMethods[name] && !nonAdmitting[name] {
+			t.Errorf("Settlement method %s is in neither admittingMethods nor nonAdmitting", name)
+		}
+	}
+	for _, set := range []map[string]bool{admittingMethods, nonAdmitting} {
+		for name := range set {
+			if _, ok := definition.ABISettlement.Methods[name]; !ok {
+				t.Errorf("method %s is not in the Settlement ABI", name)
+			}
+		}
+	}
+}
+
+func TestReceiveSuccessMatchesFixture(t *testing.T) {
+	fx := znndtest.Load(t)
+	rh := fx.Assignment.ReceiveHeight
+	dm := fx.DetailedMomentum(t, rh)
+	dataOf := func(send types.Hash) []byte {
+		for _, b := range dm.AccountBlocks {
+			if b.Address == types.SettlementContract && b.BlockType == nom.BlockTypeContractReceive && b.FromBlockHash == send {
+				return b.Data
+			}
+		}
+		t.Fatalf("no Settlement receive of send %s at height %d", send, rh)
+		return nil
+	}
+	for _, e := range fx.Assignment.Entries {
+		if d := dataOf(e.SourceAccountBlockHash); !bytes.Equal(d, receiveSuccess) {
+			t.Fatalf("receive of send %s has Data %x, want %x", e.SourceAccountBlockHash, d, receiveSuccess)
+		}
+	}
+	if d := dataOf(fx.Assignment.RejectedSendHash); bytes.Equal(d, receiveSuccess) {
+		t.Fatalf("receive of the rejected send has Data %x, want a failure", d)
+	}
+}
+
+// An ordinal consumed in the receive momentum is absent from the
+// proven state. The test serves proofs from its own tree under a
+// momentum with the matching state root.
+func TestAssignmentConsumedInMomentum(t *testing.T) {
+	fx := znndtest.Load(t)
+	rh := fx.Assignment.ReceiveHeight
+	c0 := fx.Expected.DomainInputCounter
+	entries := wantEntries(t, fx)
+
+	var atR []znndtest.FixtureProof
+	for _, p := range fx.Proofs {
+		if p.Height == rh {
+			atR = append(atR, p)
+		}
+	}
+	if uint64(len(atR)) != 2+1+uint64(len(entries)) || len(entries) < 2 {
+		t.Fatalf("fixture holds %d proofs at height %d for %d entries, want %d", len(atR), rh, len(entries), 3+len(entries))
+	}
+
+	// Precondition: the fixture's receives match the layout the rows rely on.
+	known := map[types.Hash]bool{}
+	for _, raw := range fx.AccountBlocks {
+		var head struct {
+			Hash types.Hash `json:"hash"`
+		}
+		if err := json.Unmarshal(raw, &head); err != nil {
+			t.Fatalf("decode fixture account block: %v", err)
+		}
+		known[head.Hash] = true
+	}
+	admittedSends := map[types.Hash]bool{}
+	for _, b := range fx.DetailedMomentum(t, rh).AccountBlocks {
+		if b.Address != types.SettlementContract || b.BlockType != nom.BlockTypeContractReceive {
+			continue
+		}
+		if !known[b.FromBlockHash] {
+			t.Fatalf("fixture: Settlement receive at height %d of send %s, which fx.AccountBlocks lacks", rh, b.FromBlockHash)
+		}
+		if !bytes.Equal(b.Data, receiveSuccess) {
+			continue
+		}
+		var sendData []byte
+		for _, raw := range fx.AccountBlocks {
+			var blk struct {
+				Hash types.Hash `json:"hash"`
+				Data []byte     `json:"data"`
+			}
+			if err := json.Unmarshal(raw, &blk); err != nil {
+				t.Fatalf("decode fixture account block: %v", err)
+			}
+			if blk.Hash == b.FromBlockHash {
+				sendData = blk.Data
+			}
+		}
+		if m, err := definition.ABISettlement.MethodById(sendData); err == nil && admittingMethods[m.Name] {
+			admittedSends[b.FromBlockHash] = true
+		}
+	}
+	if len(admittedSends) != len(entries) {
+		t.Fatalf("fixture: %d successful admitting receives at height %d, want the %d entries' sends", len(admittedSends), rh, len(entries))
+	}
+	for _, e := range entries {
+		if !admittedSends[e.SourceAccountBlockHash] {
+			t.Fatalf("fixture: entry send %s is not a successful admitting receive at height %d", e.SourceAccountBlockHash, rh)
+		}
+	}
+	if entries[1].GlobalInputIndex != entries[0].GlobalInputIndex+1 {
+		t.Fatalf("fixture: entry global indices %d and %d are not consecutive", entries[0].GlobalInputIndex, entries[1].GlobalInputIndex)
+	}
+
+	raw := func(key []byte) []byte {
+		return append(append(append([]byte{0x03}, types.SettlementContract.Bytes()...), 0x04), key...)
+	}
+	pathOf := func(key []byte) trie.Path { return trie.Path(types.NewHash(key)) }
+
+	// tweakProofs edits the proven state before the tree is built, tweakFixture the fixture the
+	// server serves; either may be nil.
+	run := func(t *testing.T, consumed, counterExtra, beforeExtra uint64, dropped map[int]bool, tweakProofs func([]znndtest.FixtureProof) []znndtest.FixtureProof, tweakFixture func(*znndtest.Fixture)) ([]ledger.AssignmentEntry, error) {
+		t.Helper()
+		cursor := definition.ABISettlement.PackVariablePanic(definition.InputSequenceCursorVariableName, consumed, uint64(1))
+		counter := definition.ABISettlement.PackVariablePanic(receivedInputCounterVariableName, entries[1].GlobalInputIndex+1+counterExtra)
+		before := definition.ABISettlement.PackVariablePanic(receivedInputCounterVariableName, entries[1].GlobalInputIndex+1+beforeExtra-uint64(len(entries)))
+		extra := []znndtest.FixtureProof{
+			{Height: rh, Key: raw(definition.InputSequenceCursorKey(fx.DomainID)), Result: znndtest.Proof{Value: cursor}},
+			{Height: rh, Key: raw(receivedInputCounterKey), Result: znndtest.Proof{Value: counter}},
+		}
+		tree := trie.NewCompactTree()
+		var all []znndtest.FixtureProof
+		for i, p := range atR {
+			if i == 3 || dropped[i] {
+				all = append(all, znndtest.FixtureProof{Height: rh, Key: p.Key})
+				continue
+			}
+			all = append(all, p)
+		}
+		all = append(all, extra...)
+		if tweakProofs != nil {
+			all = tweakProofs(all)
+		}
+		for _, p := range all {
+			if len(p.Result.Value) > 0 {
+				tree.Insert(pathOf(p.Key), p.Result.Value)
+			}
+		}
+		root := tree.Root()
+
+		alt := fx.DetailedMomentum(t, rh)
+		alt.Momentum.StateRoot = root
+		alt.Momentum.Hash = alt.Momentum.ComputeHash()
+
+		synth := *fx
+		synth.Proofs = nil
+		for _, p := range all {
+			_, value, proof := tree.ProveByPath(pathOf(p.Key))
+			synth.Proofs = append(synth.Proofs, znndtest.FixtureProof{
+				Height: rh,
+				Key:    p.Key,
+				Result: znndtest.Proof{Value: value, Proof: proof, Root: root},
+			})
+		}
+		if tweakFixture != nil {
+			tweakFixture(&synth)
+		}
+
+		// The previous momentum's state holds only the counter before it.
+		prevTree := trie.NewCompactTree()
+		prevTree.Insert(pathOf(raw(receivedInputCounterKey)), before)
+		prevRoot := prevTree.Root()
+		prevAlt := fx.DetailedMomentum(t, rh-1)
+		prevAlt.Momentum.StateRoot = prevRoot
+		prevAlt.Momentum.Hash = prevAlt.Momentum.ComputeHash()
+		_, pv, pp := prevTree.ProveByPath(pathOf(raw(receivedInputCounterKey)))
+		synth.Proofs = append(synth.Proofs, znndtest.FixtureProof{
+			Height: rh - 1,
+			Key:    raw(receivedInputCounterKey),
+			Result: znndtest.Proof{Value: pv, Proof: pp, Root: prevRoot},
+		})
+
+		srv := znndtest.NewServer(t, &synth, rh+10)
+		srv.SetMomentum(alt)
+		srv.SetMomentum(prevAlt)
+		r := NewReader(znnd.NewClient(srv.URL))
+		return r.Assignment(fx.DomainID, rh, alt.Momentum.Hash, c0)
+	}
+
+	t.Run("as built", func(t *testing.T) {
+		got, err := run(t, c0+1, 0, 0, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("Assignment: %v", err)
+		}
+		// Ordinal c0 is consumed and ordinal c0+1 still has its record, so no
+		// head is read.
+		want := append([]ledger.AssignmentEntry(nil), entries...)
+		want[0].InputChainValueAfter = types.Hash{}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("Assignment = %+v, want %+v", got, want)
+		}
+	})
+	t.Run("cursor does not show the ordinal consumed", func(t *testing.T) {
+		_, err := run(t, c0, 0, 0, nil, nil, nil)
+		mustHaltWith(t, "unconsumed", err, "is absent below the received-input count")
+	})
+	t.Run("counter one higher", func(t *testing.T) {
+		_, err := run(t, c0+1, 1, 1, nil, nil, nil)
+		mustHaltWith(t, "counter", err, "but Settlement's receives at this momentum give")
+	})
+	t.Run("received-input count above the inputs admitted at the momentum", func(t *testing.T) {
+		counter := definition.ABISettlement.PackVariablePanic(definition.DomainInputCounterVariableName, c0+3)
+		_, err := run(t, c0+3, 0, 0, nil, func(all []znndtest.FixtureProof) []znndtest.FixtureProof {
+			all[0].Result.Value = counter
+			return append(all, znndtest.FixtureProof{Height: rh, Key: raw(definition.DomainInputOrdinalKey(fx.DomainID, c0+2))})
+		}, nil)
+		mustHaltWith(t, "count", err, "inputs admitted at this momentum, not the 3")
+	})
+	t.Run("surviving record names another receive's send at the right global index", func(t *testing.T) {
+		record := definition.ABISettlement.PackVariablePanic(definition.DomainInputOrdinalVariableName,
+			entries[1].GlobalInputIndex, entries[0].SourceAccountBlockHash, types.Hash{})
+		_, err := run(t, c0+1, 0, 0, nil, func(all []znndtest.FixtureProof) []znndtest.FixtureProof {
+			all[4].Result.Value = record
+			return all
+		}, nil)
+		mustHaltWith(t, "send", err, "but Settlement's receives at this momentum give")
+	})
+	dropSend := func(send types.Hash, edit func(map[string]any)) func(*znndtest.Fixture) {
+		return func(fx *znndtest.Fixture) {
+			var blocks []json.RawMessage
+			for _, raw := range fx.AccountBlocks {
+				var m map[string]any
+				if err := json.Unmarshal(raw, &m); err != nil {
+					t.Fatalf("decode fixture account block: %v", err)
+				}
+				if m["hash"] == send.String() {
+					if edit == nil {
+						continue
+					}
+					edit(m)
+					raw, _ = json.Marshal(m)
+				}
+				blocks = append(blocks, raw)
+			}
+			fx.AccountBlocks = blocks
+		}
+	}
+	t.Run("node lacks a send Settlement received", func(t *testing.T) {
+		_, err := run(t, c0+1, 0, 0, nil, nil, dropSend(entries[0].SourceAccountBlockHash, nil))
+		mustPlain(t, "missing send", err)
+	})
+	t.Run("node returns a send that does not hash to its hash", func(t *testing.T) {
+		_, err := run(t, c0+1, 0, 0, nil, nil, dropSend(entries[0].SourceAccountBlockHash, func(m map[string]any) {
+			m["data"] = "AAAA"
+		}))
+		mustPlain(t, "altered send", err)
+		if !strings.Contains(err.Error(), "does not hash to it") {
+			t.Fatalf("err = %v, want it to say the block does not hash to it", err)
+		}
+	})
+	t.Run("counter before the momentum disagrees", func(t *testing.T) {
+		_, err := run(t, c0+1, 0, 1, nil, nil, nil)
+		mustHaltWith(t, "counter change", err, "moved from")
+	})
+	t.Run("both ordinals consumed", func(t *testing.T) {
+		head := definition.ABISettlement.PackVariablePanic(definition.InputChainHeadVariableName, entries[1].InputChainValueAfter)
+		got, err := run(t, c0+2, 0, 0, map[int]bool{4: true}, func(all []znndtest.FixtureProof) []znndtest.FixtureProof {
+			return append(all, znndtest.FixtureProof{Height: rh, Key: raw(definition.InputChainHeadKey(fx.DomainID)), Result: znndtest.Proof{Value: head}})
+		}, nil)
+		if err != nil {
+			t.Fatalf("Assignment: %v", err)
+		}
+		// Both ordinals are consumed: ordinal c0 carries no value and the
+		// momentum's last ordinal carries the chain head.
+		want := append([]ledger.AssignmentEntry(nil), entries...)
+		want[0].InputChainValueAfter = types.Hash{}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("Assignment = %+v, want %+v", got, want)
+		}
+	})
 }

@@ -2,17 +2,23 @@ package settlement
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
+	"github.com/zenon-network/go-zenon/vm/embedded/implementation"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
@@ -75,14 +81,20 @@ func TestSettledWalk(t *testing.T) {
 		final   []bool // finality by batch id; its length is the number of stored entries
 		wantOK  bool
 		wantIdx uint64
+		// start is the count of leading finalized batches the caller knows, and wantKnown the
+		// count settled reports.
+		start     uint64
+		wantKnown uint64
 	}{
 		{name: "no batches"},
 		{name: "batch 0 unfinalized", next: 1, final: []bool{false}},
-		{name: "0 and 1 finalized, 2 not", next: 3, final: []bool{true, true, false}, wantOK: true, wantIdx: 1},
+		{name: "0 and 1 finalized, 2 not", next: 3, final: []bool{true, true, false}, wantOK: true, wantIdx: 1, wantKnown: 2},
 		{name: "1 finalized, 0 not", next: 2, final: []bool{false, true}},
-		{name: "0 finalized, 1 not, 2 finalized", next: 3, final: []bool{true, false, true}, wantOK: true, wantIdx: 0},
-		{name: "0 and 1 finalized, 2 and 3 not", next: 4, final: []bool{true, true, false, false}, wantOK: true, wantIdx: 1},
-		{name: "0 to 2 finalized, 3 not", next: 4, final: []bool{true, true, true, false}, wantOK: true, wantIdx: 2},
+		{name: "0 finalized, 1 not, 2 finalized", next: 3, final: []bool{true, false, true}, wantOK: true, wantIdx: 0, wantKnown: 1},
+		{name: "0 and 1 finalized, 2 and 3 not", next: 4, final: []bool{true, true, false, false}, wantOK: true, wantIdx: 1, wantKnown: 2},
+		{name: "0 to 2 finalized, 3 not", next: 4, final: []bool{true, true, true, false}, wantOK: true, wantIdx: 2, wantKnown: 3},
+		{name: "start 2, 0 and 1 finalized, 2 and 3 not", next: 4, final: []bool{true, true, false, false}, start: 2, wantOK: true, wantIdx: 1, wantKnown: 2},
+		{name: "start 2, 0 to 2 finalized, 3 not", next: 4, final: []bool{true, true, true, false}, start: 2, wantOK: true, wantIdx: 2, wantKnown: 3},
 	}
 	for _, tc := range cases {
 		f := &fakeBatches{
@@ -92,9 +104,12 @@ func TestSettledWalk(t *testing.T) {
 		for i, fin := range tc.final {
 			f.entries[uint64(i)] = batch(uint64(i), fin)
 		}
-		got, err := settled(f, anchorHeight, 1)
+		got, known, err := settled(f, anchorHeight, 1, tc.start)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if known != tc.wantKnown {
+			t.Fatalf("%s: known = %d, want %d", tc.name, known, tc.wantKnown)
 		}
 		if got.HaveAnchor != tc.wantOK {
 			t.Fatalf("%s: HaveAnchor = %v, want %v", tc.name, got.HaveAnchor, tc.wantOK)
@@ -111,17 +126,153 @@ func TestSettledWalk(t *testing.T) {
 	}
 }
 
+func TestSettledFloor(t *testing.T) {
+	h := uint64(constants.WithdrawalDelayMax) + 1000
+	f := &fakeBatches{
+		cur:     definition.InputSequenceCursor{DomainId: 1, NextBatchId: 1000},
+		entries: map[uint64]*definition.BatchEntry{},
+	}
+	for b := uint64(990); b < 1000; b++ {
+		e := batch(b, true)
+		switch {
+		case b < 995:
+			e.SubmittedAtHeight, e.FinalizeAtHeight = 1000, h
+		case b < 997:
+			e.SubmittedAtHeight, e.FinalizeAtHeight = 1001, h
+		default:
+			e.SubmittedAtHeight, e.FinalizeAtHeight = 1001, h+1
+		}
+		f.entries[b] = e
+	}
+	got, known, err := settled(f, h, 1, 0)
+	if err != nil {
+		t.Fatalf("settled: %v", err)
+	}
+	want := batch(996, true)
+	if !got.HaveAnchor || got.Anchor.PostStateRoot != want.PostStateRoot || got.Anchor.LastInputSeq != want.LastInputSeq {
+		t.Fatalf("anchor = %+v, want batch 996", got.Anchor)
+	}
+	if known != 997 || got.NextBatchID != 1000 {
+		t.Fatalf("known = %d, NextBatchID = %d, want 997 and 1000", known, got.NextBatchID)
+	}
+	if f.entryReads != 9 {
+		t.Fatalf("entryReads = %d, want 9", f.entryReads)
+	}
+}
+
+// The floor walk reads the batches accepted in the last WithdrawalDelayMax heights, so the
+// reads do not grow with nextBatchId.
+func TestSettledFloorReadsIndependentOfBatchCount(t *testing.T) {
+	h := uint64(constants.WithdrawalDelayMax) + 1000
+	for _, next := range []uint64{5, 1000, 1_000_000} {
+		f := &fakeBatches{
+			cur:     definition.InputSequenceCursor{DomainId: 1, NextBatchId: next},
+			entries: map[uint64]*definition.BatchEntry{},
+		}
+		for b := next - 5; b < next; b++ {
+			e := batch(b, true)
+			switch {
+			case b < next-2:
+				e.SubmittedAtHeight, e.FinalizeAtHeight = 1000, h
+			default:
+				e.SubmittedAtHeight, e.FinalizeAtHeight = 1001, h+1
+			}
+			f.entries[b] = e
+		}
+		got, known, err := settled(f, h, 1, 0)
+		if err != nil {
+			t.Fatalf("next %d: %v", next, err)
+		}
+		want := batch(next-3, true)
+		if !got.HaveAnchor || got.Anchor.PostStateRoot != want.PostStateRoot || known != next-2 {
+			t.Fatalf("next %d: anchor = %+v, known = %d, want batch %d and %d", next, got.Anchor, known, next-3, next-2)
+		}
+		if f.entryReads != 4 {
+			t.Fatalf("next %d: entryReads = %d, want 4", next, f.entryReads)
+		}
+	}
+}
+
+// A walk that starts from a known prefix reads the entry below it, the batches finalized since
+// and the first batch that is not.
+func TestSettledStartReadsOnlyNewBatches(t *testing.T) {
+	f := &fakeBatches{
+		cur:     definition.InputSequenceCursor{DomainId: 1, NextBatchId: 6},
+		entries: map[uint64]*definition.BatchEntry{},
+	}
+	for b := uint64(0); b < 6; b++ {
+		f.entries[b] = batch(b, b < 4)
+	}
+	got, known, err := settled(f, anchorHeight, 1, 3)
+	if err != nil {
+		t.Fatalf("settled: %v", err)
+	}
+	if want := batch(3, true); !got.HaveAnchor || got.Anchor.PostStateRoot != want.PostStateRoot || known != 4 {
+		t.Fatalf("anchor = %+v, known = %d, want batch 3 and 4", got.Anchor, known)
+	}
+	if f.entryReads != 3 {
+		t.Fatalf("entryReads = %d, want 3 (entries 2, 3 and 4)", f.entryReads)
+	}
+}
+
+func TestSettledStartFallback(t *testing.T) {
+	f := &fakeBatches{
+		cur: definition.InputSequenceCursor{DomainId: 1, NextBatchId: 4},
+		entries: map[uint64]*definition.BatchEntry{
+			0: batch(0, true), 1: batch(1, true), 2: batch(2, false), 3: batch(3, false),
+		},
+	}
+	want := batch(1, true)
+	for _, start := range []uint64{0, 3, 9} {
+		got, known, err := settled(f, anchorHeight, 1, start)
+		if err != nil {
+			t.Fatalf("start %d: %v", start, err)
+		}
+		if !got.HaveAnchor || got.Anchor.PostStateRoot != want.PostStateRoot || known != 2 {
+			t.Fatalf("start %d: anchor = %+v, known = %d, want batch 1 and 2", start, got.Anchor, known)
+		}
+	}
+}
+
+func TestFinalizedPrefix(t *testing.T) {
+	p := &finalizedPrefix{known: map[uint32]prefixMark{}}
+	if got := p.start(1, 100); got != 0 {
+		t.Fatalf("start before record = %d, want 0", got)
+	}
+	p.record(1, 100, 5)
+	for _, c := range []struct {
+		domain uint32
+		height uint64
+		want   uint64
+	}{{1, 100, 5}, {1, 120, 5}, {1, 99, 0}, {2, 100, 0}} {
+		if got := p.start(c.domain, c.height); got != c.want {
+			t.Fatalf("start(%d, %d) = %d, want %d", c.domain, c.height, got, c.want)
+		}
+	}
+	p.record(1, 130, 3)
+	if got := p.start(1, 130); got != 5 {
+		t.Fatalf("start(1, 130) after a lower count = %d, want 5", got)
+	}
+}
+
 func TestSettledErrors(t *testing.T) {
 	missing := &fakeBatches{
 		cur:     definition.InputSequenceCursor{DomainId: 1, NextBatchId: 2},
 		entries: map[uint64]*definition.BatchEntry{0: batch(0, true)},
 	}
-	if _, err := settled(missing, anchorHeight, 1); !errors.Is(err, recovery.ErrHalted) {
+	if _, _, err := settled(missing, anchorHeight, 1, 0); !errors.Is(err, recovery.ErrHalted) {
 		t.Fatalf("missing entry: err = %v, want ErrHalted", err)
+	}
+	missingBelowStart := &fakeBatches{
+		cur:     definition.InputSequenceCursor{DomainId: 1, NextBatchId: 3},
+		entries: map[uint64]*definition.BatchEntry{0: batch(0, true), 2: batch(2, true)},
+	}
+	if _, _, err := settled(missingBelowStart, anchorHeight, 1, 2); !errors.Is(err, recovery.ErrHalted) {
+		t.Fatalf("missing entry at start-1: err = %v, want ErrHalted", err)
 	}
 
 	boom := errors.New("cursor read failed")
-	if _, err := settled(&fakeBatches{curErr: boom}, anchorHeight, 1); err != boom {
+	if _, _, err := settled(&fakeBatches{curErr: boom}, anchorHeight, 1, 0); err != boom {
 		t.Fatalf("cursor error = %v, want it returned unchanged", err)
 	}
 }
@@ -134,6 +285,12 @@ func TestAnchorSourceGolden(t *testing.T) {
 	got, err := src.Settled(fx.DomainID)
 	if err != nil || !got.HaveAnchor {
 		t.Fatalf("Settled(%d) = %+v, %v", fx.DomainID, got, err)
+	}
+	if again, err := src.Settled(fx.DomainID); err != nil || again != got {
+		t.Fatalf("second Settled(%d) = %+v, %v, want %+v", fx.DomainID, again, err, got)
+	}
+	if known := src.prefix.start(fx.DomainID, math.MaxUint64); known == 0 {
+		t.Fatalf("remembered finalized count for domain %d = 0 after a read that found an anchor", fx.DomainID)
 	}
 	want := fx.Expected.BatchEntries[0]
 	if got.Anchor.PostStateRoot != want.PostStateRoot || got.Anchor.LastInputSeq != want.LastInputSeq {
@@ -312,20 +469,23 @@ func TestAcceptedEntries(t *testing.T) {
 
 func matchingPair() (*definition.BatchEntry, codec.BatchCommitment) {
 	c := codec.BatchCommitment{
-		Versions:         codec.Versions{ProtocolVersion: codec.ProtocolVersion},
+		Versions: codec.Versions{
+			ProtocolVersion: codec.ProtocolVersion,
+			OutboxVersion:   codec.OutboxVersion,
+			DAModeVersion:   codec.DAModeVersion,
+		},
 		DomainID:         1,
 		BatchID:          2,
 		FirstInputSeq:    3,
 		LastInputSeq:     4,
 		PreStateRoot:     types.Hash{1},
 		PostStateRoot:    types.Hash{2},
-		InputRoot:        types.Hash{3},
 		ReceiptRoot:      types.Hash{4},
-		EventRoot:        types.Hash{5},
 		OutboxRoot:       types.Hash{6},
 		DAHash:           types.Hash{7},
 		DAMode:           1,
 		AssetFlowSummary: codec.AssetFlowSummary{},
+		FeeTotal:         codec.U256{30: 0x01, 31: 0x2c},
 		ProofData:        []byte{},
 	}
 	flow, _ := c.AssetFlowSummary.Encode()
@@ -340,6 +500,7 @@ func matchingPair() (*definition.BatchEntry, codec.BatchCommitment) {
 		DaHash:           types.Hash{7},
 		DaMode:           1,
 		AssetFlowSummary: flow,
+		FeeTotal:         big.NewInt(300),
 		ProofData:        []byte{},
 	}
 	e.DomainId, e.BatchId = 1, 2
@@ -377,6 +538,8 @@ func TestEntryMatches(t *testing.T) {
 		"daHash":          func(e *definition.BatchEntry) { e.DaHash[0] ^= 1 },
 		"daMode":          func(e *definition.BatchEntry) { e.DaMode++ },
 		"assetFlow":       func(e *definition.BatchEntry) { e.AssetFlowSummary = []byte{0xFF} },
+		"feeTotal":        func(e *definition.BatchEntry) { e.FeeTotal = big.NewInt(301) },
+		"feeTotal nil":    func(e *definition.BatchEntry) { e.FeeTotal = nil },
 		"proofData":       func(e *definition.BatchEntry) { e.ProofData = []byte{1} },
 	}
 	for name, mutate := range compared {
@@ -388,6 +551,125 @@ func TestEntryMatches(t *testing.T) {
 		} else if errors.Is(err, recovery.ErrHalted) {
 			t.Errorf("compared field %s: err wraps ErrHalted", name)
 		}
+	}
+}
+
+func TestEntryMatchesFeeTotalEdges(t *testing.T) {
+	t.Run("nil entry fee matches a zero commitment fee", func(t *testing.T) {
+		e, c := matchingPair()
+		e.FeeTotal = nil
+		c.FeeTotal = codec.U256{}
+		if err := EntryMatches(e, c); err != nil {
+			t.Fatalf("got %v, want a match", err)
+		}
+	})
+	t.Run("full width fee", func(t *testing.T) {
+		e, c := matchingPair()
+		for i := range c.FeeTotal {
+			c.FeeTotal[i] = 0xff
+		}
+		e.FeeTotal = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+		if err := EntryMatches(e, c); err != nil {
+			t.Fatalf("got %v, want a match", err)
+		}
+	})
+}
+
+// settlementValidates packs c into a SubmitBatch send from c's
+// executor and runs go-zenon's own send validation on it, which
+// decodes the commitment with Settlement's decoder.
+func settlementValidates(t *testing.T, c codec.BatchCommitment) error {
+	t.Helper()
+	enc, err := c.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	return validateSubmit(t, enc, c.ExecutorID)
+}
+
+// validateSubmit packs commitment into a SubmitBatch send from sender
+// and runs go-zenon's send validation on it.
+func validateSubmit(t *testing.T, commitment []byte, sender types.Address) error {
+	t.Helper()
+	data, err := definition.ABISettlement.PackMethod(definition.SettlementSubmitBatchMethodName, commitment)
+	if err != nil {
+		t.Fatalf("PackMethod: %v", err)
+	}
+	method := &implementation.SettlementSubmitBatchMethod{MethodName: definition.SettlementSubmitBatchMethodName}
+	return method.ValidateSendBlock(&nom.AccountBlock{Address: sender, Amount: big.NewInt(0), Data: data})
+}
+
+// phase1CommitmentHex is a protocol_version 1 commitment, in the
+// nine-version-field layout with the input and event roots.
+const phase1CommitmentHex = "00010001000100010001000100010001000100000001000000000000006400000000000000000000000000000005010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202020303030303030303030303030303030303030303030303030303030303030303040404040404040404040404040404040404040404040404040404040404040405050505050505050505050505050505050505050505050505050505050505050606060606060606060606060606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070700eeee0000000000000000000000000000000000000000000000003039000000020000000000000000000000000000000000000000000004066318c6318c6318c6000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000014e66318c6318c6318c60000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000"
+
+func TestCommitmentPassesSettlementValidation(t *testing.T) {
+	var executor types.Address
+	executor[0], executor[1] = 0xee, 0xee
+	fill := func(b byte) types.Hash {
+		var h types.Hash
+		for i := range h {
+			h[i] = b
+		}
+		return h
+	}
+	asset := codec.AssetIDFromZTS(types.ZnnTokenStandard)
+	c := codec.BatchCommitment{
+		Versions: codec.Versions{
+			ProtocolVersion: codec.ProtocolVersion,
+			OutboxVersion:   codec.OutboxVersion,
+			DAModeVersion:   codec.DAModeVersion,
+		},
+		DomainID:      1,
+		BatchID:       100,
+		FirstInputSeq: 0,
+		LastInputSeq:  5,
+		PreStateRoot:  fill(0x01),
+		PostStateRoot: fill(0x02),
+		ReceiptRoot:   fill(0x04),
+		OutboxRoot:    fill(0x06),
+		DAHash:        fill(0x07),
+		ExecutorID:    executor,
+		AssetFlowSummary: codec.AssetFlowSummary{
+			{Asset: asset, DepositCredit: codec.U256{31: 10}, WithdrawalDebit: codec.U256{31: 1}},
+		},
+		FeeTotal: codec.U256{30: 0x01, 31: 0x2c},
+	}
+
+	if err := settlementValidates(t, c); err != nil {
+		t.Errorf("parity commitment: %v", err)
+	}
+
+	full := c
+	for i := range full.FeeTotal {
+		full.FeeTotal[i] = 0xff
+	}
+	if err := settlementValidates(t, full); err != nil {
+		t.Errorf("full-width feeTotal: %v", err)
+	}
+
+	height := c
+	height.SubmittedAtHeight = 12345
+	if err := settlementValidates(t, height); !errors.Is(err, constants.ErrForbiddenParam) {
+		t.Errorf("non-zero submittedAtHeight: got %v, want ErrForbiddenParam", err)
+	}
+
+	enc, err := c.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var other types.Address
+	other[0] = 0x01
+	if err := validateSubmit(t, enc, other); !errors.Is(err, constants.ErrPermissionDenied) {
+		t.Errorf("sender other than executorId: got %v, want ErrPermissionDenied", err)
+	}
+
+	phase1, err := hex.DecodeString(phase1CommitmentHex)
+	if err != nil {
+		t.Fatalf("phase1CommitmentHex: %v", err)
+	}
+	if err := validateSubmit(t, phase1, executor); !errors.Is(err, constants.ErrForbiddenParam) {
+		t.Errorf("protocol_version 1 commitment: got %v, want ErrForbiddenParam", err)
 	}
 }
 

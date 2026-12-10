@@ -185,7 +185,7 @@ func TestClientAssignment(t *testing.T) {
 	if req, ok := (<-got).(AssignmentRequest); !ok || req != (AssignmentRequest{Height: 9, Hash: types.Hash{0x0A}, NextOrdinal: 3}) {
 		t.Fatalf("supervisor received %+v", req)
 	}
-	if len(entries) != 2 || entries[0] != want[0] || entries[1] != want[1] {
+	if len(entries) != 2 || !reflect.DeepEqual(entries, want) {
 		t.Fatalf("entries = %+v, want %+v", entries, want)
 	}
 
@@ -268,7 +268,7 @@ func TestClientAssignmentFirstOrdinalPassesThrough(t *testing.T) {
 		sendFrom(t, b, Assignment{Entries: want})
 	}()
 	entries, err := c.Assignment(1, 9, types.Hash{}, 3)
-	if err != nil || len(entries) != 2 || entries[0] != want[0] || entries[1] != want[1] {
+	if err != nil || len(entries) != 2 || !reflect.DeepEqual(entries, want) {
 		t.Fatalf("entries = %+v, err = %v; want %+v", entries, err, want)
 	}
 	if c.Broken() != nil {

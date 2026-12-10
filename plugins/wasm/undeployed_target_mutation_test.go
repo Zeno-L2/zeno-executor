@@ -107,7 +107,6 @@ func TestUndeployedTargetCheckRejectsMutations(t *testing.T) {
 		"code_hash present": func(_ *testing.T, v vectorJSON) vectorJSON { v.CodeHash = v.Receipt.ContractID; return v },
 		"instrumented hash": func(_ *testing.T, v vectorJSON) vectorJSON { v.InstrumentedCodeHash = v.Receipt.ContractID; return v },
 		"effects blob":      func(_ *testing.T, v vectorJSON) vectorJSON { v.ContractEffectsBlobHex = "00"; return v },
-		"pending metadata":  func(_ *testing.T, v vectorJSON) vectorJSON { s := ""; v.PendingMetadataHex = &s; return v },
 		"unsupported kind":  func(_ *testing.T, v vectorJSON) vectorJSON { v.InputKind = 4; return v },
 		"zero deposit":      func(_ *testing.T, v vectorJSON) vectorJSON { v.Input.DepositAmount = zeroHashHex; return v },
 		"receipt contract":  func(_ *testing.T, v vectorJSON) vectorJSON { v.Receipt.ContractID = zeroHashHex; return v },

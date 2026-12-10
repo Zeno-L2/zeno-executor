@@ -13,11 +13,6 @@ const (
 	MaxResultBlob = 64 << 10
 	// MaxCodeSize bounds a pre-instrumentation assembled module.
 	MaxCodeSize = 256 << 10
-	// MaxChunkCount bounds a chunked deployment's declared chunk_count.
-	MaxChunkCount = 18
-	// MaxDeployChunkData bounds one deploy chunk's payload; it fits within codec's
-	// MaxStateValueSize, so a chunk stored as an SMT leaf would fit one leaf.
-	MaxDeployChunkData = 15 << 10
 	// MaxMemoryPages bounds a module's declared and instrumented-limit memory, one WASM page
 	// being 65536 bytes (64 pages = 4 MiB).
 	MaxMemoryPages = 64

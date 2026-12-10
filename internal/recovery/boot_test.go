@@ -922,15 +922,9 @@ func TestRollbackWindowAnchoring(t *testing.T) {
 func unfinalizedCommitment(id, first, last uint64) codec.BatchCommitment {
 	return codec.BatchCommitment{
 		Versions: codec.Versions{
-			ProtocolVersion:        codec.ProtocolVersion,
-			RuntimeProfileVersion:  codec.RuntimeProfileVersion,
-			MeteringVersion:        codec.MeteringVersion,
-			SerializationVersion:   codec.SerializationVersion,
-			StateDiffVersion:       codec.StateDiffVersion,
-			ExecutionResultVersion: codec.ExecutionResultVersion,
-			ReceiptVersion:         codec.ReceiptVersion,
-			OutboxVersion:          codec.OutboxVersion,
-			DAModeVersion:          codec.DAModeVersion,
+			ProtocolVersion: codec.ProtocolVersion,
+			OutboxVersion:   codec.OutboxVersion,
+			DAModeVersion:   codec.DAModeVersion,
 		},
 		DomainID:      1,
 		BatchID:       id,

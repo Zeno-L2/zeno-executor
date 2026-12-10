@@ -109,7 +109,10 @@ func TestZnndSenders(t *testing.T) {
 	t.Run("chunked input finalize", func(t *testing.T) {
 		b := userSend(t)
 		b.Data = packSettlement(t, definition.SettlementChunkedInputFinalizeMethodName, uint32(1), types.Hash{0x08})
-		refused(t, b, 1, "does not call a Settlement input method")
+		got, err := serve(b).Sender(1, b.ComputeHash())
+		if err != nil || got != (types.Address{7}) {
+			t.Fatalf("Sender = %v, %v; want %v", got, err, types.Address{7})
+		}
 	})
 	t.Run("undecodable arguments", func(t *testing.T) {
 		b := userSend(t)

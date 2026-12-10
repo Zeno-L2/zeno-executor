@@ -2,9 +2,13 @@ package batch
 
 import (
 	"bytes"
+	"math/big"
 	"testing"
 
+	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/trie"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
+	"github.com/zenon-network/go-zenon/vm/embedded/implementation"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -178,5 +182,117 @@ func TestBuilderTwoAssetSummary(t *testing.T) {
 
 	if _, err := summary.Encode(); err != nil {
 		t.Fatalf("AssetFlowSummary.Encode: %v", err)
+	}
+}
+
+// settlementValidates packs c into a SubmitBatch send from c's
+// executor and runs go-zenon's own send validation on it, which
+// decodes the commitment with Settlement's decoder.
+func settlementValidates(t *testing.T, c codec.BatchCommitment) error {
+	t.Helper()
+	enc, err := c.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	data, err := definition.ABISettlement.PackMethod(definition.SettlementSubmitBatchMethodName, enc)
+	if err != nil {
+		t.Fatalf("PackMethod: %v", err)
+	}
+	method := &implementation.SettlementSubmitBatchMethod{MethodName: definition.SettlementSubmitBatchMethodName}
+	return method.ValidateSendBlock(&nom.AccountBlock{Address: c.ExecutorID, Amount: big.NewInt(0), Data: data})
+}
+
+// feeBatch builds one batch of SUCCESS inputs whose fees are fees.
+func feeBatch(t *testing.T, fees []uint64) Batch {
+	t.Helper()
+	inputs := make([]ledger.Input, len(fees))
+	steps := make([]fakeStep, len(fees))
+	for i, fee := range fees {
+		contractID := hashN(byte(10 + i))
+		inputs[i] = ledgerInput(uint64(i), callPayload(t, hashN(byte(1+i)), contractID, codec.AssetID{}, codec.U256{}))
+		inputs[i].Fee = u256N(fee)
+		steps[i] = fakeStep{effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contractID}}
+	}
+	cfg := testConfig(t, &fakeDomain{steps: steps}, &fakeInputSource{inputs: inputs}, newFakeBundleStore())
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, ok, err := d.NextBatch()
+	if err != nil || !ok {
+		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+	}
+	return got
+}
+
+func TestBuilderFeeTotal(t *testing.T) {
+	got := feeBatch(t, []uint64{0, 5, 300})
+	if want := u256N(305); got.Commitment.FeeTotal != want {
+		t.Fatalf("FeeTotal = %x, want %x", got.Commitment.FeeTotal, want)
+	}
+
+	enc, err := got.Commitment.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	dec, err := codec.DecodeBatchCommitment(enc)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if dec.FeeTotal != got.Commitment.FeeTotal {
+		t.Fatalf("decoded FeeTotal = %x, want %x", dec.FeeTotal, got.Commitment.FeeTotal)
+	}
+
+	if err := settlementValidates(t, got.Commitment); err != nil {
+		t.Fatalf("Settlement validation: %v", err)
+	}
+
+	if zero := feeBatch(t, []uint64{0, 0}); zero.Commitment.FeeTotal != (codec.U256{}) {
+		t.Fatalf("FeeTotal of fee-free inputs = %x, want zero", zero.Commitment.FeeTotal)
+	}
+}
+
+func TestBuilderFeeTotalAboveU256FailsTheBatch(t *testing.T) {
+	inputs := make([]ledger.Input, 2)
+	steps := make([]fakeStep, 2)
+	for i := range inputs {
+		contractID := hashN(byte(10 + i))
+		inputs[i] = ledgerInput(uint64(i), callPayload(t, hashN(byte(1+i)), contractID, codec.AssetID{}, codec.U256{}))
+		steps[i] = fakeStep{effects: domain.Effects{Status: codec.StatusSuccess, ContractID: contractID}}
+	}
+	for j := range inputs[0].Fee {
+		inputs[0].Fee[j] = 0xff
+	}
+	inputs[1].Fee = u256N(1)
+	cfg := testConfig(t, &fakeDomain{steps: steps}, &fakeInputSource{inputs: inputs}, newFakeBundleStore())
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got, ok, err := d.NextBatch(); err == nil {
+		t.Fatalf("NextBatch = %+v, ok=%v, want an error for a fee total above 2^256-1", got.Commitment.FeeTotal, ok)
+	}
+}
+
+func TestBuilderFeeTotalAtFullWidthIsExact(t *testing.T) {
+	inputs := []ledger.Input{ledgerInput(0, callPayload(t, hashN(1), hashN(10), codec.AssetID{}, codec.U256{}))}
+	for j := range inputs[0].Fee {
+		inputs[0].Fee[j] = 0xff
+	}
+	steps := []fakeStep{{effects: domain.Effects{Status: codec.StatusSuccess, ContractID: hashN(10)}}}
+	cfg := testConfig(t, &fakeDomain{steps: steps}, &fakeInputSource{inputs: inputs}, newFakeBundleStore())
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, ok, err := d.NextBatch()
+	if err != nil || !ok {
+		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+	}
+	if got.Commitment.FeeTotal != inputs[0].Fee {
+		t.Fatalf("FeeTotal = %x, want %x", got.Commitment.FeeTotal, inputs[0].Fee)
+	}
+	if err := settlementValidates(t, got.Commitment); err != nil {
+		t.Fatalf("Settlement validation: %v", err)
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -112,9 +113,54 @@ type fakeAssignments struct {
 	fn     func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) // replaces the default
 	err    error                                                                        // returned once by the next call, then cleared
 	calls  []assignmentCall
+	// noValues leaves every InputChainValueAfter as the source returns it.
+	noValues bool
+	chain    map[uint64]types.Hash // chain value by ordinal, as filled
 }
 
 func (a *fakeAssignments) Assignment(domainID uint32, height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	entries, err := a.answer(domainID, height, hash, next)
+	if err == nil && !a.noValues {
+		a.fillValues(domainID, entries)
+	}
+	return entries, err
+}
+
+// fillValues sets every zero InputChainValueAfter to the chain value
+// the follower computes for that entry, as Settlement's record would
+// hold it. The chain starts at the zero hash at the first ordinal this
+// fake serves, which is where a follower with a zero StartTrail starts.
+func (a *fakeAssignments) fillValues(domainID uint32, entries []AssignmentEntry) {
+	if a.src == nil {
+		return
+	}
+	if a.chain == nil {
+		a.chain = map[uint64]types.Hash{}
+	}
+	for i := range entries {
+		e := &entries[i]
+		if e.InputChainValueAfter != (types.Hash{}) {
+			continue
+		}
+		var dm *nom.DetailedMomentum
+		for _, m := range a.src.moms {
+			if m != nil && m.Momentum != nil && m.Momentum.Height == e.SendMomentumHeight {
+				dm = m
+			}
+		}
+		if dm == nil {
+			continue
+		}
+		in, err := DecodeAssignedInput(domainID, dm, e.GlobalInputIndex, e.SourceAccountBlockHash, codec.Phase1RuntimeConfig, nil)
+		if err != nil {
+			continue
+		}
+		e.InputChainValueAfter = foldInputs(a.chain[e.Ordinal-1], in)
+		a.chain[e.Ordinal] = e.InputChainValueAfter
+	}
+}
+
+func (a *fakeAssignments) answer(domainID uint32, height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 	a.calls = append(a.calls, assignmentCall{height: height, hash: hash, next: next})
 	if a.err != nil {
 		err := a.err
@@ -282,7 +328,8 @@ func TestNextDeterminismAndOrdering(t *testing.T) {
 	}
 
 	run := func() []Input {
-		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: build(), Assignments: &fakeAssignments{fn: assign}})
+		src := build()
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: src, Assignments: &fakeAssignments{src: src, fn: assign}})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -688,7 +735,7 @@ func TestNextAssignmentFaultLatches(t *testing.T) {
 	source := &fakeSource{frontier: 2, moms: moms}
 
 	// Settlement names all three sends, including the one for domain 2.
-	assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 		return []AssignmentEntry{
 			{Ordinal: 0, GlobalInputIndex: 0, SourceAccountBlockHash: testHash(1), SendMomentumHeight: 1},
 			{Ordinal: 1, GlobalInputIndex: 1, SourceAccountBlockHash: testHash(2), SendMomentumHeight: 1},
@@ -1046,7 +1093,7 @@ func TestErrSourceRead(t *testing.T) {
 	t.Run("latched failure is not a source read error", func(t *testing.T) {
 		source := &fakeSource{frontier: 10, moms: moms}
 		// The entry names a send the confirming momentum does not hold.
-		assignments := &fakeAssignments{fn: func(height uint64, _ types.Hash, next uint64) ([]AssignmentEntry, error) {
+		assignments := &fakeAssignments{src: source, fn: func(height uint64, _ types.Hash, next uint64) ([]AssignmentEntry, error) {
 			return []AssignmentEntry{{Ordinal: next, SourceAccountBlockHash: testHash(0x77), SendMomentumHeight: height}}, nil
 		}}
 		f, _ := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
@@ -1370,7 +1417,7 @@ func TestAssignmentAcceptedAndRejected(t *testing.T) {
 		}),
 	}
 	source := &fakeSource{frontier: 3, moms: moms}
-	assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 		return []AssignmentEntry{
 			{Ordinal: 0, GlobalInputIndex: 11, SourceAccountBlockHash: testHash(1), SendMomentumHeight: 2},
 			{Ordinal: 1, GlobalInputIndex: 14, SourceAccountBlockHash: testHash(3), SendMomentumHeight: 2},
@@ -1387,12 +1434,13 @@ func TestAssignmentAcceptedAndRejected(t *testing.T) {
 		idx  uint64
 		hash types.Hash
 	}{{11, testHash(1)}, {14, testHash(3)}} {
-		in, err := DecodeAssignedInput(1, moms[1], e.idx, e.hash, codec.Phase1RuntimeConfig)
+		in, err := DecodeAssignedInput(1, moms[1], e.idx, e.hash, codec.Phase1RuntimeConfig, nil)
 		if err != nil {
 			t.Fatalf("DecodeAssignedInput: %v", err)
 		}
 		want = append(want, in)
 	}
+	want[1].Ctx.MomentumInputOrdinal = 1
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("inputs = %+v, want %+v", got, want)
 	}
@@ -1443,7 +1491,7 @@ func TestAssignmentSendsAcrossHeights(t *testing.T) {
 		return nil
 	})
 	source := &fakeSource{frontier: 6, moms: moms}
-	assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 		return []AssignmentEntry{
 			{Ordinal: 0, GlobalInputIndex: 3, SourceAccountBlockHash: testHash(0x0A), SendMomentumHeight: 2},
 			{Ordinal: 1, GlobalInputIndex: 4, SourceAccountBlockHash: testHash(0x0B), SendMomentumHeight: 2},
@@ -1485,7 +1533,7 @@ func TestAssignmentFetchedHashMustMatchFollowed(t *testing.T) {
 		newMomentum(2, momHash(1), []*nom.AccountBlock{receiveBlock(2)}),
 	}
 	source := &fakeSource{frontier: 10, moms: moms, perCallCap: 1}
-	assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 		if height == 1 {
 			return []AssignmentEntry{{Ordinal: next, GlobalInputIndex: 0, SourceAccountBlockHash: testHash(0x0A), SendMomentumHeight: 1}}, nil
 		}
@@ -1581,7 +1629,7 @@ func TestAssignmentFaults(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			source := &fakeSource{frontier: 10, moms: tc.moms, perCallCap: tc.cap}
-			assignments := &fakeAssignments{fn: tc.fn}
+			assignments := &fakeAssignments{src: source, fn: tc.fn}
 			start := tc.start
 			if start == 0 {
 				start = 1
@@ -1653,7 +1701,7 @@ func TestAssignmentReadFailures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			source := &fakeSource{frontier: 6, moms: moms, fetchErr: tc.fetchErr}
 			first := true
-			assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+			assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 				if first {
 					first = false
 					return tc.first, tc.firstErr
@@ -1696,7 +1744,7 @@ func TestAssignmentReadFailureWithBufferedInputs(t *testing.T) {
 	})
 	source := &fakeSource{frontier: 3, moms: moms}
 	failed := false
-	assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 		if height == 2 && !failed {
 			failed = true
 			return nil, errors.New("down")
@@ -1738,7 +1786,7 @@ func TestAssignmentFirstOrdinalMismatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			moms := []*nom.DetailedMomentum{newMomentum(1, types.Hash{}, []*nom.AccountBlock{sendBlock(1, 1, 1, 1), sendBlock(2, 1, 2, 1), receiveBlock(1)})}
 			source := &fakeSource{frontier: 2, moms: moms}
-			assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+			assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 				return []AssignmentEntry{
 					{Ordinal: tc.first, GlobalInputIndex: 0, SourceAccountBlockHash: testHash(1), SendMomentumHeight: 1},
 					{Ordinal: tc.first + 1, GlobalInputIndex: 1, SourceAccountBlockHash: testHash(2), SendMomentumHeight: 1},
@@ -1807,7 +1855,7 @@ func capChain() (*fakeSource, *fakeAssignments) {
 		newMomentum(2, momHash(1), []*nom.AccountBlock{sendBlock(2, 2, 0x0B, 1), receiveBlock(2)}),
 	}
 	source := &fakeSource{frontier: 3, moms: moms}
-	assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 		return []AssignmentEntry{
 			{Ordinal: 0, GlobalInputIndex: 0, SourceAccountBlockHash: testHash(0x0A), SendMomentumHeight: 1},
 			{Ordinal: 1, GlobalInputIndex: 1, SourceAccountBlockHash: testHash(0x0B), SendMomentumHeight: 2},
@@ -1888,7 +1936,7 @@ func walkChain(n uint64) (*fakeSource, *fakeAssignments) {
 		return nil
 	})
 	source := &fakeSource{frontier: n + 1, moms: moms}
-	assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 		return []AssignmentEntry{
 			{Ordinal: 0, GlobalInputIndex: 0, SourceAccountBlockHash: testHash(0x0A), SendMomentumHeight: 2},
 			{Ordinal: 1, GlobalInputIndex: 1, SourceAccountBlockHash: testHash(0x0C), SendMomentumHeight: 5},
@@ -1917,7 +1965,7 @@ func readChain(firstHash types.Hash, firstHeight uint64, secondHash types.Hash, 
 		return nil
 	})
 	source := &fakeSource{frontier: 9, moms: moms}
-	assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 		e := AssignmentEntry{Ordinal: next, GlobalInputIndex: next, SourceAccountBlockHash: firstHash, SendMomentumHeight: firstHeight}
 		if height == 8 {
 			e.SourceAccountBlockHash, e.SendMomentumHeight = secondHash, secondHeight
@@ -2029,7 +2077,7 @@ func TestWalkTopMismatch(t *testing.T) {
 		return nil
 	})
 	source := &fakeSource{frontier: 6, moms: moms}
-	assignments := &fakeAssignments{fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+	assignments := &fakeAssignments{src: source, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
 		if height == 3 {
 			return []AssignmentEntry{{Ordinal: next, GlobalInputIndex: 0, SourceAccountBlockHash: testHash(0x0B), SendMomentumHeight: 3}}, nil
 		}
@@ -2225,6 +2273,445 @@ func TestWalkEdgeChecks(t *testing.T) {
 			}
 			if f.nextHeight != 8 {
 				t.Fatalf("nextHeight = %d, want 8", f.nextHeight)
+			}
+		})
+	}
+}
+
+// foldInputs folds one input's record into the chain value prev.
+func foldInputs(prev types.Hash, in Input) types.Hash {
+	return codec.NextInputChainValue(prev, codec.InputRecord{
+		InputEncoding:  in.Payload,
+		MomentumHeight: in.Ctx.MomentumHeight,
+		MomentumTime:   in.Ctx.MomentumTime,
+		MomentumHash:   in.Ctx.MomentumHash,
+		L1Sender:       in.Ctx.L1Sender,
+		UsedPlasma:     in.Ctx.UsedPlasma,
+		Fee:            in.Fee,
+	})
+}
+
+// chainAfter returns the chain value after each input.
+func chainAfter(ins []Input) []types.Hash {
+	var prev types.Hash
+	out := make([]types.Hash, len(ins))
+	for i, in := range ins {
+		prev = foldInputs(prev, in)
+		out[i] = prev
+	}
+	return out
+}
+
+func TestFollowerInputChain(t *testing.T) {
+	moms := []*nom.DetailedMomentum{
+		newMomentum(1, types.Hash{}, nil),
+		newMomentum(2, momHash(1), []*nom.AccountBlock{
+			sendBlock(1, 2, 1, 1),
+			sendBlock(2, 2, 2, 1),
+			sendBlock(3, 2, 3, 2),
+			receiveBlock(2),
+		}),
+		newMomentum(3, momHash(2), []*nom.AccountBlock{
+			sendBlock(4, 3, 4, 1),
+			receiveBlock(3),
+		}),
+	}
+	build := func(withValues func([]AssignmentEntry)) *Follower {
+		source := &fakeSource{frontier: 4, moms: moms}
+		assignments := &fakeAssignments{src: source}
+		if withValues != nil {
+			def := &fakeAssignments{src: source}
+			assignments.fn = func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+				entries, err := def.Assignment(1, height, hash, next)
+				withValues(entries)
+				return entries, err
+			}
+		}
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return f
+	}
+
+	f := build(nil)
+	got := drain(t, f)
+	if len(got) != 3 {
+		t.Fatalf("got %d inputs, want 3", len(got))
+	}
+	for i, want := range []uint32{0, 1, 0} {
+		if got[i].Ctx.MomentumInputOrdinal != want {
+			t.Fatalf("input %d: MomentumInputOrdinal %d, want %d", i, got[i].Ctx.MomentumInputOrdinal, want)
+		}
+	}
+	v := chainAfter(got)
+	if cp, ok := f.Checkpoint(); !ok || cp.Trail != (InputTrail{ChainValue: v[2], MomentumHeight: 3, MomentumOrdinal: 0}) {
+		t.Fatalf("Checkpoint = (%+v, %v), want trail {%x 3 0}", cp, ok, v[2])
+	}
+
+	// Entries are filled in call order: heights 2 then 3.
+	fill := func(vals []types.Hash) func([]AssignmentEntry) {
+		return func(entries []AssignmentEntry) {
+			for i := range entries {
+				entries[i].InputChainValueAfter = vals[entries[i].Ordinal]
+			}
+		}
+	}
+	if drained := drain(t, build(fill(v))); len(drained) != 3 {
+		t.Fatalf("matching values: got %d inputs, want 3", len(drained))
+	}
+
+	bad := append([]types.Hash(nil), v...)
+	bad[1][0] ^= 0xff
+	f = build(fill(bad))
+	emitted, err := drainErr(f)
+	if err == nil {
+		t.Fatal("drained without the chain fault")
+	}
+	if len(emitted) != 0 {
+		t.Fatalf("emitted %d inputs, want none from the faulting momentum", len(emitted))
+	}
+	if !errors.Is(err, ErrAssignmentFault) || !strings.Contains(err.Error(), "input chain value") {
+		t.Fatalf("err = %v, want ErrAssignmentFault naming the input chain value", err)
+	}
+	if _, _, err2 := f.Next(); err2 == nil || err2.Error() != err.Error() {
+		t.Fatalf("second Next err = %v, want %v", err2, err)
+	}
+}
+
+func TestFollowerTrailAcrossResume(t *testing.T) {
+	a, b := sendBlock(1, 2, 1, 1), sendBlock(2, 2, 2, 1)
+	moms := []*nom.DetailedMomentum{
+		newMomentum(1, types.Hash{}, nil),
+		newMomentum(2, momHash(1), []*nom.AccountBlock{a, b, receiveBlock(2)}),
+		newMomentum(3, momHash(2), []*nom.AccountBlock{receiveBlock(3)}),
+	}
+	var ins []Input
+	for i, blk := range []*nom.AccountBlock{a, b} {
+		in, err := DecodeAssignedInput(1, moms[1], uint64(i), blk.Hash, codec.Phase1RuntimeConfig, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Ctx.MomentumInputOrdinal = uint32(i)
+		ins = append(ins, in)
+	}
+	v := chainAfter(ins)
+	entryA := AssignmentEntry{Ordinal: 0, GlobalInputIndex: 0, SourceAccountBlockHash: a.Hash, SendMomentumHeight: 2}
+	entryB := AssignmentEntry{Ordinal: 1, GlobalInputIndex: 1, SourceAccountBlockHash: b.Hash, SendMomentumHeight: 2, InputChainValueAfter: v[1]}
+	fn := func(height uint64, _ types.Hash, _ uint64) ([]AssignmentEntry, error) {
+		if height == 2 {
+			return []AssignmentEntry{entryA}, nil
+		}
+		return []AssignmentEntry{entryB}, nil
+	}
+	newF := func(cfg Config) *Follower {
+		cfg.RuntimeConfig, cfg.DomainID, cfg.ConfirmationDepth = codec.Phase1RuntimeConfig, 1, 1
+		src := &fakeSource{frontier: 4, moms: moms}
+		cfg.Source = src
+		cfg.Assignments = &fakeAssignments{src: src, fn: fn}
+		f, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return f
+	}
+
+	got := drain(t, newF(Config{StartHeight: 1}))
+	if len(got) != 2 || got[1].Ctx.MomentumInputOrdinal != 1 {
+		t.Fatalf("fresh follower inputs = %+v, want two with ordinals 0, 1", got)
+	}
+	resumed := drain(t, newF(Config{StartHeight: 3, StartOrdinal: 1, StartTrail: InputTrail{ChainValue: v[0], MomentumHeight: 2, MomentumOrdinal: 0}}))
+	if len(resumed) != 1 || resumed[0].Ctx.MomentumInputOrdinal != 1 {
+		t.Fatalf("resumed inputs = %+v, want one with ordinal 1", resumed)
+	}
+}
+
+// --- chunked inputs ---
+
+// chunkedSet is one finalize with its Start and single chunk send, from one caller. key makes
+// every hash, height and payload distinct.
+type chunkedSet struct {
+	s, c, f *nom.AccountBlock
+	payload []byte
+}
+
+func newChunkedSet(t *testing.T, key byte) chunkedSet {
+	t.Helper()
+	payload := bytes.Repeat([]byte{key}, 50+int(key))
+	hash := types.NewHash(payload)
+	set := chunkedSet{payload: payload}
+	set.s = startSend(t, 1, testHash(0x33), 1000, hash, uint64(len(payload)), 1)
+	set.c = chunkSend(t, 0, 1, hash, 0, payload)
+	set.f = chunkedUserSend(0xC0, pack(t, definition.SettlementChunkedInputFinalizeMethodName, uint32(1), hash), 300)
+	set.s.Hash, set.c.Hash, set.f.Hash = testHash(0xA0+key), testHash(0xB0+key), testHash(0xC0+key)
+	set.s.Height, set.c.Height, set.f.Height = uint64(key)*3, uint64(key)*3+1, uint64(key)*3+2
+	return set
+}
+
+// refs names the Start and chunk sends as sitting in the momentum at height h.
+func (c chunkedSet) refs(h uint64) []SendRef {
+	return []SendRef{{Hash: c.s.Hash, Height: h}, {Hash: c.c.Hash, Height: h}}
+}
+
+// valueAfter is the input chain value after the finalize, on a chain value prev.
+func (c chunkedSet) valueAfter(t *testing.T, prev types.Hash, at *nom.DetailedMomentum) types.Hash {
+	t.Helper()
+	in, err := DecodeAssignedInput(1, at, 0, c.f.Hash, codec.Phase1RuntimeConfig, []*nom.AccountBlock{c.s, c.c})
+	if err != nil {
+		t.Fatalf("DecodeAssignedInput: %v", err)
+	}
+	return foldInputs(prev, in)
+}
+
+func TestFollowerChunkedInput(t *testing.T) {
+	set := newChunkedSet(t, 1)
+	build := func(refs []SendRef) (*fakeSource, *fakeAssignments) {
+		moms := chain(1, 5, func(h uint64) []*nom.AccountBlock {
+			switch h {
+			case 2:
+				return []*nom.AccountBlock{set.s, set.c}
+			case 4:
+				return []*nom.AccountBlock{set.f, receiveBlock(4)}
+			}
+			return nil
+		})
+		source := &fakeSource{frontier: 5, moms: moms}
+		value := set.valueAfter(t, types.Hash{}, moms[3])
+		assignments := &fakeAssignments{src: source, noValues: true, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+			if height != 4 {
+				return nil, nil
+			}
+			return []AssignmentEntry{{Ordinal: next, GlobalInputIndex: next, SourceAccountBlockHash: set.f.Hash, SendMomentumHeight: 4, InputChainValueAfter: value, Chunked: refs}}, nil
+		}}
+		return source, assignments
+	}
+	follow := func(start uint64, source *fakeSource, assignments *fakeAssignments) *Follower {
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: start, Source: source, Assignments: assignments})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return f
+	}
+
+	t.Run("sends in the same read", func(t *testing.T) {
+		source, assignments := build(set.refs(2))
+		ins := drain(t, follow(1, source, assignments))
+		if len(ins) != 1 || !bytes.Equal(ins[0].Ctx.SourceData, set.payload) {
+			t.Fatalf("inputs = %+v, want one with the assembled payload", ins)
+		}
+		if want := []uint64{1}; !reflect.DeepEqual(source.heights, want) {
+			t.Fatalf("read heights = %v, want only the ranged read %v", source.heights, want)
+		}
+	})
+
+	t.Run("sends below the read reached by the linked walk", func(t *testing.T) {
+		source, assignments := build(set.refs(2))
+		ins := drain(t, follow(4, source, assignments))
+		if len(ins) != 1 || !bytes.Equal(ins[0].Ctx.SourceData, set.payload) {
+			t.Fatalf("inputs = %+v, want one with the assembled payload", ins)
+		}
+		if want := []uint64{4, 2}; !reflect.DeepEqual(source.heights, want) {
+			t.Fatalf("read heights = %v, want the ranged read and the walk from 2: %v", source.heights, want)
+		}
+	})
+
+	t.Run("a ref whose hash is not in the momentum", func(t *testing.T) {
+		refs := set.refs(2)
+		refs[1].Hash = testHash(0x99)
+		source, assignments := build(refs)
+		_, ok, err := follow(1, source, assignments).Next()
+		if ok || !errors.Is(err, ErrAssignmentFault) || errors.Is(err, ErrSourceRead) {
+			t.Fatalf("Next: got (ok=%v, err=%v), want an assignment fault that is not a read failure", ok, err)
+		}
+	})
+
+	t.Run("a ref above the confirming momentum", func(t *testing.T) {
+		refs := set.refs(2)
+		refs[1].Height = 5
+		source, assignments := build(refs)
+		_, ok, err := follow(1, source, assignments).Next()
+		if ok || !errors.Is(err, ErrSourceRead) {
+			t.Fatalf("Next: got (ok=%v, err=%v), want ErrSourceRead", ok, err)
+		}
+	})
+
+	t.Run("a ref at height 0", func(t *testing.T) {
+		refs := set.refs(2)
+		refs[0].Height = 0
+		source, assignments := build(refs)
+		_, ok, err := follow(1, source, assignments).Next()
+		if ok || !errors.Is(err, ErrSourceRead) {
+			t.Fatalf("Next: got (ok=%v, err=%v), want ErrSourceRead", ok, err)
+		}
+	})
+
+	t.Run("a live finalize with no refs faults at decode", func(t *testing.T) {
+		source, assignments := build(nil)
+		f := follow(1, source, assignments)
+		_, ok, err := f.Next()
+		if ok || !errors.Is(err, ErrAssignmentFault) || !strings.Contains(err.Error(), "the finalize names no chunk sends") {
+			t.Fatalf("Next: got (ok=%v, err=%v), want an assignment fault naming the missing chunk sends", ok, err)
+		}
+	})
+
+	t.Run("a ref from another momentum than the send", func(t *testing.T) {
+		source, assignments := build(set.refs(3))
+		_, ok, err := follow(1, source, assignments).Next()
+		if ok || !errors.Is(err, ErrAssignmentFault) {
+			t.Fatalf("Next: got (ok=%v, err=%v), want an assignment fault", ok, err)
+		}
+	})
+}
+
+// linkWindowChain builds momenta 1..n where heights 105 and 106 hold a finalize each and
+// momentum 5 holds both Starts and chunks. Every momentum holds a Settlement block.
+func linkWindowChain(t *testing.T) (*fakeSource, *fakeAssignments, []chunkedSet) {
+	t.Helper()
+	sets := []chunkedSet{newChunkedSet(t, 1), newChunkedSet(t, 2)}
+	moms := chain(1, 110, func(h uint64) []*nom.AccountBlock {
+		switch h {
+		case 5:
+			return []*nom.AccountBlock{sets[0].s, sets[0].c, sets[1].s, sets[1].c, receiveBlock(h)}
+		case 105:
+			return []*nom.AccountBlock{sets[0].f, receiveBlock(h)}
+		case 106:
+			return []*nom.AccountBlock{sets[1].f, receiveBlock(h)}
+		}
+		return []*nom.AccountBlock{receiveBlock(h)}
+	})
+	source := &fakeSource{frontier: 105, moms: moms}
+	first := sets[0].valueAfter(t, types.Hash{}, moms[104])
+	second := sets[1].valueAfter(t, first, moms[105])
+	assignments := &fakeAssignments{src: source, noValues: true, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+		switch height {
+		case 105:
+			return []AssignmentEntry{{Ordinal: next, SourceAccountBlockHash: sets[0].f.Hash, SendMomentumHeight: 105, InputChainValueAfter: first, Chunked: sets[0].refs(5)}}, nil
+		case 106:
+			return []AssignmentEntry{{Ordinal: next, SourceAccountBlockHash: sets[1].f.Hash, SendMomentumHeight: 106, InputChainValueAfter: second, Chunked: sets[1].refs(5)}}, nil
+		}
+		return nil, nil
+	}}
+	return source, assignments, sets
+}
+
+// readsAt counts the reads in calls[from:] that start at height with count.
+func readsAt(source *fakeSource, from int, height, count uint64) int {
+	n := 0
+	for i := from; i < len(source.heights); i++ {
+		if source.heights[i] == height && source.counts[i] == count {
+			n++
+		}
+	}
+	return n
+}
+
+func TestFollowerLinkWindowAcrossReads(t *testing.T) {
+	t.Run("a tip-following follower reads each chunk momentum once", func(t *testing.T) {
+		source, assignments, sets := linkWindowChain(t)
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if ins := drain(t, f); len(ins) != 0 {
+			t.Fatalf("first drain emitted %d inputs, want 0", len(ins))
+		}
+		if want := []uint64{1}; !reflect.DeepEqual(source.heights, want) || source.counts[0] != 104 {
+			t.Fatalf("first drain reads heights %v counts %v, want one read of 104 from 1", source.heights, source.counts)
+		}
+
+		for i, frontier := range []uint64{106, 107} {
+			mark := len(source.heights)
+			source.frontier = frontier
+			ins := drain(t, f)
+			if len(ins) != 1 || !bytes.Equal(ins[0].Ctx.SourceData, sets[i].payload) {
+				t.Fatalf("finalize %d: inputs = %+v, want one with its payload", i, ins)
+			}
+			if n := readsAt(source, mark, 5, 1); n != 1 {
+				t.Fatalf("finalize %d: %d reads of (5, 1), want 1; reads %v counts %v", i, n, source.heights[mark:], source.counts[mark:])
+			}
+			for j := mark; j < len(source.heights); j++ {
+				if source.heights[j] < 105 && source.counts[j] != 1 {
+					t.Fatalf("finalize %d: read (%d, %d) walks below the window", i, source.heights[j], source.counts[j])
+				}
+				if source.heights[j] != 5 && source.heights[j] < 105 {
+					t.Fatalf("finalize %d: read at %d, want only 5 below 105", i, source.heights[j])
+				}
+			}
+		}
+	})
+
+	t.Run("an empty window falls back to the walk", func(t *testing.T) {
+		source, assignments, sets := linkWindowChain(t)
+		source.frontier = 106
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 105, Source: source, Assignments: assignments})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ins := drain(t, f)
+		if len(ins) != 1 || !bytes.Equal(ins[0].Ctx.SourceData, sets[0].payload) {
+			t.Fatalf("inputs = %+v, want one with the first payload", ins)
+		}
+		if n := readsAt(source, 0, 5, 101); n != 1 {
+			t.Fatalf("%d walk reads of (5, 101), want 1; reads %v counts %v", n, source.heights, source.counts)
+		}
+	})
+}
+
+// The window keeps the last linkWindow consumed momentum hashes: a chunk momentum at its
+// lowest height is read alone, and one a height below is reached by the walk.
+func TestFollowerLinkWindowTrim(t *testing.T) {
+	const consumed = 2*constants.ChunkedInputExpiryWindow + 1
+	for _, tc := range []struct {
+		name   string
+		refAt  uint64
+		single bool
+	}{
+		{"lowest height of the window", consumed - constants.ChunkedInputExpiryWindow + 1, true},
+		{"one below the window", consumed - constants.ChunkedInputExpiryWindow, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := newChunkedSet(t, 1)
+			top := uint64(consumed + 1)
+			var finalize *nom.DetailedMomentum
+			moms := chain(1, int(top), func(h uint64) []*nom.AccountBlock {
+				switch h {
+				case tc.refAt:
+					return []*nom.AccountBlock{set.s, set.c}
+				case top:
+					return []*nom.AccountBlock{set.f, receiveBlock(h)}
+				}
+				return nil
+			})
+			finalize = moms[top-1]
+			value := set.valueAfter(t, types.Hash{}, finalize)
+			source := &fakeSource{frontier: top, moms: moms}
+			assignments := &fakeAssignments{src: source, noValues: true, fn: func(height uint64, hash types.Hash, next uint64) ([]AssignmentEntry, error) {
+				if height != top {
+					return nil, nil
+				}
+				return []AssignmentEntry{{Ordinal: next, SourceAccountBlockHash: set.f.Hash, SendMomentumHeight: top, InputChainValueAfter: value, Chunked: set.refs(tc.refAt)}}, nil
+			}}
+			f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if ins := drain(t, f); len(ins) != 0 {
+				t.Fatalf("first drain emitted %d inputs, want 0", len(ins))
+			}
+			mark := len(source.heights)
+			source.frontier = top + 1
+			ins := drain(t, f)
+			if len(ins) != 1 || !bytes.Equal(ins[0].Ctx.SourceData, set.payload) {
+				t.Fatalf("inputs = %+v, want one with the payload", ins)
+			}
+			var atRef []uint64
+			for j := mark; j < len(source.heights); j++ {
+				if source.heights[j] == tc.refAt {
+					atRef = append(atRef, source.counts[j])
+				}
+			}
+			if len(atRef) != 1 || (atRef[0] == 1) != tc.single {
+				t.Fatalf("reads at %d have counts %v, want one read, single = %v", tc.refAt, atRef, tc.single)
 			}
 		})
 	}

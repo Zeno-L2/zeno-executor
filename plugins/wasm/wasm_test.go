@@ -1,8 +1,6 @@
 package wasm
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -99,11 +97,11 @@ func encodeInput(t *testing.T, args codec.InputArgs) []byte {
 	return b
 }
 
-func TestDecodeInputAcceptsAllEightKinds(t *testing.T) {
+func TestDecodeInputAcceptsDefinedKinds(t *testing.T) {
 	p := newTestPlugin(t)
 
-	chunkData := []byte("chunk bytes")
-	chunkHash := hashOf(crypto.Hash(chunkData))
+	payloadData := []byte("chunked payload")
+	payloadHash := hashOf(crypto.Hash(payloadData))
 
 	cases := []struct {
 		name string
@@ -112,12 +110,8 @@ func TestDecodeInputAcceptsAllEightKinds(t *testing.T) {
 	}{
 		{"CallL2", codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1000}, domain.InputContext{}},
 		{"Deposit", codec.DepositArgs{TargetContract: types.Hash{1}, PlasmaLimit: 1000}, domain.InputContext{}},
-		{"DeployStart", codec.DeployStartArgs{CodeHash: types.Hash{2}, MetadataHash: types.Hash{3}, TotalSize: 100, ChunkCount: 1}, domain.InputContext{}},
-		{"DeployChunk", codec.DeployChunkArgs{CodeHash: types.Hash{2}, ChunkIndex: 0, ChunkHash: chunkHash}, domain.InputContext{SourceData: chunkData}},
-		{"DeployFinalize", codec.DeployFinalizeArgs{CodeHash: types.Hash{2}}, domain.InputContext{}},
-		{"Upgrade", codec.UpgradeArgs{ContractID: types.Hash{4}, NewCodeHash: types.Hash{5}}, domain.InputContext{}},
-		{"TransferOwnership", codec.TransferOwnershipArgs{ContractID: types.Hash{6}, NewOwner: types.Address{7}}, domain.InputContext{}},
 		{"BuyStorage", codec.BuyStorageArgs{ContractID: types.Hash{8}, Bytes: 4096}, domain.InputContext{}},
+		{"ChunkedInputFinalize", codec.ChunkedInputFinalizeArgs{TargetContract: types.Hash{1}, PlasmaLimit: 1000, PayloadHash: payloadHash, TotalSize: uint64(len(payloadData))}, domain.InputContext{SourceData: payloadData}},
 	}
 
 	for _, tc := range cases {
@@ -144,21 +138,75 @@ func TestDecodeInputAcceptsAllEightKinds(t *testing.T) {
 func TestDecodeInputUnsupportedKindNoError(t *testing.T) {
 	p := newTestPlugin(t)
 
-	// input_kind = 8 is outside the implemented set {0..7}; the tail is
-	// irrelevant since codec.DecodeInput rejects on the kind byte
-	// before reading it.
-	payload := append([]byte{8}, make([]byte, 32)...)
+	// input_kind 2 to 6 (retired) and 9 are outside the implemented set
+	// {0, 1, 7, 8}; the tail is irrelevant since codec.DecodeInput
+	// rejects on the kind byte before reading it.
+	for _, kind := range []byte{2, 3, 4, 5, 6, 9} {
+		prefix := append([]byte{kind}, make([]byte, 32)...)
+		for _, payload := range [][]byte{prefix, append(append([]byte{}, prefix...), make([]byte, 52)...)} {
+			got, err := p.DecodeInput(domain.InputContext{}, payload)
+			if err != nil {
+				t.Fatalf("kind %d, %d bytes: DecodeInput: got error %v, want nil (unsupported kind is a value, not a halt)", kind, len(payload), err)
+			}
+			in, ok := got.(Input)
+			if !ok {
+				t.Fatalf("kind %d, %d bytes: DecodeInput: got %T, want wasm.Input", kind, len(payload), got)
+			}
+			if !in.Unsupported {
+				t.Fatalf("kind %d, %d bytes: DecodeInput: Unsupported = false, want true", kind, len(payload))
+			}
+		}
+	}
+}
 
-	got, err := p.DecodeInput(domain.InputContext{}, payload)
+func TestApplyRetiredKindsUnsupported(t *testing.T) {
+	p := newTestPlugin(t)
+
+	for kind := byte(2); kind <= 6; kind++ {
+		prefix := append([]byte{kind}, make([]byte, 32)...)
+		for _, payload := range [][]byte{prefix, append(append([]byte{}, prefix...), make([]byte, 52)...)} {
+			state := &mapState{}
+			in, err := p.DecodeInput(domain.InputContext{GlobalInputIndex: 3, L1Sender: types.Address{1}}, payload)
+			if err != nil {
+				t.Fatalf("kind %d, %d bytes: DecodeInput: %v", kind, len(payload), err)
+			}
+			eff, err := p.Apply(state, in)
+			if err != nil {
+				t.Fatalf("kind %d, %d bytes: Apply: %v", kind, len(payload), err)
+			}
+			if eff.Status != codec.StatusUnsupportedOperation {
+				t.Fatalf("kind %d, %d bytes: Status = %v, want StatusUnsupportedOperation", kind, len(payload), eff.Status)
+			}
+			if eff.GasUsed != 0 || eff.ContractID != (types.Hash{}) || eff.CodeHash != (types.Hash{}) {
+				t.Fatalf("kind %d, %d bytes: GasUsed/ContractID/CodeHash = %d/%x/%x, want 0/zero/zero", kind, len(payload), eff.GasUsed, eff.ContractID, eff.CodeHash)
+			}
+			if len(eff.OutboxMessages) != 0 {
+				t.Fatalf("kind %d, %d bytes: OutboxMessages = %+v, want none", kind, len(payload), eff.OutboxMessages)
+			}
+			if len(state.reads) != 0 {
+				t.Fatalf("kind %d, %d bytes: reads = %v, want none", kind, len(payload), state.reads)
+			}
+		}
+	}
+}
+
+// A kind-8 input decodes as a defined kind only with SourceData.
+func TestDecodeInputChunkedFinalizeRequiresSourceData(t *testing.T) {
+	p := newTestPlugin(t)
+	payload := encodeInput(t, codec.ChunkedInputFinalizeArgs{TargetContract: types.Hash{1}, PlasmaLimit: 1000, PayloadHash: types.Hash{2}, TotalSize: 4096})
+	if _, err := p.DecodeInput(domain.InputContext{}, payload); err == nil || !strings.Contains(err.Error(), "requires non-empty SourceData") {
+		t.Fatalf("DecodeInput without SourceData: got %v, want a requires non-empty SourceData error", err)
+	}
+	got, err := p.DecodeInput(domain.InputContext{SourceData: make([]byte, 4096)}, payload)
 	if err != nil {
-		t.Fatalf("DecodeInput: got error %v, want nil (unsupported kind is a value, not a halt)", err)
+		t.Fatalf("DecodeInput: %v", err)
 	}
 	in, ok := got.(Input)
-	if !ok {
-		t.Fatalf("DecodeInput: got %T, want wasm.Input", got)
+	if !ok || in.Unsupported {
+		t.Fatalf("DecodeInput: got %T, Unsupported = %v, want a supported wasm.Input", got, ok && in.Unsupported)
 	}
-	if !in.Unsupported {
-		t.Fatal("DecodeInput: Unsupported = false, want true for input_kind = 8")
+	if _, ok := in.Args.(codec.ChunkedInputFinalizeArgs); !ok {
+		t.Fatalf("DecodeInput: Args = %T, want codec.ChunkedInputFinalizeArgs", in.Args)
 	}
 }
 
@@ -176,31 +224,6 @@ func TestDecodeInputHaltsOnMalformedEncoding(t *testing.T) {
 	}
 }
 
-func TestDecodeInputHaltsOnChunkHashMismatch(t *testing.T) {
-	p := newTestPlugin(t)
-
-	args := codec.DeployChunkArgs{CodeHash: types.Hash{2}, ChunkIndex: 0, ChunkHash: types.Hash{0xAA}}
-	payload := encodeInput(t, args)
-	ctx := domain.InputContext{SourceData: []byte("does not hash to ChunkHash")}
-
-	if _, err := p.DecodeInput(ctx, payload); err == nil {
-		t.Fatal("DecodeInput: got nil error for a chunk_hash mismatch, want a halt error")
-	}
-}
-
-func TestDecodeInputHaltsOnOversizedChunk(t *testing.T) {
-	p := newTestPlugin(t)
-
-	data := make([]byte, MaxDeployChunkData+1)
-	args := codec.DeployChunkArgs{CodeHash: types.Hash{2}, ChunkIndex: 0, ChunkHash: hashOf(crypto.Hash(data))}
-	payload := encodeInput(t, args)
-	ctx := domain.InputContext{SourceData: data}
-
-	if _, err := p.DecodeInput(ctx, payload); err == nil {
-		t.Fatal("DecodeInput: got nil error for an oversized chunk, want a halt error")
-	}
-}
-
 func TestDecodeInputHaltsOnUnexpectedSourceData(t *testing.T) {
 	p := newTestPlugin(t)
 
@@ -209,18 +232,7 @@ func TestDecodeInputHaltsOnUnexpectedSourceData(t *testing.T) {
 	ctx := domain.InputContext{SourceData: []byte("not allowed on kind 0")}
 
 	if _, err := p.DecodeInput(ctx, payload); err == nil {
-		t.Fatal("DecodeInput: got nil error for SourceData on a non-kind-3 input, want a halt error")
-	}
-}
-
-func TestDecodeInputHaltsOnMissingSourceDataForKind3(t *testing.T) {
-	p := newTestPlugin(t)
-
-	args := codec.DeployChunkArgs{CodeHash: types.Hash{2}, ChunkIndex: 0, ChunkHash: types.Hash{0xAA}}
-	payload := encodeInput(t, args)
-
-	if _, err := p.DecodeInput(domain.InputContext{}, payload); err == nil {
-		t.Fatal("DecodeInput: got nil error for empty SourceData on kind 3, want a halt error")
+		t.Fatal("DecodeInput: got nil error for SourceData on a non-kind-8 input, want a halt error")
 	}
 }
 
@@ -251,98 +263,6 @@ func TestChainIDMatchesFormulaAndIsPerNetwork(t *testing.T) {
 	t.Cleanup(func() { _ = p3.Close() })
 	if p1.chainID == p3.chainID {
 		t.Fatal("chainID is the same for two different network names, want distinct")
-	}
-}
-
-func TestDecodeInputAcceptsChunkAtMaxSize(t *testing.T) {
-	p := newTestPlugin(t)
-
-	data := make([]byte, MaxDeployChunkData)
-	args := codec.DeployChunkArgs{CodeHash: types.Hash{2}, ChunkIndex: 0, ChunkHash: hashOf(crypto.Hash(data))}
-	payload := encodeInput(t, args)
-	ctx := domain.InputContext{SourceData: data}
-
-	if _, err := p.DecodeInput(ctx, payload); err != nil {
-		t.Fatalf("DecodeInput: got error %v for a chunk exactly at MaxDeployChunkData, want nil", err)
-	}
-}
-
-func TestDecodeInputHaltsOnCodeStoreWriteFailure(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root bypasses directory permissions")
-	}
-	root := t.TempDir()
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: root, RuntimeConfig: codec.Phase1RuntimeConfig})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = p.Close() })
-
-	// Make the deploy-chunk subdirectory unwritable so the store's temp-file-then-rename write
-	// fails with a genuine I/O fault, distinct from the decode-time rejections above.
-	dir := filepath.Join(root, entryDeployChunk.dirName())
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatalf("chmod: %v", err)
-	}
-	t.Cleanup(func() { os.Chmod(dir, 0o755) })
-
-	data := []byte("chunk bytes")
-	args := codec.DeployChunkArgs{CodeHash: types.Hash{2}, ChunkIndex: 0, ChunkHash: hashOf(crypto.Hash(data))}
-	payload := encodeInput(t, args)
-	ctx := domain.InputContext{SourceData: data}
-
-	if _, err := p.DecodeInput(ctx, payload); err == nil {
-		t.Fatal("DecodeInput: got nil error when the code store cannot be written, want a halt error")
-	}
-}
-
-func TestDecodeInputKind3WritesChunkToStore(t *testing.T) {
-	p := newTestPlugin(t)
-
-	data := []byte("some module chunk")
-	args := codec.DeployChunkArgs{CodeHash: types.Hash{7}, ChunkIndex: 3, ChunkHash: hashOf(crypto.Hash(data))}
-	payload := encodeInput(t, args)
-	sender := types.Address{4, 5}
-	ctx := domain.InputContext{L1Sender: sender, SourceData: data}
-
-	if _, err := p.DecodeInput(ctx, payload); err != nil {
-		t.Fatalf("DecodeInput: %v", err)
-	}
-
-	got, ok, err := p.store.get(entryDeployChunk, deployChunkKey(sender, args.CodeHash, args.ChunkIndex))
-	if err != nil {
-		t.Fatalf("store.get: %v", err)
-	}
-	if !ok {
-		t.Fatal("store.get: chunk not found after DecodeInput")
-	}
-	if string(got) != string(data) {
-		t.Fatalf("store.get: chunk = %q, want %q", got, data)
-	}
-}
-
-func TestDecodeInputKind2WritesPendingRecord(t *testing.T) {
-	p := newTestPlugin(t)
-
-	args := codec.DeployStartArgs{CodeHash: types.Hash{9}, MetadataHash: types.Hash{10}, TotalSize: 12345, ChunkCount: 3}
-	payload := encodeInput(t, args)
-	sender := types.Address{1, 2, 3}
-	ctx := domain.InputContext{L1Sender: sender}
-
-	if _, err := p.DecodeInput(ctx, payload); err != nil {
-		t.Fatalf("DecodeInput: %v", err)
-	}
-
-	got, ok, err := p.store.get(entryPendingRecord, pendingRecordKey(sender, args.CodeHash))
-	if err != nil {
-		t.Fatalf("store.get: %v", err)
-	}
-	if !ok {
-		t.Fatal("store.get: pending record not found after DecodeInput")
-	}
-	want := encodePendingRecord(args.MetadataHash, args.TotalSize, args.ChunkCount, args.Metadata)
-	if string(got) != string(want) {
-		t.Fatalf("store.get: record = %x, want %x", got, want)
 	}
 }
 

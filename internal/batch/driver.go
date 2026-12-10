@@ -70,11 +70,12 @@ var (
 	// re-hash) failed to reproduce the bundle bytes DAHash commits.
 	ErrDAHashMismatch = errors.New("batch: DA bundle round-trip mismatch")
 	// ErrUnbatchable reports that the first input of a batch alone exceeds a per-batch cap.
-	// plugins/wasm's step 5a bounds each input's contract withdrawals per asset and its asset
-	// footprint, a lone input's capTotal is at most the cap step 5a checked it against, which
-	// its own capLimit covers, and Settlement bounds every cap by MaxBatchWithdrawalCeiling
-	// (go-zenon vm/constants/settlement.go:64), so its withdrawalDebit stays representable. This
-	// is unreachable in practice. Kept as a structural, fail-closed guard.
+	// plugins/wasm's step 5a bounds a lone input's footprint, holds its contract withdrawals
+	// per asset within the cap its own capLimit covers, and faults it when its withdrawals
+	// plus deposit refund in the deposit asset exceed 2^256 - 1. A failed input's only message
+	// is a refund of at most its deposit. So a lone input's withdrawalDebit and depositCredit
+	// both fit a codec.U256, and this is unreachable for the WASM plugin. Kept as a
+	// structural, fail-closed guard for any domain.
 	ErrUnbatchable = errors.New("batch: first input of a batch alone exceeds a per-batch cap")
 	// ErrEffectsInvariant reports that an input's Effects carried
 	// content that violates a committed invariant: a non-SUCCESS status
@@ -194,19 +195,8 @@ type applied struct {
 //     Nothing is lost by discarding: the store already carries their
 //     writes, and the recovery layer's rollback must restore the side
 //     effects a discarded record produced that it owns: the cursor and
-//     the state trie; and Domain.DecodeInput (called before any
-//     admission or cap decision) can mutate a domain plugin's own
-//     local, non-consensus store outside the state trie. The loop's
-//     call of domain.Pruner's Rewind after the rollback drops the
-//     prune bookkeeping such a decode wrote; chunks and pending
-//     records stay. Replay rewrites every chunk a canonical finalize
-//     assembles, because Settlement accepts a finalize only once every
-//     chunk is present.
-//     The unrepaired path: the retracted branch saw a pending record
-//     expire and accepted a second DeployContractStart from the same
-//     deployer for the same code_hash; that second record survives the
-//     rollback, and a canonical finalize for the first record assembles
-//     against it. Another deployer's start cannot reach the record.
+//     the state trie. A domain plugin's local store holds only
+//     content-addressed memo entries, which a rollback need not undo.
 //
 //   - After a *ledger.ReorgError, the caller MUST NOT reuse this Driver instance: it caches the
 //     store's current root (currentRoot) and only ever refreshes it from its own Store.Apply

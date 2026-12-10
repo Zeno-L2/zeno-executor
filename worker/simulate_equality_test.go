@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/trie"
 	"github.com/zenon-network/go-zenon/common/types"
 
@@ -252,16 +251,14 @@ func equalityRun(t *testing.T, v equalityVector, cfg codec.RuntimeConfig, pinVec
 		return b
 	}
 	metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
-	var metadataHash types.Hash
-	copy(metadataHash[:], crypto.Hash(metadata))
+	deployPayload := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: module}.Encode()
 	queue := &inputQueue{inputs: []ledger.Input{
-		{Ctx: domain.InputContext{GlobalInputIndex: 0, L1Sender: deployer}, Payload: encode(codec.DeployStartArgs{
-			CodeHash: preCodeHash, MetadataHash: metadataHash, TotalSize: uint64(len(module)), ChunkCount: 1, Metadata: metadata,
+		{Ctx: domain.InputContext{GlobalInputIndex: 0, L1Sender: deployer, SourceData: deployPayload}, Payload: encode(codec.ChunkedInputFinalizeArgs{
+			TargetContract: codec.WasmDeployer,
+			PlasmaLimit:    10_000_000,
+			PayloadHash:    types.NewHash(deployPayload),
+			TotalSize:      uint64(len(deployPayload)),
 		})},
-		{Ctx: domain.InputContext{GlobalInputIndex: 1, L1Sender: deployer, SourceData: module}, Payload: encode(codec.DeployChunkArgs{
-			CodeHash: preCodeHash, ChunkIndex: 0, ChunkHash: preCodeHash,
-		})},
-		{Ctx: domain.InputContext{GlobalInputIndex: 2, L1Sender: deployer}, Payload: encode(codec.DeployFinalizeArgs{CodeHash: preCodeHash})},
 	}}
 	driver, err := batch.New(batch.Config{
 		RuntimeConfig: cfg,

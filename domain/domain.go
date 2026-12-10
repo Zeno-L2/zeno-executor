@@ -93,6 +93,15 @@ type InputContext struct {
 	MomentumHash types.Hash
 	// L1Sender is the raw L1 sender address of the source account-block.
 	L1Sender types.Address
+	// InputKind is the input's input_kind ordinal.
+	InputKind codec.InputKind
+	// MomentumInputOrdinal is 0 for the domain's first input with this
+	// MomentumHeight, then one more for each later input with the same
+	// MomentumHeight.
+	MomentumInputOrdinal uint32
+	// UsedPlasma is the source account-block's UsedPlasma (go-zenon's
+	// TotalPlasma), which Settlement folds into the domain's input chain.
+	UsedPlasma uint64
 	// SourceData is domain-defined bytes from the source account-block that the domain's
 	// canonical input encoding does not carry (e.g. chunk bytes for a chunked deployment).
 	SourceData []byte
@@ -126,7 +135,8 @@ type Domain interface {
 	// binary — an internal or local-availability fault, never a consensus outcome; a
 	// deterministic decode-time rejection the domain wants recorded as a receipt (e.g. an
 	// unsupported input kind) is instead carried forward as an Input for Apply to turn into a
-	// status.
+	// status. DecodeInput MUST NOT write to any store, because the runtime never rewinds a
+	// domain's local state after a rollback.
 	DecodeInput(ctx InputContext, payload []byte) (Input, error)
 
 	// Apply is the pure state-transition function: deterministic, side-effect-free, and a
@@ -154,21 +164,6 @@ type Domain interface {
 	// hash-verified before use, exactly as the read rule requires. Apply MUST NOT read from, or
 	// write to, anything else in the environment.
 	Apply(state StateAccess, in Input) (Effects, error)
-}
-
-// Pruner is implemented by a domain whose local store keeps entries
-// that only inputs up to some globalInputIndex read.
-type Pruner interface {
-	// Rewind runs each time the runtime restores a position, before
-	// the domain decodes any input there. It deletes the bookkeeping
-	// that decodes of inputs above lastInputSeq wrote, or all of it
-	// when fresh, because those inputs are decoded again or were
-	// retracted. An error halts the domain.
-	Rewind(lastInputSeq uint64, fresh bool) error
-	// Prune runs after a commit. The runtime never applies an input
-	// at or below throughSeq again, and Prune deletes the entries
-	// only such inputs read. An error is a local I/O fault.
-	Prune(throughSeq uint64) error
 }
 
 // RelayPayload is one datum a Source watches on an external chain, destined to be posted to

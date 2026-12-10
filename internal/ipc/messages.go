@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"path/filepath"
 	"strconv"
 
@@ -887,14 +888,17 @@ func decodeCap(p []byte) (Message, error) {
 
 // --- Assignment ---
 
-// assignmentEntryLen is the wire size of one entry: three u64 fields and a 32-byte hash.
-const assignmentEntryLen = 8 + 8 + 32 + 8
+// assignmentEntryLen is the wire size of one entry: three u64 fields and two 32-byte hashes.
+const assignmentEntryLen = 8 + 8 + 32 + 8 + 32
+
+// sendRefLen is the wire size of one chunk send reference: a hash and a u64 height.
+const sendRefLen = 32 + 8
 
 func encodeAssignment(a Assignment) ([]byte, error) {
 	if uint64(len(a.Entries)) > math.MaxUint32 {
 		return nil, fmt.Errorf("%d entries exceed a u32 count", len(a.Entries))
 	}
-	w := &pwriter{buf: make([]byte, 0, 4+len(a.Entries)*assignmentEntryLen)}
+	w := &pwriter{buf: make([]byte, 0, 4+len(a.Entries)*(assignmentEntryLen+4))}
 	w.u32(uint32(len(a.Entries)))
 	for i, e := range a.Entries {
 		if e.SendMomentumHeight == 0 {
@@ -904,6 +908,18 @@ func encodeAssignment(a Assignment) ([]byte, error) {
 		w.u64(e.GlobalInputIndex)
 		w.raw(e.SourceAccountBlockHash[:])
 		w.u64(e.SendMomentumHeight)
+		w.raw(e.InputChainValueAfter[:])
+		if uint64(len(e.Chunked)) > math.MaxUint32 {
+			return nil, fmt.Errorf("entry %d has %d chunk refs, over a u32 count", i, len(e.Chunked))
+		}
+		w.u32(uint32(len(e.Chunked)))
+		for j, ref := range e.Chunked {
+			if ref.Height == 0 {
+				return nil, fmt.Errorf("entry %d chunk ref %d has momentum height 0", i, j)
+			}
+			w.raw(ref.Hash[:])
+			w.u64(ref.Height)
+		}
 	}
 	return w.buf, nil
 }
@@ -914,10 +930,13 @@ func decodeAssignment(p []byte) (Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	if uint64(n)*assignmentEntryLen != uint64(r.remaining()) {
+	if uint64(n)*(assignmentEntryLen+4) > uint64(r.remaining()) {
 		return nil, errPayload
 	}
 	if n == 0 {
+		if err := r.end(); err != nil {
+			return nil, err
+		}
 		return Assignment{}, nil
 	}
 	entries := make([]ledger.AssignmentEntry, n)
@@ -940,6 +959,39 @@ func decodeAssignment(p []byte) (Message, error) {
 		if e.SendMomentumHeight == 0 {
 			return nil, errPayload
 		}
+		valueBytes, err := r.fixed(32)
+		if err != nil {
+			return nil, err
+		}
+		copy(e.InputChainValueAfter[:], valueBytes)
+		refs, err := r.u32()
+		if err != nil {
+			return nil, err
+		}
+		if uint64(refs)*sendRefLen > uint64(r.remaining()) {
+			return nil, errPayload
+		}
+		if refs == 0 {
+			continue
+		}
+		e.Chunked = make([]ledger.SendRef, refs)
+		for j := range e.Chunked {
+			ref := &e.Chunked[j]
+			refHash, err := r.fixed(32)
+			if err != nil {
+				return nil, err
+			}
+			copy(ref.Hash[:], refHash)
+			if ref.Height, err = r.u64(); err != nil {
+				return nil, err
+			}
+			if ref.Height == 0 {
+				return nil, errPayload
+			}
+		}
+	}
+	if err := r.end(); err != nil {
+		return nil, err
 	}
 	return Assignment{Entries: entries}, nil
 }
@@ -1062,6 +1114,15 @@ func encodeAccepted(m Accepted) ([]byte, error) {
 		w.u8(e.DaMode)
 		w.u32(uint32(len(e.AssetFlowSummary)))
 		w.raw(e.AssetFlowSummary)
+		feeTotal := e.FeeTotal
+		if feeTotal == nil {
+			feeTotal = new(big.Int)
+		}
+		fee, err := codec.U256FromBig(feeTotal)
+		if err != nil {
+			return nil, fmt.Errorf("entry %d feeTotal: %w", i, err)
+		}
+		w.raw(fee[:])
 		w.u32(uint32(len(e.ProofData)))
 		w.raw(e.ProofData)
 	}
@@ -1109,6 +1170,11 @@ func decodeAccepted(p []byte) (Message, error) {
 		if e.AssetFlowSummary, err = r.lengthPrefixed(); err != nil {
 			return nil, err
 		}
+		feeBytes, err := r.fixed(32)
+		if err != nil {
+			return nil, err
+		}
+		e.FeeTotal = new(big.Int).SetBytes(feeBytes)
 		if e.ProofData, err = r.lengthPrefixed(); err != nil {
 			return nil, err
 		}

@@ -39,9 +39,10 @@ func NewZnndSenders(c *znnd.Client) ZnndSenders {
 // inputMethods names the Settlement methods whose sends are domain
 // inputs. Each takes domainId as its first argument.
 var inputMethods = map[string]bool{
-	definition.SettlementCallL2MethodName:     true,
-	definition.SettlementDepositMethodName:    true,
-	definition.SettlementBuyStorageMethodName: true,
+	definition.SettlementCallL2MethodName:               true,
+	definition.SettlementDepositMethodName:              true,
+	definition.SettlementBuyStorageMethodName:           true,
+	definition.SettlementChunkedInputFinalizeMethodName: true,
 }
 
 // Sender returns the address that sent the block hashed sendHash. A

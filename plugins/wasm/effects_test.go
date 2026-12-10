@@ -1425,3 +1425,68 @@ func TestSettleFaultsOnContentAboveLoweredBound(t *testing.T) {
 		})
 	}
 }
+
+// TestSettleStep5aDebitBound covers the bound on a contract withdrawal
+// in the deposit asset plus the deposit refund, which leaves in the same
+// asset and shares the batch's withdrawal debit.
+func TestSettleStep5aDebitBound(t *testing.T) {
+	const metered = uint64(1000)
+	maxU256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	U := withdrawalAsset(7)
+
+	settle := func(t *testing.T, withdrawn *big.Int, asset codec.AssetID, claimed uint64) (domain.Effects, codec.ContractEffects, settlement) {
+		t.Helper()
+		s := baseSettlement()
+		s.DepositAsset = U
+		s.DepositAmount = u256(2)
+		s.Caps = capFunc(func(codec.AssetID) (codec.U256, error) { return u256FromBig(t, maxU256), nil })
+		eff := validEffects(s, 0)
+		eff.Outbox = []codec.OutboxMessage{{
+			SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 0,
+			Target: codec.L1Withdrawal{RecipientL1: types.Address{1}, Asset: asset, Amount: u256FromBig(t, withdrawn)},
+		}}
+		eff.ClaimedDeposit = u256(claimed)
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
+		if err != nil {
+			t.Fatalf("settle: %v", err)
+		}
+		return got, eff, s
+	}
+
+	t.Run("RefundPushesPastMax", func(t *testing.T) {
+		got, eff, s := settle(t, maxU256, U, 1)
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
+		}
+		if want := s.refund(codec.U256{}, 0); !reflect.DeepEqual(got.OutboxMessages, want) {
+			t.Fatalf("OutboxMessages = %+v, want the full refund %+v", got.OutboxMessages, want)
+		}
+	})
+
+	t.Run("Boundary", func(t *testing.T) {
+		got, _, s := settle(t, new(big.Int).Sub(maxU256, big.NewInt(1)), U, 1)
+		if got.Status != codec.StatusSuccess || len(got.OutboxMessages) != 2 {
+			t.Fatalf("Status = %v with %d messages, want StatusSuccess with 2", got.Status, len(got.OutboxMessages))
+		}
+		if want := s.refund(u256(1), 1)[0]; !reflect.DeepEqual(got.OutboxMessages[1], want) {
+			t.Fatalf("second message = %+v, want the refund %+v", got.OutboxMessages[1], want)
+		}
+	})
+
+	t.Run("FullClaim", func(t *testing.T) {
+		got, _, _ := settle(t, maxU256, U, 2)
+		if got.Status != codec.StatusSuccess || len(got.OutboxMessages) != 1 {
+			t.Fatalf("Status = %v with %d messages, want StatusSuccess with 1", got.Status, len(got.OutboxMessages))
+		}
+	})
+
+	t.Run("OtherAsset", func(t *testing.T) {
+		got, _, s := settle(t, maxU256, withdrawalAsset(8), 1)
+		if got.Status != codec.StatusSuccess || len(got.OutboxMessages) != 2 {
+			t.Fatalf("Status = %v with %d messages, want StatusSuccess with 2", got.Status, len(got.OutboxMessages))
+		}
+		if want := s.refund(u256(1), 1)[0]; !reflect.DeepEqual(got.OutboxMessages[1], want) {
+			t.Fatalf("last message = %+v, want the refund %+v", got.OutboxMessages[1], want)
+		}
+	})
+}

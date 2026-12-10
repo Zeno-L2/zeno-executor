@@ -235,15 +235,9 @@ func servedHeightOf(st *workerState) uint64 {
 func commitmentFor(domainID uint32, executor types.Address, batchID, lastInputSeq uint64) codec.BatchCommitment {
 	return codec.BatchCommitment{
 		Versions: codec.Versions{
-			ProtocolVersion:        codec.ProtocolVersion,
-			RuntimeProfileVersion:  codec.RuntimeProfileVersion,
-			MeteringVersion:        codec.MeteringVersion,
-			SerializationVersion:   codec.SerializationVersion,
-			StateDiffVersion:       codec.StateDiffVersion,
-			ExecutionResultVersion: codec.ExecutionResultVersion,
-			ReceiptVersion:         codec.ReceiptVersion,
-			OutboxVersion:          codec.OutboxVersion,
-			DAModeVersion:          codec.DAModeVersion,
+			ProtocolVersion: codec.ProtocolVersion,
+			OutboxVersion:   codec.OutboxVersion,
+			DAModeVersion:   codec.DAModeVersion,
 		},
 		DomainID:          domainID,
 		BatchID:           batchID,
@@ -251,9 +245,7 @@ func commitmentFor(domainID uint32, executor types.Address, batchID, lastInputSe
 		LastInputSeq:      lastInputSeq,
 		PreStateRoot:      types.Hash{0x01},
 		PostStateRoot:     types.Hash{0x02},
-		InputRoot:         types.Hash{0x03},
 		ReceiptRoot:       types.Hash{0x04},
-		EventRoot:         types.Hash{0x05},
 		OutboxRoot:        types.Hash{0x06},
 		DAHash:            types.Hash{0x07},
 		DAMode:            1,
