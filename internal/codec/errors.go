@@ -8,6 +8,12 @@ import "errors"
 var (
 	// ErrTruncated is returned when fewer bytes remain than a fixed-width field requires.
 	ErrTruncated = errors.New("codec: truncated")
+	// ErrInvalidDAMode is returned for a batch commitment whose DAMode
+	// is not DAModeBestEffort.
+	ErrInvalidDAMode = errors.New("codec: invalid DA mode")
+	// ErrNonZeroSubmittedAtHeight is returned for a batch commitment
+	// whose wire submittedAtHeight is not 0.
+	ErrNonZeroSubmittedAtHeight = errors.New("codec: non-zero submittedAtHeight")
 	// ErrTrailingBytes is returned when a top-level decode does not consume the whole input.
 	ErrTrailingBytes = errors.New("codec: trailing bytes")
 	// ErrUnknownVersion is returned when a version field does not match the expected constant.
@@ -60,9 +66,6 @@ var (
 	// ErrRuntimeConfigOutOfBounds is returned when a decoded
 	// RuntimeConfig fails a bound Settlement applies at RegisterDomain.
 	ErrRuntimeConfigOutOfBounds = errors.New("codec: runtime config out of bounds")
-	// ErrRootsPresent is returned when bytes claiming to be a ContractEffects blob also parse
-	// as a 9-field ExecutionResult (i.e. carry preStateRoot/postStateRoot).
-	ErrRootsPresent = errors.New("codec: roots present")
 	// ErrInvalidPolicy is returned when a ContractMetadata's
 	// upgrade_policy is not one of the Policy* ordinals.
 	ErrInvalidPolicy = errors.New("codec: invalid upgrade policy")

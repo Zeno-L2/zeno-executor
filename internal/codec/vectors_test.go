@@ -135,6 +135,10 @@ func rejectSentinel(reason string) error {
 		return ErrInvalidProofSide
 	case "proof_mismatch":
 		return ErrProofMismatch
+	case "invalid_da_mode":
+		return ErrInvalidDAMode
+	case "non_zero_submitted_at_height":
+		return ErrNonZeroSubmittedAtHeight
 	default:
 		return nil
 	}
@@ -149,7 +153,7 @@ func TestConformanceVectors(t *testing.T) {
 			switch vec.ID {
 			case "CV-COMMIT-1":
 				testCommitAccept(t, vec)
-			case "CV-COMMIT-2":
+			case "CV-COMMIT-2", "CV-COMMIT-3", "CV-COMMIT-4":
 				testGenericReject(t, vec, func(b []byte) error { _, err := DecodeBatchCommitment(b); return err })
 			case "CV-INPUTROOT-1":
 				testInputRoot(t, vec)

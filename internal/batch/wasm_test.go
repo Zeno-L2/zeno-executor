@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,16 +24,28 @@ import (
 // needs from vector EXEC-008: the module bytes and the two pre_state leaves. The fixture file
 // is normative, read here, never written.
 type exec008Fixture struct {
-	Vectors []struct {
-		ID            string            `json:"id"`
-		ModuleWasmHex string            `json:"module_wasm_hex"`
-		PreState      map[string]string `json:"pre_state"`
-	} `json:"vectors"`
+	Vectors []execVector `json:"vectors"`
+}
+
+// execVector is the subset of one vector's fields these tests read.
+type execVector struct {
+	ID               string            `json:"id"`
+	GlobalInputIndex uint64            `json:"global_input_index"`
+	ModuleWasmHex    string            `json:"module_wasm_hex"`
+	PreState         map[string]string `json:"pre_state"`
+	Receipt          struct {
+		ContractID string `json:"contract_id"`
+	} `json:"receipt"`
 }
 
 func loadExec008(t *testing.T) (moduleBytes []byte, preState map[trie.Path][]byte) {
 	t.Helper()
-	v := loadExecVector(t, "EXEC-008")
+	return loadModuleAndPreState(t, loadExecVector(t, "EXEC-008"))
+}
+
+// loadModuleAndPreState decodes v's module and its pre_state leaves.
+func loadModuleAndPreState(t *testing.T, v execVector) (moduleBytes []byte, preState map[trie.Path][]byte) {
+	t.Helper()
 	mb, err := hex.DecodeString(v.ModuleWasmHex)
 	if err != nil {
 		t.Fatalf("decode module_wasm_hex: %v", err)
@@ -56,11 +69,7 @@ func loadExec008(t *testing.T) (moduleBytes []byte, preState map[trie.Path][]byt
 
 // loadExecVector reads one vector's raw fields out of the checked-in execution conformance
 // artifact, normative, read here, never written.
-func loadExecVector(t *testing.T, id string) struct {
-	ID            string            `json:"id"`
-	ModuleWasmHex string            `json:"module_wasm_hex"`
-	PreState      map[string]string `json:"pre_state"`
-} {
+func loadExecVector(t *testing.T, id string) execVector {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "..", "plugins", "wasm", "testdata", "execution-conformance-v1.json"))
 	if err != nil {
@@ -114,6 +123,7 @@ func deployerInput(t *testing.T, src types.Hash, idx uint64, sender types.Addres
 		PlasmaLimit:    10_000_000,
 		PayloadHash:    hashOf(crypto.Hash(payload)),
 		TotalSize:      uint64(len(payload)),
+		ChunksHash:     codec.PayloadChunksHash(payload),
 	}}.Encode(codec.Phase1RuntimeConfig())
 	if err != nil {
 		t.Fatalf("encode deployer input: %v", err)
@@ -257,6 +267,135 @@ func TestDriverEndToEndThroughWasmPlugin(t *testing.T) {
 	}
 	if summaryDebit != withdrawal.Amount {
 		t.Fatalf("AssetFlowSummary WithdrawalDebit = %x, want the withdrawn amount %x", summaryDebit, withdrawal.Amount)
+	}
+}
+
+// TestDriverBurnThroughWasmPlugin runs CV-CUSTODY-7 through the driver: a contract burns 300 of
+// a custody balance of 1000. The burn reaches the asset flow summary and the outbox root with a
+// verifiable proof, and the bundle proves the custody leaf before the debit.
+func TestDriverBurnThroughWasmPlugin(t *testing.T) {
+	vec := loadExecVector(t, "CV-CUSTODY-7")
+	moduleBytes, preState := loadModuleAndPreState(t, vec)
+	cid := mustHexHash(t, vec.Receipt.ContractID)
+
+	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+	if err != nil {
+		t.Fatalf("wasm.New: %v", err)
+	}
+	t.Cleanup(func() { plugin.Close() })
+
+	store := openTestStore(t)
+	var seed []domain.StateDiffEntry
+	for path, val := range preState {
+		seed = append(seed, domain.StateDiffEntry{Path: path, Value: val})
+	}
+	if _, err := store.Apply(seed); err != nil {
+		t.Fatalf("seed pre_state: %v", err)
+	}
+
+	deployer := types.Address{7}
+	src := hashN(1)
+	metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
+	deployCall := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: moduleBytes}
+	call, err := codec.Input{SourceAccountBlockHash: src, Args: codec.CallL2Args{TargetContract: cid, PlasmaLimit: 10_000_000}}.Encode(codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("encode call: %v", err)
+	}
+	inputs := []ledger.Input{
+		deployerInput(t, src, 0, deployer, deployCall),
+		{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: vec.GlobalInputIndex, L1Sender: deployer, Caps: allCaps(codec.U256{0x80})}, Payload: call},
+	}
+	d, err := New(Config{
+		DomainID:     1,
+		ExecutorID:   types.Address{9},
+		Domain:       plugin,
+		Store:        store,
+		Inputs:       &fakeInputSource{inputs: inputs},
+		Bundles:      newFakeBundleStore(),
+		Receipts:     newFakeReceiptStore(),
+		FirstBatchID: 1,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, ok, err := d.NextBatch()
+	if err != nil || !ok {
+		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+	}
+	if len(got.Receipts) != 2 || got.Receipts[1].Status != codec.StatusSuccess {
+		t.Fatalf("receipts = %+v, want a SUCCESS call receipt", got.Receipts)
+	}
+
+	records, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("DecodeBundle: %v", err)
+	}
+	var callRecord codec.BundleInputRecord
+	for _, rec := range records {
+		if rec.GlobalInputIndex == vec.GlobalInputIndex {
+			callRecord = rec
+		}
+	}
+	result, err := codec.DecodeExecutionResult(callRecord.ExecutionResult, codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("decode call ExecutionResult: %v", err)
+	}
+	if len(result.Outbox) != 1 {
+		t.Fatalf("call outbox = %+v, want exactly the burn", result.Outbox)
+	}
+	burn, ok := result.Outbox[0].Target.(codec.L1Burn)
+	if !ok || burn.Amount != (codec.U256{31: 0x2c, 30: 0x01}) {
+		t.Fatalf("call outbox message = %+v, want an L1Burn of 300", result.Outbox[0].Target)
+	}
+
+	var debit codec.U256
+	for _, e := range got.Commitment.AssetFlowSummary {
+		if e.Asset == burn.Asset {
+			debit = e.WithdrawalDebit
+		}
+	}
+	if debit != burn.Amount {
+		t.Fatalf("AssetFlowSummary WithdrawalDebit = %x, want the burned amount %x", debit, burn.Amount)
+	}
+
+	ws, err := Withdrawals(got.Bundle, got.Commitment.OutboxRoot)
+	if err != nil || len(ws) != 1 {
+		t.Fatalf("Withdrawals = %d entries, %v; want exactly the burn", len(ws), err)
+	}
+	msg, err := codec.DecodeOutboxMessage(ws[0].Message)
+	if err != nil || msg.Target != (codec.L1Burn{Asset: burn.Asset, Amount: burn.Amount}) {
+		t.Fatalf("Withdrawals message = %+v, %v; want the L1Burn", msg, err)
+	}
+	if err := codec.VerifyMerkleProof(got.Commitment.OutboxRoot, ws[0].Message, ws[0].Proof); err != nil {
+		t.Fatalf("VerifyMerkleProof: %v", err)
+	}
+
+	thousand, sevenHundred := codec.U256{30: 0x03, 31: 0xe8}, codec.U256{30: 0x02, 31: 0xbc}
+	var custody trie.Path
+	copy(custody[:], crypto.Hash(cid[:], []byte{0x00, 0x06}, burn.Asset[:]))
+	var proved bool
+	for _, w := range callRecord.Witnesses {
+		if w.DerivedKey == custody {
+			proved = true
+			if w.Form != codec.WitnessValue || !bytes.Equal(w.Value, thousand[:]) {
+				t.Fatalf("custody witness = form %d value %x, want form %d and 1000 as 32 bytes", w.Form, w.Value, codec.WitnessValue)
+			}
+		}
+	}
+	if !proved {
+		t.Fatalf("the call record's witnesses do not prove the custody leaf %x", custody)
+	}
+	var diffed bool
+	for _, e := range result.StateDiff {
+		if e.Key == custody {
+			diffed = true
+			if !bytes.Equal(e.Value, sevenHundred[:]) {
+				t.Fatalf("custody StateDiff value = %x, want 700 as 32 bytes", e.Value)
+			}
+		}
+	}
+	if !diffed {
+		t.Fatalf("the call's StateDiff has no entry for the custody leaf %x", custody)
 	}
 }
 
@@ -567,4 +706,80 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 			t.Fatalf("record proves unexpected key %x", w.DerivedKey)
 		}
 	}
+}
+
+func TestDriverHaltsOnBytesThatAreNotTheAcceptedChunks(t *testing.T) {
+	metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
+	payload := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: loadModule(t, "EXEC-008")}.Encode()
+	tampered := append([]byte(nil), payload...)
+	tampered[len(tampered)-1] ^= 1
+
+	kind8 := func(t *testing.T, source []byte, chunksHash types.Hash) ledger.Input {
+		t.Helper()
+		data, err := codec.Input{SourceAccountBlockHash: hashN(1), Args: codec.ChunkedInputFinalizeArgs{
+			TargetContract: codec.WasmDeployer,
+			PlasmaLimit:    10_000_000,
+			PayloadHash:    hashOf(crypto.Hash(payload)),
+			TotalSize:      uint64(len(payload)),
+			ChunksHash:     chunksHash,
+		}}.Encode(codec.Phase1RuntimeConfig())
+		if err != nil {
+			t.Fatalf("encode input: %v", err)
+		}
+		return ledger.Input{Ctx: domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: 0, L1Sender: types.Address{7}, SourceData: source}, Payload: data}
+	}
+	driverFor := func(t *testing.T, in ledger.Input) (*Driver, *fakeReceiptStore, *fakeBundleStore) {
+		t.Helper()
+		plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+		if err != nil {
+			t.Fatalf("wasm.New: %v", err)
+		}
+		t.Cleanup(func() { plugin.Close() })
+		receipts, bundles := newFakeReceiptStore(), newFakeBundleStore()
+		d, err := New(Config{
+			DomainID:     1,
+			ExecutorID:   types.Address{9},
+			Domain:       plugin,
+			Store:        openTestStore(t),
+			Inputs:       &fakeInputSource{inputs: []ledger.Input{in}},
+			Bundles:      bundles,
+			Receipts:     receipts,
+			FirstBatchID: 1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return d, receipts, bundles
+	}
+
+	halts := map[string]ledger.Input{
+		"bytes that are not the accepted chunks get no receipt":                          kind8(t, tampered, codec.PayloadChunksHash(payload)),
+		"bytes that hash to payload_hash but are not the accepted chunks get no receipt": kind8(t, payload, codec.PayloadChunksHash(tampered)),
+	}
+	for name, in := range halts {
+		t.Run(name, func(t *testing.T) {
+			d, receipts, bundles := driverFor(t, in)
+			_, ok, err := d.NextBatch()
+			if ok || !errors.Is(err, wasm.ErrChunksHashMismatch) {
+				t.Fatalf("NextBatch: ok=%v err=%v, want ok=false and an error wrapping ErrChunksHashMismatch", ok, err)
+			}
+			if len(receipts.puts) != 0 || len(bundles.m) != 0 {
+				t.Fatalf("stored %d receipts and %d bundles, want none", len(receipts.puts), len(bundles.m))
+			}
+		})
+	}
+
+	t.Run("accepted chunks that do not hash to payload_hash are VALIDATION_FAILED", func(t *testing.T) {
+		d, receipts, _ := driverFor(t, kind8(t, tampered, codec.PayloadChunksHash(tampered)))
+		got, ok, err := d.NextBatch()
+		if err != nil || !ok {
+			t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+		}
+		if len(got.Receipts) != 1 || got.Receipts[0].InputIndex != 0 || got.Receipts[0].Status != codec.StatusValidationFailed {
+			t.Fatalf("Receipts = %+v, want one VALIDATION_FAILED receipt at input index 0", got.Receipts)
+		}
+		if len(receipts.puts) != 1 {
+			t.Fatalf("receipt puts = %d, want 1", len(receipts.puts))
+		}
+	})
 }

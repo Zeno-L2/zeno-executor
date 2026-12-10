@@ -525,6 +525,7 @@ func checkShape(t *testing.T, file vectorFile, vec vectorJSON) {
 		if vec.Status == "SUCCESS" {
 			checkCallWithdrawalCaps(t, vec)
 		}
+		checkCallCustody(t, vec)
 	case "unsupported_kind":
 		checkUnsupportedKind(t, vec)
 	case "deploy":
@@ -704,6 +705,10 @@ func checkCallEffects(t *testing.T, vec vectorJSON) {
 	}
 	// The runtime's quota entry is not a contract-declared key; C6 owns it.
 	delete(gotSet, hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x05})))
+	// So are the custody entries; C8 owns them.
+	for _, k := range custodyKeys(t, vec) {
+		delete(gotSet, k)
+	}
 	if !reflect.DeepEqual(wantSet, gotSet) {
 		t.Fatalf("C4: inline-derived local StateDiff key set disagrees with ExecutionResult.StateDiff key set:\n got  %v\n want %v", gotSet, wantSet)
 	}
@@ -866,6 +871,160 @@ func checkCallQuota(t *testing.T, vec vectorJSON) {
 	binary.BigEndian.PutUint64(want[8:], after.Uint64())
 	if !bytes.Equal(quotaEntry.Value, want) {
 		t.Fatalf("C6: quota entry value = %x, want purchased || used + delta %x", quotaEntry.Value, want)
+	}
+}
+
+// custodyAssets returns the assets whose custody leaf step 4a reads for vec's blob, as
+// ascending hex: every asset of a contract withdrawal or burn, and the deposit asset when
+// claimed_deposit is non-zero. It also returns the decoded blob, and ok == false when vec has
+// no blob that decodes.
+func custodyAssets(t *testing.T, vec vectorJSON) (assets []string, eff codec.ContractEffects, ok bool) {
+	t.Helper()
+	if vec.ContractEffectsBlobHex == "" {
+		return nil, eff, false
+	}
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig())
+	if err != nil {
+		return nil, eff, false
+	}
+	set := map[string]bool{}
+	for _, m := range eff.Outbox {
+		switch tgt := m.Target.(type) {
+		case codec.L1Withdrawal:
+			set[hex.EncodeToString(tgt.Asset[:])] = true
+		case codec.L1Burn:
+			set[hex.EncodeToString(tgt.Asset[:])] = true
+		}
+	}
+	if eff.ClaimedDeposit != (codec.U256{}) && vec.Input != nil {
+		set[vec.Input.DepositAsset] = true
+	}
+	for a := range set {
+		assets = append(assets, a)
+	}
+	sort.Strings(assets)
+	return assets, eff, true
+}
+
+// custodyKey is the derived path of the vector contract's custody leaf of asset, as hex:
+// SHA3-256(contract_id || 0x0006 || asset_id).
+func custodyKey(t *testing.T, vec vectorJSON, asset string) string {
+	t.Helper()
+	return hex.EncodeToString(crypto.Hash(mustHex(t, vec.Receipt.ContractID), []byte{0x00, 0x06}, mustHex(t, asset)))
+}
+
+// custodyKeys are the custody leaves of custodyAssets, hashed inline.
+func custodyKeys(t *testing.T, vec vectorJSON) []string {
+	t.Helper()
+	assets, _, _ := custodyAssets(t, vec)
+	keys := make([]string, len(assets))
+	for i, a := range assets {
+		keys[i] = custodyKey(t, vec, a)
+	}
+	return keys
+}
+
+// debitOf sums eff's contract withdrawals and burns of the asset with the given hex.
+func debitOf(eff codec.ContractEffects, asset string) *big.Int {
+	total := new(big.Int)
+	for _, m := range eff.Outbox {
+		switch tgt := m.Target.(type) {
+		case codec.L1Withdrawal:
+			if hex.EncodeToString(tgt.Asset[:]) == asset {
+				total.Add(total, new(big.Int).SetBytes(tgt.Amount[:]))
+			}
+		case codec.L1Burn:
+			if hex.EncodeToString(tgt.Asset[:]) == asset {
+				total.Add(total, new(big.Int).SetBytes(tgt.Amount[:]))
+			}
+		}
+	}
+	return total
+}
+
+// preBalance is the custody balance of asset in vec's pre_state, 0 when the leaf is absent.
+func preBalance(t *testing.T, vec vectorJSON, asset string) *big.Int {
+	t.Helper()
+	leaf, present := vec.PreState[custodyKey(t, vec, asset)]
+	if !present {
+		return new(big.Int)
+	}
+	if len(leaf) != 64 {
+		t.Fatalf("%s: custody leaf of asset %s has %d bytes, want 32", vec.ID, asset, len(leaf)/2)
+	}
+	return new(big.Int).SetBytes(mustHex(t, leaf))
+}
+
+// C8. Custody ledger (call). On SUCCESS, each asset's new balance is pre_state's balance, plus
+// the claim for the deposit asset, less the contract's debits, and the StateDiff holds exactly
+// the balances that changed. On STORAGE_QUOTA_EXCEEDED, and on a RUNTIME_FAULT that reached
+// step 4a, witness_keys holds every custody leaf of the asset set.
+func checkCallCustody(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	assets, eff, ok := custodyAssets(t, vec)
+	if !ok || len(assets) == 0 {
+		return
+	}
+	switch vec.Status {
+	case "SUCCESS", "STORAGE_QUOTA_EXCEEDED":
+	case "RUNTIME_FAULT":
+		c := conditionsOf(t, vec, eff)
+		if c.IndexMismatch || c.ForeignAttribution || c.Unrelayable || c.FirstReserved != -1 || c.FirstDuplicate != -1 || c.OverClaim ||
+			!(c.CustodyOver || c.CapOver || c.FootprintOver) {
+			return
+		}
+	default:
+		return
+	}
+	witnessed := make(map[string]bool, len(vec.WitnessKeys))
+	for _, k := range vec.WitnessKeys {
+		witnessed[k] = true
+	}
+	for _, a := range assets {
+		if k := custodyKey(t, vec, a); !witnessed[k] {
+			t.Fatalf("C8: witness_keys is missing the custody key %s of asset %s", k, a)
+		}
+	}
+	if vec.Status != "SUCCESS" {
+		return
+	}
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("C8: DecodeExecutionResult: %v", err)
+	}
+	for _, a := range assets {
+		key := custodyKey(t, vec, a)
+		pre := preBalance(t, vec, a)
+		balance := new(big.Int).Set(pre)
+		if vec.Input != nil && a == vec.Input.DepositAsset {
+			balance.Add(balance, new(big.Int).SetBytes(eff.ClaimedDeposit[:]))
+		}
+		next := new(big.Int).Sub(balance, debitOf(eff, a))
+		if next.Sign() < 0 {
+			t.Fatalf("C8: SUCCESS: asset %s balance %s is below its debit", a, balance)
+		}
+		var entry *codec.StateDiffEntry
+		for i, e := range er.StateDiff {
+			if hex.EncodeToString(e.Key[:]) == key {
+				entry = &er.StateDiff[i]
+			}
+		}
+		switch {
+		case next.Cmp(pre) == 0:
+			if entry != nil {
+				t.Fatalf("C8: asset %s balance is unchanged at %s: StateDiff has an entry, want none", a, pre)
+			}
+		case next.Sign() == 0:
+			if entry == nil || entry.Value != nil {
+				t.Fatalf("C8: asset %s balance falls to 0: StateDiff entry = %+v, want a deletion", a, entry)
+			}
+		default:
+			want := make([]byte, 32)
+			next.FillBytes(want)
+			if entry == nil || !bytes.Equal(entry.Value, want) {
+				t.Fatalf("C8: asset %s balance %s: StateDiff entry = %+v, want value %x", a, next, entry, want)
+			}
+		}
 	}
 }
 
@@ -1853,16 +2012,31 @@ func vecLoadCost(t *testing.T, vec vectorJSON) uint64 {
 	return loadCostOf(t, mustHex(t, vec.ModuleWasmHex))
 }
 
-// vecWitnessExtra is the witness charge beyond the two runtime keys the load charge already
-// prices: one module.WitnessKeyCost for every other key in witness_keys. On every status
-// other than OUT_OF_GAS the charged set equals witness_keys, so this holds without knowing
-// which steps ran.
-func vecWitnessExtra(t *testing.T, vec vectorJSON) uint64 {
+// vecWitnessExtraKeys is the number of witness keys beyond the two
+// runtime keys the load charge already prices. On every status other
+// than OUT_OF_GAS the charged set equals witness_keys, so this holds
+// without knowing which steps ran. The custody leaves step 4a reads are
+// witnessed and never charged, so they do not count.
+func vecWitnessExtraKeys(t *testing.T, vec vectorJSON) uint64 {
 	t.Helper()
 	if len(vec.WitnessKeys) < 2 {
 		t.Fatalf("%s: witness_keys has %d entries, want at least the two runtime keys", vec.ID, len(vec.WitnessKeys))
 	}
-	return uint64(len(vec.WitnessKeys)-2) * module.WitnessKeyCost()
+	custody := 0
+	for _, k := range custodyKeys(t, vec) {
+		if slices.Contains(vec.WitnessKeys, k) {
+			custody++
+		}
+	}
+	return uint64(len(vec.WitnessKeys) - 2 - custody)
+}
+
+// vecWitnessExtra is the witness charge beyond the two runtime keys the
+// load charge already prices: module.WitnessKeyCost for each key
+// vecWitnessExtraKeys counts.
+func vecWitnessExtra(t *testing.T, vec vectorJSON) uint64 {
+	t.Helper()
+	return vecWitnessExtraKeys(t, vec) * module.WitnessKeyCost()
 }
 
 // vecBlobCost is the result-blob charge for vec's returned blob: 0 when no blob was returned
@@ -1876,42 +2050,55 @@ func vecBlobCost(t *testing.T, vec vectorJSON) uint64 {
 	return module.ResultBlobCost(len(blob))
 }
 
-// checkPathGas recomputes gas_used from the gas table alone:
-// the load charge, module.InitialMemoryCost(pages), plus
-// module.OpcodeCost for each original opcode on the executed path,
-// plus hostGas, the result-blob charge, the effect charge over the
-// returned blob, computed inline from module.EffectCost, and one
-// witness charge for each witness key beyond the two runtime keys. It
-// must not call plugins/wasm's effectCharge, which is the generator's
-// own path.
-func checkPathGas(t *testing.T, vec vectorJSON, pages uint32, hostGas uint64, path []byte) {
+// checkTraceGas recomputes gas_used with the gas table meter: the load
+// charge over the instrumented module's shape, the page price times
+// pages, the cost of trace, hostGas as the caller prices it, the
+// result-blob charge (0 for a blob over MaxResultBlob), the effect
+// charge over the returned blob, and one witness charge for each
+// witness key beyond the two runtime keys and the custody keys. Every
+// price comes from the artifact; it calls no pricing function of
+// internal/module, and only module.Instrument and module.ShapeOf, to
+// measure the instrumented module.
+func checkTraceGas(t *testing.T, vec vectorJSON, pages uint32, hostGas uint64, trace []meterStep) {
 	t.Helper()
 	if vec.Status != "SUCCESS" && vec.Status != "STORAGE_QUOTA_EXCEEDED" {
-		t.Fatalf("checkPathGas: status = %s, want SUCCESS or STORAGE_QUOTA_EXCEEDED", vec.Status)
+		t.Fatalf("checkTraceGas: status = %s, want SUCCESS or STORAGE_QUOTA_EXCEEDED", vec.Status)
 	}
 	if vec.ContractEffectsBlobHex == "" {
-		t.Fatalf("checkPathGas: contract_effects_blob_hex is absent")
+		t.Fatalf("checkTraceGas: contract_effects_blob_hex is absent")
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig())
+	blob := mustHex(t, vec.ContractEffectsBlobHex)
+	eff, err := codec.DecodeContractEffects(blob, codec.Phase1RuntimeConfig())
 	if err != nil {
-		t.Fatalf("checkPathGas: DecodeContractEffects: %v", err)
+		t.Fatalf("checkTraceGas: DecodeContractEffects: %v", err)
+	}
+	instrumented, err := module.Instrument(mustHex(t, vec.ModuleWasmHex), moduleLimits())
+	if err != nil {
+		t.Fatalf("checkTraceGas: Instrument: %v", err)
+	}
+	shape, err := module.ShapeOf(instrumented)
+	if err != nil {
+		t.Fatalf("checkTraceGas: ShapeOf: %v", err)
 	}
 
-	total := vecLoadCost(t, vec) + module.InitialMemoryCost(pages)
-	for _, op := range path {
-		cost, ok := module.OpcodeCost(module.Opcode(op))
-		if !ok {
-			t.Fatalf("checkPathGas: no gas-table cost for opcode 0x%02X", op)
-		}
-		total += cost
+	m := loadTableMeter(t)
+	total := m.loadCost(shape) + m.pagePrice*uint64(pages) + m.cost(t, trace) + hostGas
+	if len(blob) <= MaxResultBlob {
+		total += m.blobCost(len(blob))
 	}
-	total += hostGas
-
-	total += vecBlobCost(t, vec) + inlineEffectCharge(eff) + vecWitnessExtra(t, vec)
+	total += m.effectCost(eff) + vecWitnessExtraKeys(t, vec)*m.witnessKey
 
 	if vec.GasUsed != total {
-		t.Fatalf("checkPathGas: gas_used = %d, want %d (load charge + InitialMemoryCost(%d) + path opcodes + hostGas %d + blob, effect and witness charges)", vec.GasUsed, total, pages, hostGas)
+		t.Fatalf("checkTraceGas: gas_used = %d, want %d (load charge + %d pages + trace + hostGas %d + blob, effect and witness charges)", vec.GasUsed, total, pages, hostGas)
 	}
+}
+
+// checkPathGas is checkTraceGas over path, a trace of opcodes alone;
+// every term it computes is priced from the gas table artifact, and
+// hostGas is priced by its caller.
+func checkPathGas(t *testing.T, vec vectorJSON, pages uint32, hostGas uint64, path []byte) {
+	t.Helper()
+	checkTraceGas(t, vec, pages, hostGas, ops(path...))
 }
 
 // checkEXEC006DescendingLocalKeys is INV-1: the returned blob's local keys, hashed inline, are
@@ -2066,6 +2253,86 @@ func checkCVROOTS1RootsBlob(t *testing.T, vec vectorJSON) {
 	if _, err := codec.DecodeContractEffects(raw, codec.Phase1RuntimeConfig()); err == nil {
 		t.Fatalf("INV-7: DecodeContractEffects succeeded, want failure")
 	}
+}
+
+// checkCVROOTS2 is the CV-ROOTS-2 invariant: the 122-byte blob parses
+// under both grammars and decodes as the ContractEffects it is.
+func checkCVROOTS2(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	raw := mustHex(t, vec.ContractEffectsBlobHex)
+	if len(raw) != 122 {
+		t.Fatalf("%s: blob is %d bytes, want 122", vec.ID, len(raw))
+	}
+	if !bytes.Equal(raw[22:26], []byte{0x00, 0x00, 0x00, 0x40}) {
+		t.Fatalf("%s: bytes [22:26) = %x, want 00000040", vec.ID, raw[22:26])
+	}
+	if !bytes.Equal(raw[74:90], make([]byte, 16)) {
+		t.Fatalf("%s: bytes [74:90) = %x, want 16 zero bytes", vec.ID, raw[74:90])
+	}
+	cfg := codec.Phase1RuntimeConfig()
+	if _, err := codec.DecodeExecutionResult(raw, cfg); err != nil {
+		t.Fatalf("%s: DecodeExecutionResult: %v, want success", vec.ID, err)
+	}
+	eff, err := codec.DecodeContractEffects(raw, cfg)
+	if err != nil {
+		t.Fatalf("%s: DecodeContractEffects: %v, want success", vec.ID, err)
+	}
+	if !bytes.Equal(eff.ReturnData, raw[26:90]) {
+		t.Fatalf("%s: ReturnData = %x, want bytes [26:90)", vec.ID, eff.ReturnData)
+	}
+	checkPathGas(t, vec, 1, 0, []byte{0x42, 0x0B})
+}
+
+// checkCVSEGLOOP1 is the CV-SEG-LOOP-1 invariant: the meter prices the
+// executed trace at 26, a loop body charged on each of its three passes
+// and run's one declared local, and the vector's gas follows.
+func checkCVSEGLOOP1(t *testing.T, vec vectorJSON) {
+	trace := []meterStep{enter(1)}
+	trace = append(trace, ops(0x41, 0x21, 0x03)...)
+	for i := 0; i < 3; i++ {
+		trace = append(trace, ops(0x20, 0x41, 0x6B, 0x22, 0x0D)...)
+	}
+	trace = append(trace, ops(0x0B, 0x42, 0x0B)...)
+	requirePathGas(t, vec, trace, 26)
+}
+
+// checkCVSEGBRTABLE1 is the CV-SEG-BRTABLE-1 invariant: a br_table of
+// two labels and a default costs 5, and the path costs 14.
+func checkCVSEGBRTABLE1(t *testing.T, vec vectorJSON) {
+	trace := append(ops(0x02, 0x02, 0x02, 0x41), brTable(2))
+	trace = append(trace, ops(0x01, 0x01, 0x0B, 0x42, 0x0B)...)
+	requirePathGas(t, vec, trace, 14)
+}
+
+// checkCVSEGELSE1 is the CV-SEG-ELSE-1 invariant: the path costs 10.
+func checkCVSEGELSE1(t *testing.T, vec vectorJSON) {
+	requirePathGas(t, vec, ops(0x41, 0x04, 0x01, 0x05, 0x41, 0x04, 0x01, 0x0B, 0x42, 0x0B), 10)
+}
+
+// checkCVSEGINDIRECT1 is the CV-SEG-INDIRECT-1 invariant: two
+// call_indirects each pay the callee's entry charge of 3 locals, and
+// the path costs 178.
+func checkCVSEGINDIRECT1(t *testing.T, vec vectorJSON) {
+	var trace []meterStep
+	for i := 0; i < 2; i++ {
+		trace = append(trace, ops(0x41, 0x11)...)
+		trace = append(trace, enter(3))
+		trace = append(trace, ops(0x01, 0x0B)...)
+	}
+	trace = append(trace, ops(0x42, 0x0B)...)
+	requirePathGas(t, vec, trace, 178)
+}
+
+// requirePathGas requires the gas table meter to price trace at want,
+// then runs checkTraceGas over it.
+func requirePathGas(t *testing.T, vec vectorJSON, trace []meterStep, want uint64) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	if got := loadTableMeter(t).cost(t, trace); got != want {
+		t.Fatalf("%s: trace costs %d, want %d", vec.ID, got, want)
+	}
+	checkTraceGas(t, vec, 1, 0, trace)
 }
 
 // checkCVDUPKEY1DuplicateLocalKeys is INV-8: the decoded blob has two entries whose LocalKeys are
@@ -2393,11 +2660,27 @@ func withdrawalsOf(t *testing.T, vec vectorJSON) []codec.L1Withdrawal {
 	return out
 }
 
-// withdrawalTotals sums vec's withdrawals per asset, keyed by asset hex.
+// debitMessagesOf returns the contract's withdrawals and burns of vec's ContractEffects blob in order,
+// each burn as an L1Withdrawal of its asset and amount with a zero recipient.
+func debitMessagesOf(t *testing.T, vec vectorJSON) []codec.L1Withdrawal {
+	t.Helper()
+	var out []codec.L1Withdrawal
+	for _, m := range mustEffects(t, vec).Outbox {
+		switch tgt := m.Target.(type) {
+		case codec.L1Withdrawal:
+			out = append(out, tgt)
+		case codec.L1Burn:
+			out = append(out, codec.L1Withdrawal{Asset: tgt.Asset, Amount: tgt.Amount})
+		}
+	}
+	return out
+}
+
+// withdrawalTotals sums vec's withdrawals and burns per asset, keyed by asset hex.
 func withdrawalTotals(t *testing.T, vec vectorJSON) map[string]*big.Int {
 	t.Helper()
 	totals := map[string]*big.Int{}
-	for _, w := range withdrawalsOf(t, vec) {
+	for _, w := range debitMessagesOf(t, vec) {
 		asset := hex.EncodeToString(w.Asset[:])
 		if totals[asset] == nil {
 			totals[asset] = new(big.Int)
@@ -2407,7 +2690,7 @@ func withdrawalTotals(t *testing.T, vec vectorJSON) map[string]*big.Int {
 	return totals
 }
 
-// C7. Withdrawal caps (call, SUCCESS): each asset's withdrawals sum to
+// C7. Withdrawal caps (call, SUCCESS): each asset's withdrawals and burns sum to
 // at most its withdrawal_caps value, 0 when absent.
 func checkCallWithdrawalCaps(t *testing.T, vec vectorJSON) {
 	t.Helper()
@@ -2498,24 +2781,49 @@ func checkCVCAP3(t *testing.T, vec vectorJSON) {
 	}
 }
 
-// checkCVCAP4 pins SUCCESS to a zero-amount withdrawal in an asset absent from withdrawal_caps.
-func checkCVCAP4(t *testing.T, vec vectorJSON) {
+// checkCVRELAY1 pins RUNTIME_FAULT to a zero-amount withdrawal in an asset absent from
+// withdrawal_caps, which step 5a alone would admit.
+func checkCVRELAY1(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	if vec.Status != "SUCCESS" {
-		t.Fatalf("CV-CAP-4: status %s, want SUCCESS", vec.Status)
-	}
+	checkConditions(t, vec, "RUNTIME_FAULT", conditionsWith(func(c *blobConditions) { c.Unrelayable = true }))
 	ws := withdrawalsOf(t, vec)
 	if len(ws) != 1 {
-		t.Fatalf("CV-CAP-4: %d withdrawal messages, want exactly 1", len(ws))
+		t.Fatalf("CV-RELAY-1: %d withdrawal messages, want exactly 1", len(ws))
 	}
 	if new(big.Int).SetBytes(ws[0].Amount[:]).Sign() != 0 {
-		t.Fatalf("CV-CAP-4: the withdrawal amount is non-zero, want 0")
+		t.Fatalf("CV-RELAY-1: the withdrawal amount is non-zero, want 0")
 	}
 	if _, ok := vec.WithdrawalCaps[hex.EncodeToString(ws[0].Asset[:])]; ok {
-		t.Fatalf("CV-CAP-4: asset %x is present in withdrawal_caps, want it absent", ws[0].Asset)
+		t.Fatalf("CV-RELAY-1: asset %x is present in withdrawal_caps, want it absent", ws[0].Asset)
 	}
 	if len(vec.WithdrawalCaps) == 0 {
-		t.Fatalf("CV-CAP-4: withdrawal_caps is empty, want a non-empty table")
+		t.Fatalf("CV-RELAY-1: withdrawal_caps is empty, want a non-empty table")
+	}
+}
+
+// checkCVRELAY2 pins RUNTIME_FAULT to a non-zero withdrawal to an embedded-contract recipient,
+// in a capped asset the contract's deposit covers, with the full deposit refunded.
+func checkCVRELAY2(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	checkFailureRefund(t, vec, "RUNTIME_FAULT")
+	checkConditions(t, vec, "RUNTIME_FAULT", conditionsWith(func(c *blobConditions) { c.Unrelayable = true }))
+	ws := withdrawalsOf(t, vec)
+	if len(ws) != 1 || new(big.Int).SetBytes(ws[0].Amount[:]).Sign() == 0 {
+		t.Fatalf("CV-RELAY-2: want exactly one withdrawal of a non-zero amount, got %+v", ws)
+	}
+	if ws[0].RecipientL1[0] != 0x01 {
+		t.Fatalf("CV-RELAY-2: recipient class byte %#x, want 0x01", ws[0].RecipientL1[0])
+	}
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("CV-RELAY-2: DecodeExecutionResult: %v", err)
+	}
+	if len(er.Outbox) != 1 || er.Outbox[0].OutboxIndex != 0 {
+		t.Fatalf("CV-RELAY-2: outbox %+v, want only the refund at index 0", er.Outbox)
+	}
+	refund, ok := er.Outbox[0].Target.(codec.L1Withdrawal)
+	if !ok || hex.EncodeToString(refund.Asset[:]) != vec.Input.DepositAsset || hex.EncodeToString(refund.Amount[:]) != vec.Input.DepositAmount {
+		t.Fatalf("CV-RELAY-2: refund %+v, want the full deposit", er.Outbox[0].Target)
 	}
 }
 
@@ -2722,14 +3030,15 @@ func checkCVCAP7(t *testing.T, vec vectorJSON) {
 }
 
 // checkCVCAP8 pins the RUNTIME_FAULT to the exact total: every amount is within the cap, the
-// cap is the largest u256 and the exact total reaches 2^256, which a u256 sum wraps to 0.
+// cap is the largest u256 and the exact total reaches 2^256, which a u256 sum wraps to 0. The
+// total also exceeds every custody balance, so step 4a faults it first.
 func checkCVCAP8(t *testing.T, vec vectorJSON) {
 	t.Helper()
 	if vec.Status != "RUNTIME_FAULT" {
 		t.Fatalf("CV-CAP-8: status %s, want RUNTIME_FAULT", vec.Status)
 	}
 	checkCVASSETSBase(t, vec)
-	checkCapFaultExtras(t, vec)
+	checkCapFaultExtras(t, vec, true)
 	asset, total, amounts := capWithdrawalsInOneAsset(t, vec, 2)
 	limit := capOf(t, vec, asset)
 	if want := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1)); limit.Cmp(want) != 0 {
@@ -2783,7 +3092,7 @@ func checkCVCAP10(t *testing.T, vec vectorJSON) {
 		t.Fatalf("CV-CAP-10: status %s, want RUNTIME_FAULT", vec.Status)
 	}
 	checkCVASSETSBase(t, vec)
-	checkCapFaultExtras(t, vec)
+	checkCapFaultExtras(t, vec, false)
 	asset, total, amounts := capWithdrawalsInOneAsset(t, vec, 2)
 	limit := capOf(t, vec, asset)
 	for i, a := range amounts {
@@ -2803,11 +3112,13 @@ func checkCVCAP10(t *testing.T, vec vectorJSON) {
 }
 
 // checkCapFaultExtras asserts the capVector RUNTIME_FAULT extras: a non-empty StateDiff,
-// exactly one event, a non-zero deposit, and conditions {CapOver} at RUNTIME_FAULT.
-func checkCapFaultExtras(t *testing.T, vec vectorJSON) {
+// exactly one event, a non-zero deposit, and conditions {CapOver}, plus CustodyOver when
+// custodyOver is set, at RUNTIME_FAULT.
+func checkCapFaultExtras(t *testing.T, vec vectorJSON, custodyOver bool) {
 	t.Helper()
 	want := noConditions()
 	want.CapOver = true
+	want.CustodyOver = custodyOver
 	eff := checkConditions(t, vec, "RUNTIME_FAULT", want)
 	if len(eff.StateDiff) == 0 {
 		t.Fatalf("%s: StateDiff is empty, want a state write for the rollback to discard", vec.ID)
@@ -2864,7 +3175,7 @@ func checkCVCAP11(t *testing.T, vec vectorJSON) {
 			t.Fatalf("CV-CAP-11: the sum losing the carry out of bit %d is %s, above the cap %s", k, dropped, limit)
 		}
 	}
-	checkCapFaultExtras(t, vec)
+	checkCapFaultExtras(t, vec, false)
 }
 
 // checkCVCAP12 pins SUCCESS to the deposit not counting toward the cap: two withdrawals in the
@@ -2966,7 +3277,12 @@ func checkOneDefect(t *testing.T, vec vectorJSON, wantErr error, repair func(blo
 	if !bytes.Equal(again, repaired) {
 		t.Fatalf("%s: the repaired blob does not re-encode to the same bytes", vec.ID)
 	}
-	if got := conditionsOf(t, vec, eff); !reflect.DeepEqual(got, noConditions()) {
+	// The row seeds no custody balance, so a decoder that accepted the corrupt blob would read a
+	// custody leaf that witness_keys does not hold. CustodyOver is therefore not a condition of
+	// the repair.
+	got := conditionsOf(t, vec, eff)
+	got.CustodyOver = false
+	if !reflect.DeepEqual(got, noConditions()) {
 		t.Fatalf("%s: repaired blob conditions\n got  %+v\n want %+v", vec.ID, got, noConditions())
 	}
 }
@@ -3019,20 +3335,17 @@ func checkCVASSETS4(t *testing.T, vec vectorJSON) {
 	checkConditions(t, vec, "SUCCESS", noConditions())
 }
 
-// checkCVASSETS5 pins the RUNTIME_FAULT to a zero-amount withdrawal that names a 17th asset.
+// checkCVASSETS5 pins the RUNTIME_FAULT to a withdrawal of 1 in a 17th asset, every asset capped
+// above its total.
 func checkCVASSETS5(t *testing.T, vec vectorJSON) {
 	t.Helper()
 	if n := distinctAssetCount(checkCVASSETSBase(t, vec)); n != 17 {
 		t.Fatalf("CV-ASSETS-5: %d distinct withdrawal assets, want 17", n)
 	}
-	zero := 0
-	for _, total := range withdrawalTotals(t, vec) {
+	for asset, total := range withdrawalTotals(t, vec) {
 		if total.Sign() == 0 {
-			zero++
+			t.Fatalf("CV-ASSETS-5: asset %s has a zero total", asset)
 		}
-	}
-	if zero != 1 {
-		t.Fatalf("CV-ASSETS-5: %d assets with a zero total, want exactly 1", zero)
 	}
 	checkConditions(t, vec, "RUNTIME_FAULT", conditionsWith(func(c *blobConditions) { c.FootprintOver = true }))
 }
@@ -4010,9 +4323,11 @@ func checkEXECDEP10(t *testing.T, vec vectorJSON) {
 type blobConditions struct {
 	IndexMismatch      bool // step 2: blob globalInputIndex != global_input_index
 	ForeignAttribution bool // step 2: an event contract_id or outbox source_contract != receipt.contract_id
+	Unrelayable        bool // step 2: a withdrawal or burn of amount 0, or a withdrawal to a recipient whose first byte is 0x01
 	FirstReserved      int  // step 3: blob position of the first reserved local key, -1 if none
 	FirstDuplicate     int  // step 3: position of the first entry repeating an earlier local key, -1 if none
 	OverClaim          bool // step 4: claimed_deposit > input.deposit_amount
+	CustodyOver        bool // step 4a: some asset's debit > its pre_state custody balance plus the claim credited to it
 	FootprintOver      bool // step 5a: distinct withdrawal assets, plus the deposit asset when deposit_amount > 0 and not withdrawn, > MaxAssetsPerBatch
 	CapOver            bool // step 5a: some asset's withdrawal total > its withdrawal_caps value (0 when absent)
 	QuotaOver          bool // step 6a: net growth > 0 and used + growth > purchased
@@ -4040,6 +4355,16 @@ func conditionsOf(t *testing.T, vec vectorJSON, eff codec.ContractEffects) blobC
 	for _, m := range eff.Outbox {
 		if !bytes.Equal(m.SourceContract[:], contractID) {
 			got.ForeignAttribution = true
+		}
+		switch tgt := m.Target.(type) {
+		case codec.L1Withdrawal:
+			if tgt.Amount == (codec.U256{}) || tgt.RecipientL1[0] == 0x01 {
+				got.Unrelayable = true
+			}
+		case codec.L1Burn:
+			if tgt.Amount == (codec.U256{}) {
+				got.Unrelayable = true
+			}
 		}
 	}
 
@@ -4070,15 +4395,21 @@ func conditionsOf(t *testing.T, vec vectorJSON, eff codec.ContractEffects) blobC
 
 	totals := map[string]*big.Int{}
 	for _, m := range eff.Outbox {
-		w, ok := m.Target.(codec.L1Withdrawal)
-		if !ok {
+		var asset codec.AssetID
+		var amount codec.U256
+		switch tgt := m.Target.(type) {
+		case codec.L1Withdrawal:
+			asset, amount = tgt.Asset, tgt.Amount
+		case codec.L1Burn:
+			asset, amount = tgt.Asset, tgt.Amount
+		default:
 			continue
 		}
-		asset := hex.EncodeToString(w.Asset[:])
-		if totals[asset] == nil {
-			totals[asset] = new(big.Int)
+		key := hex.EncodeToString(asset[:])
+		if totals[key] == nil {
+			totals[key] = new(big.Int)
 		}
-		totals[asset].Add(totals[asset], new(big.Int).SetBytes(w.Amount[:]))
+		totals[key].Add(totals[key], new(big.Int).SetBytes(amount[:]))
 	}
 	footprint := len(totals)
 	if deposit.Sign() > 0 {
@@ -4087,6 +4418,18 @@ func conditionsOf(t *testing.T, vec vectorJSON, eff codec.ContractEffects) blobC
 		}
 	}
 	got.FootprintOver = footprint > codec.MaxAssetsPerBatch
+	for asset, total := range totals {
+		balance := new(big.Int)
+		if leaf, present := vec.PreState[hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x06}, mustHex(t, asset)))]; present {
+			balance.SetBytes(mustHex(t, leaf))
+		}
+		if vec.Input != nil && asset == vec.Input.DepositAsset {
+			balance.Add(balance, new(big.Int).SetBytes(eff.ClaimedDeposit[:]))
+		}
+		if total.Cmp(balance) > 0 {
+			got.CustodyOver = true
+		}
+	}
 	for asset, total := range totals {
 		if total.Cmp(capOf(t, vec, asset)) > 0 {
 			got.CapOver = true
@@ -4383,38 +4726,425 @@ func checkCVUPGRADESAMEHASH2(t *testing.T, vec vectorJSON) {
 	}
 }
 
+// custodyRow returns vec's decoded ExecutionResult and the asset hex of every custody leaf
+// step 4a reads for its blob.
+func custodyRow(t *testing.T, vec vectorJSON) (codec.ExecutionResult, []string) {
+	t.Helper()
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("%s: DecodeExecutionResult: %v", vec.ID, err)
+	}
+	assets, _, ok := custodyAssets(t, vec)
+	if !ok {
+		t.Fatalf("%s: no contract_effects_blob_hex that decodes", vec.ID)
+	}
+	return er, assets
+}
+
+// requireCustodyDiff asserts er.StateDiff holds exactly the custody entries in want, keyed by
+// asset hex: a nil value is a deletion, any other value is the 32-byte big-endian balance.
+func requireCustodyDiff(t *testing.T, vec vectorJSON, er codec.ExecutionResult, want map[string]*big.Int) {
+	t.Helper()
+	if len(er.StateDiff) != len(want) {
+		t.Fatalf("%s: StateDiff has %d entries, want %d custody entries", vec.ID, len(er.StateDiff), len(want))
+	}
+	for asset, balance := range want {
+		key := custodyKey(t, vec, asset)
+		found := false
+		for _, e := range er.StateDiff {
+			if hex.EncodeToString(e.Key[:]) != key {
+				continue
+			}
+			found = true
+			if balance == nil {
+				if e.Value != nil {
+					t.Fatalf("%s: custody entry of %s = %x, want a deletion", vec.ID, asset, e.Value)
+				}
+				continue
+			}
+			wantValue := make([]byte, 32)
+			balance.FillBytes(wantValue)
+			if !bytes.Equal(e.Value, wantValue) {
+				t.Fatalf("%s: custody entry of %s = %x, want %s as 32 bytes", vec.ID, asset, e.Value, balance)
+			}
+		}
+		if !found {
+			t.Fatalf("%s: StateDiff has no custody entry of %s", vec.ID, asset)
+		}
+	}
+}
+
+// requireCustodyWitness asserts witness_keys holds the custody leaf of each asset in held, and
+// none of the custody leaves in absent.
+func requireCustodyWitness(t *testing.T, vec vectorJSON, held, absent []string) {
+	t.Helper()
+	for _, a := range held {
+		if !slices.Contains(vec.WitnessKeys, custodyKey(t, vec, a)) {
+			t.Fatalf("%s: witness_keys is missing the custody key of %s", vec.ID, a)
+		}
+	}
+	for _, a := range absent {
+		if slices.Contains(vec.WitnessKeys, custodyKey(t, vec, a)) {
+			t.Fatalf("%s: witness_keys holds the custody key of %s, want it absent", vec.ID, a)
+		}
+	}
+}
+
+// requireRefund asserts the last outbox message of er is the runtime refund of amount at
+// outbox index at, and that no message follows it. amount nil means there is no refund.
+func requireRefund(t *testing.T, vec vectorJSON, er codec.ExecutionResult, amount *big.Int, at int) {
+	t.Helper()
+	if amount == nil {
+		for _, m := range er.Outbox {
+			if m.SourceContract == (types.Hash{}) {
+				t.Fatalf("%s: outbox holds a refund, want none", vec.ID)
+			}
+		}
+		return
+	}
+	if len(er.Outbox) != at+1 {
+		t.Fatalf("%s: outbox has %d messages, want the refund at index %d", vec.ID, len(er.Outbox), at)
+	}
+	m := er.Outbox[at]
+	w, ok := m.Target.(codec.L1Withdrawal)
+	if !ok || m.SourceContract != (types.Hash{}) || int(m.OutboxIndex) != at || new(big.Int).SetBytes(w.Amount[:]).Cmp(amount) != 0 {
+		t.Fatalf("%s: outbox[%d] = %+v, want the refund of %s", vec.ID, at, m, amount)
+	}
+}
+
+// requirePre asserts pre_state holds a custody balance of want for asset (absent when want is 0).
+func requirePre(t *testing.T, vec vectorJSON, asset string, want int64) {
+	t.Helper()
+	if got := preBalance(t, vec, asset); got.Cmp(big.NewInt(want)) != 0 {
+		t.Fatalf("%s: pre_state custody balance of %s = %s, want %d", vec.ID, asset, got, want)
+	}
+}
+
+func depositAssetOf(t *testing.T, vec vectorJSON) string {
+	t.Helper()
+	if vec.Input == nil || vec.Input.DepositAsset == "" {
+		t.Fatalf("%s: input has no deposit asset", vec.ID)
+	}
+	return vec.Input.DepositAsset
+}
+
+// checkCVCUSTODY1 pins a claim credited to an existing balance with no contract write and no
+// quota leaf: the custody entry is the only StateDiff entry.
+func checkCVCUSTODY1(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	if vec.InputKind != 1 {
+		t.Fatalf("CV-CUSTODY-1: input_kind %d, want 1 (Deposit)", vec.InputKind)
+	}
+	quotaKey, _, _ := quotaLeaf(t, vec)
+	if _, ok := vec.PreState[quotaKey]; ok {
+		t.Fatalf("CV-CUSTODY-1: pre_state holds a quota leaf, want none")
+	}
+	er, assets := custodyRow(t, vec)
+	a := depositAssetOf(t, vec)
+	if len(assets) != 1 || assets[0] != a {
+		t.Fatalf("CV-CUSTODY-1: custody assets %v, want only the deposit asset", assets)
+	}
+	requirePre(t, vec, a, 100)
+	requireCustodyDiff(t, vec, er, map[string]*big.Int{a: big.NewInt(700)})
+	requireRefund(t, vec, er, big.NewInt(400), 0)
+	requireCustodyWitness(t, vec, []string{a}, nil)
+}
+
+// checkCVCUSTODY2 pins a withdrawal debited from a balance.
+func checkCVCUSTODY2(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	er, assets := custodyRow(t, vec)
+	if len(assets) != 1 {
+		t.Fatalf("CV-CUSTODY-2: custody assets %v, want one", assets)
+	}
+	requirePre(t, vec, assets[0], 1000)
+	requireCustodyDiff(t, vec, er, map[string]*big.Int{assets[0]: big.NewInt(600)})
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// checkCVCUSTODY3 pins a claim and a withdrawal that take the balance to 0: a deletion, no refund.
+func checkCVCUSTODY3(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	er, assets := custodyRow(t, vec)
+	a := depositAssetOf(t, vec)
+	if len(assets) != 1 || assets[0] != a {
+		t.Fatalf("CV-CUSTODY-3: custody assets %v, want only the deposit asset", assets)
+	}
+	requirePre(t, vec, a, 100)
+	requireCustodyDiff(t, vec, er, map[string]*big.Int{a: nil})
+	requireRefund(t, vec, er, nil, 0)
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// checkCVCUSTODY4 pins a debit one above balance plus claim: a fault with the full deposit refunded.
+func checkCVCUSTODY4(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "RUNTIME_FAULT")
+	er, assets := custodyRow(t, vec)
+	a := depositAssetOf(t, vec)
+	requirePre(t, vec, a, 100)
+	if got := debitOf(mustEffects(t, vec), a); got.Cmp(big.NewInt(601)) != 0 {
+		t.Fatalf("CV-CUSTODY-4: debit %s, want 601", got)
+	}
+	requireRefund(t, vec, er, big.NewInt(500), 0)
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// checkCVCUSTODY5 pins that only the executing contract's own balance counts: another
+// contract's custody leaf of the asset is in pre_state and covers nothing, and it is not witnessed.
+func checkCVCUSTODY5(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "RUNTIME_FAULT")
+	_, assets := custodyRow(t, vec)
+	if len(assets) != 1 {
+		t.Fatalf("CV-CUSTODY-5: custody assets %v, want one", assets)
+	}
+	requirePre(t, vec, assets[0], 0)
+	contractID := mustHex(t, vec.Receipt.ContractID)
+	runtimeKeys := map[string]bool{
+		hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x01})): true,
+		hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x02})): true,
+	}
+	var others []string
+	for key := range vec.PreState {
+		if !runtimeKeys[key] {
+			others = append(others, key)
+		}
+	}
+	if len(others) != 1 {
+		t.Fatalf("CV-CUSTODY-5: pre_state holds %d leaves beyond the runtime's, want exactly the other contract's custody leaf", len(others))
+	}
+	if got := new(big.Int).SetBytes(mustHex(t, vec.PreState[others[0]])); got.Cmp(big.NewInt(1000)) != 0 || len(vec.PreState[others[0]]) != 64 {
+		t.Fatalf("CV-CUSTODY-5: the other leaf = %s, want 1000 as 32 bytes", vec.PreState[others[0]])
+	}
+	if slices.Contains(vec.WitnessKeys, others[0]) {
+		t.Fatalf("CV-CUSTODY-5: witness_keys holds the other contract's custody leaf %s", others[0])
+	}
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// checkCVCUSTODY6 pins a claim that exactly covers a withdrawal: the balance stays 0, so
+// StateDiff holds no custody entry though the leaf is witnessed, and the refund follows the
+// withdrawal.
+func checkCVCUSTODY6(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	er, assets := custodyRow(t, vec)
+	a := depositAssetOf(t, vec)
+	if len(assets) != 1 || assets[0] != a {
+		t.Fatalf("CV-CUSTODY-6: custody assets %v, want only the deposit asset", assets)
+	}
+	requirePre(t, vec, a, 0)
+	requireCustodyDiff(t, vec, er, map[string]*big.Int{})
+	requireRefund(t, vec, er, big.NewInt(600), 1)
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// checkCVCUSTODY9 pins that step 4a reads every custody leaf before it checks any: the lower
+// asset is short, and the other leaf is witnessed too.
+func checkCVCUSTODY9(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "RUNTIME_FAULT")
+	_, assets := custodyRow(t, vec)
+	if len(assets) != 2 {
+		t.Fatalf("CV-CUSTODY-9: custody assets %v, want two", assets)
+	}
+	eff := mustEffects(t, vec)
+	requirePre(t, vec, assets[0], 10)
+	requirePre(t, vec, assets[1], 10)
+	if debitOf(eff, assets[0]).Cmp(big.NewInt(11)) != 0 || debitOf(eff, assets[1]).Cmp(big.NewInt(1)) != 0 {
+		t.Fatalf("CV-CUSTODY-9: debits %s and %s, want 11 in the lower asset and 1 in the other", debitOf(eff, assets[0]), debitOf(eff, assets[1]))
+	}
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// checkCVCUSTODY10 pins that a claim credits only the deposit asset: the other asset has no
+// balance, so its withdrawal faults, and both leaves are witnessed.
+func checkCVCUSTODY10(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "RUNTIME_FAULT")
+	er, assets := custodyRow(t, vec)
+	a := depositAssetOf(t, vec)
+	if len(assets) != 2 || !slices.Contains(assets, a) {
+		t.Fatalf("CV-CUSTODY-10: custody assets %v, want the deposit asset and one other", assets)
+	}
+	for _, x := range assets {
+		requirePre(t, vec, x, 0)
+	}
+	eff := mustEffects(t, vec)
+	if new(big.Int).SetBytes(eff.ClaimedDeposit[:]).Cmp(big.NewInt(600)) != 0 {
+		t.Fatalf("CV-CUSTODY-10: claimed_deposit %x, want 600", eff.ClaimedDeposit)
+	}
+	requireRefund(t, vec, er, big.NewInt(1000), 0)
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// checkCVCUSTODY11 pins step 4a before step 6: the debit exceeds the balance at a plasma_limit
+// that leaves nothing for the effect charge, and the status is still RUNTIME_FAULT.
+func checkCVCUSTODY11(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "RUNTIME_FAULT")
+	_, assets := custodyRow(t, vec)
+	if len(assets) != 1 {
+		t.Fatalf("CV-CUSTODY-11: custody assets %v, want one", assets)
+	}
+	eff := mustEffects(t, vec)
+	requirePre(t, vec, assets[0], 100)
+	if debitOf(eff, assets[0]).Cmp(big.NewInt(101)) != 0 {
+		t.Fatalf("CV-CUSTODY-11: debit %s, want 101", debitOf(eff, assets[0]))
+	}
+	if inlineEffectCharge(eff) == 0 {
+		t.Fatalf("CV-CUSTODY-11: the effect charge is zero, want non-zero")
+	}
+	if want := vecLoadCost(t, vec) + module.InitialMemoryCost(1) + costOf(t, 0x42, 0x0B) + vecBlobCost(t, vec); vec.GasUsed != want {
+		t.Fatalf("CV-CUSTODY-11: gas_used %d, want the metered gas %d with nothing left for the effect charge", vec.GasUsed, want)
+	}
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// burnsOf returns the L1Burn messages of vec's ContractEffects blob, in order.
+func burnsOf(t *testing.T, vec vectorJSON) []codec.L1Burn {
+	t.Helper()
+	var out []codec.L1Burn
+	for _, m := range mustEffects(t, vec).Outbox {
+		if b, ok := m.Target.(codec.L1Burn); ok {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// checkCVRELAY3 pins RUNTIME_FAULT to a zero-amount burn.
+func checkCVRELAY3(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	checkConditions(t, vec, "RUNTIME_FAULT", conditionsWith(func(c *blobConditions) { c.Unrelayable = true }))
+	bs := burnsOf(t, vec)
+	if len(bs) != 1 || bs[0].Amount != (codec.U256{}) || len(mustEffects(t, vec).Outbox) != 1 {
+		t.Fatalf("CV-RELAY-3: want one L1Burn of amount 0 and no other message, got %+v", mustEffects(t, vec).Outbox)
+	}
+}
+
+// checkCVCUSTODY7 pins a burn debited from the custody balance: the burn stays at outbox_index 0
+// and the balance falls by its amount, with no deposit and so no refund.
+func checkCVCUSTODY7(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	requireStatus(t, vec, "SUCCESS")
+	if vec.Input == nil || vec.Input.DepositAmount != zeroHashHex {
+		t.Fatalf("CV-CUSTODY-7: input.deposit_amount = %+v, want zero", vec.Input)
+	}
+	er, assets := custodyRow(t, vec)
+	bs := burnsOf(t, vec)
+	if len(assets) != 1 || len(bs) != 1 || len(withdrawalsOf(t, vec)) != 0 || hex.EncodeToString(bs[0].Asset[:]) != assets[0] {
+		t.Fatalf("CV-CUSTODY-7: want one burn and no withdrawal in the one custody asset, got assets %v and burns %+v", assets, bs)
+	}
+	if bs[0].Amount != u256(300) {
+		t.Fatalf("CV-CUSTODY-7: burn amount %x, want 300", bs[0].Amount)
+	}
+	requirePre(t, vec, assets[0], 1000)
+	requireCustodyDiff(t, vec, er, map[string]*big.Int{assets[0]: big.NewInt(700)})
+	if len(er.Outbox) != 1 || er.Outbox[0].OutboxIndex != 0 || er.Outbox[0].Target != (codec.L1Burn{Asset: bs[0].Asset, Amount: bs[0].Amount}) {
+		t.Fatalf("CV-CUSTODY-7: outbox %+v, want only the burn at index 0", er.Outbox)
+	}
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// checkCVCUSTODY8 pins a withdrawal and a burn that share one debit: each is within the balance,
+// their sum is not, and the cap does not bind.
+func checkCVCUSTODY8(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	checkConditions(t, vec, "RUNTIME_FAULT", conditionsWith(func(c *blobConditions) { c.CustodyOver = true }))
+	_, assets := custodyRow(t, vec)
+	ws, bs := withdrawalsOf(t, vec), burnsOf(t, vec)
+	if len(assets) != 1 || len(ws) != 1 || len(bs) != 1 {
+		t.Fatalf("CV-CUSTODY-8: want one withdrawal and one burn in one asset, got assets %v", assets)
+	}
+	requirePre(t, vec, assets[0], 1000)
+	if ws[0].Amount != u256(600) || bs[0].Amount != u256(401) {
+		t.Fatalf("CV-CUSTODY-8: amounts %x and %x, want 600 and 401", ws[0].Amount, bs[0].Amount)
+	}
+	if limit := capOf(t, vec, assets[0]); limit.Cmp(big.NewInt(2000)) != 0 {
+		t.Fatalf("CV-CUSTODY-8: cap %s, want 2000", limit)
+	}
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+// checkCVCAP13 pins a withdrawal and a burn in one asset that count together toward its cap:
+// each is within the cap, their sum is not, and the custody balance covers the sum.
+func checkCVCAP13(t *testing.T, vec vectorJSON) {
+	t.Helper()
+	checkConditions(t, vec, "RUNTIME_FAULT", conditionsWith(func(c *blobConditions) { c.CapOver = true }))
+	_, assets := custodyRow(t, vec)
+	ws, bs := withdrawalsOf(t, vec), burnsOf(t, vec)
+	if len(assets) != 1 || len(ws) != 1 || len(bs) != 1 || ws[0].Asset != bs[0].Asset {
+		t.Fatalf("CV-CAP-13: want one withdrawal and one burn in one asset, got assets %v", assets)
+	}
+	limit := capOf(t, vec, assets[0])
+	w, b := new(big.Int).SetBytes(ws[0].Amount[:]), new(big.Int).SetBytes(bs[0].Amount[:])
+	if w.Cmp(limit) > 0 || b.Cmp(limit) > 0 || new(big.Int).Add(w, b).Cmp(limit) <= 0 {
+		t.Fatalf("CV-CAP-13: withdrawal %s and burn %s against cap %s, want each within it and the sum over it", w, b, limit)
+	}
+	requirePre(t, vec, assets[0], 2000)
+}
+
+// mustEffects decodes vec's ContractEffects blob.
+func mustEffects(t *testing.T, vec vectorJSON) codec.ContractEffects {
+	t.Helper()
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("%s: DecodeContractEffects: %v", vec.ID, err)
+	}
+	return eff
+}
+
 var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
-	"EXEC-002":           checkN1WitnessBackendTripwire,
-	"CV-FRAME-1":         checkCVFRAME1,
-	"CV-LOCALS-1":        checkCVLOCALS1,
-	"CV-LOCALS-2":        checkCVLOCALS2,
-	"CV-PRELOAD-OOG-1":   checkCVPRELOADOOG1,
-	"CV-BLOB-OOG-1":      checkCVBLOBOOG1,
-	"CV-WITNESS-1":       checkCVWITNESS1,
-	"CV-WITNESS-OOG-1":   checkCVWITNESSOOG1,
-	"EXEC-FAIL-OUTBOX-1": checkN2DiscardNotVacuous,
-	"EXEC-006":           checkEXEC006DescendingLocalKeys,
-	"EXEC-012":           checkEXEC012AbsentRead,
-	"CV-READ-2":          checkCVREAD2PresentRead,
-	"EXEC-DEP-3":         checkEXECDEP3ClaimExceedsDeposit,
-	"EXEC-DEP-4":         checkEXECDEP4ZeroDepositNonZeroClaim,
-	"CV-OUTBOX-1":        checkCVOUTBOX1UndecodableBlob,
-	"CV-ROOTS-1":         checkCVROOTS1RootsBlob,
-	"CV-DUPKEY-1":        checkCVDUPKEY1DuplicateLocalKeys,
-	"CV-UNAUTH-1":        checkCVUNAUTH1ReservedKeyDiscardNotVacuous,
-	"CV-RTL-RETURN-1":    checkCVRTLRETURN1ReturnDataOversized,
-	"CV-RTL-RESULT-1":    checkCVRTLRESULT1ResultTooLargeFromRefund,
-	"CV-OOG-1":           checkCVOOG1,
-	"CV-OOG-2":           checkCVOOG2,
-	"CV-OOG-3":           checkCVOOG3,
-	"CV-OOG-4":           checkCVOOG4,
-	"CV-SEG-BRIF-1":      checkCVSEGBRIF1,
-	"CV-SEG-IF-1":        checkCVSEGIF1,
-	"CV-SEG-AFTEREND-1":  checkCVSEGAFTEREND1,
-	"CV-SEG-OUTER-1":     checkCVSEGOUTER1,
-	"CV-GROW-1":          checkCVGROW1,
-	"CV-ASSETS-1":        checkCVASSETS1,
-	"CV-ASSETS-2":        checkCVASSETS2,
+	"EXEC-002":               checkN1WitnessBackendTripwire,
+	"CV-FRAME-1":             checkCVFRAME1,
+	"CV-LOCALS-1":            checkCVLOCALS1,
+	"CV-LOCALS-2":            checkCVLOCALS2,
+	"CV-PRELOAD-OOG-1":       checkCVPRELOADOOG1,
+	"CV-BLOB-OOG-1":          checkCVBLOBOOG1,
+	"CV-WITNESS-1":           checkCVWITNESS1,
+	"CV-WITNESS-OOG-1":       checkCVWITNESSOOG1,
+	"EXEC-FAIL-OUTBOX-1":     checkN2DiscardNotVacuous,
+	"EXEC-006":               checkEXEC006DescendingLocalKeys,
+	"EXEC-012":               checkEXEC012AbsentRead,
+	"CV-READ-2":              checkCVREAD2PresentRead,
+	"EXEC-DEP-3":             checkEXECDEP3ClaimExceedsDeposit,
+	"EXEC-DEP-4":             checkEXECDEP4ZeroDepositNonZeroClaim,
+	"CV-OUTBOX-1":            checkCVOUTBOX1UndecodableBlob,
+	"CV-ROOTS-1":             checkCVROOTS1RootsBlob,
+	"CV-ROOTS-2":             checkCVROOTS2,
+	"CV-SEG-LOOP-1":          checkCVSEGLOOP1,
+	"CV-SEG-BRTABLE-1":       checkCVSEGBRTABLE1,
+	"CV-SEG-ELSE-1":          checkCVSEGELSE1,
+	"CV-SEG-INDIRECT-1":      checkCVSEGINDIRECT1,
+	"CV-ALIGN-1":             checkCVALIGN1,
+	"CV-ALIGN-2":             checkCVALIGN2,
+	"CV-ALIGN-3":             checkCVALIGN3,
+	"CV-ALIGN-4":             checkCVALIGN4,
+	"CV-ALIGN-5":             checkCVALIGN5,
+	"CV-STRUCT-TYPEPARAMS-2": checkCVSTRUCTTYPEPARAMS2,
+	"CV-EXPORT-NAME-1":       checkCVEXPORTNAME1,
+	"CV-EXPORT-NAME-2":       checkCVEXPORTNAME2,
+	"CV-MEM-MAX-1":           checkCVMEMMAX1,
+	"CV-DUPKEY-1":            checkCVDUPKEY1DuplicateLocalKeys,
+	"CV-UNAUTH-1":            checkCVUNAUTH1ReservedKeyDiscardNotVacuous,
+	"CV-RTL-RETURN-1":        checkCVRTLRETURN1ReturnDataOversized,
+	"CV-RTL-RESULT-1":        checkCVRTLRESULT1ResultTooLargeFromRefund,
+	"CV-OOG-1":               checkCVOOG1,
+	"CV-OOG-2":               checkCVOOG2,
+	"CV-OOG-3":               checkCVOOG3,
+	"CV-OOG-4":               checkCVOOG4,
+	"CV-SEG-BRIF-1":          checkCVSEGBRIF1,
+	"CV-SEG-IF-1":            checkCVSEGIF1,
+	"CV-SEG-AFTEREND-1":      checkCVSEGAFTEREND1,
+	"CV-SEG-OUTER-1":         checkCVSEGOUTER1,
+	"CV-GROW-1":              checkCVGROW1,
+	"CV-ASSETS-1":            checkCVASSETS1,
+	"CV-ASSETS-2":            checkCVASSETS2,
 	"CV-QUOTA-2": func(t *testing.T, vec vectorJSON) {
 		checkPathGas(t, vec, 1, 0, []byte{0x42, 0x0B})
 	},
@@ -4434,7 +5164,23 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-CAP-1":                       checkCVCAP1,
 	"CV-CAP-2":                       checkCVCAP2,
 	"CV-CAP-3":                       checkCVCAP3,
-	"CV-CAP-4":                       checkCVCAP4,
+	"CV-RELAY-1":                     checkCVRELAY1,
+	"CV-RELAY-2":                     checkCVRELAY2,
+	"CV-RELAY-3":                     checkCVRELAY3,
+	"CV-CUSTODY-7":                   checkCVCUSTODY7,
+	"CV-CUSTODY-8":                   checkCVCUSTODY8,
+	"CV-CAP-13":                      checkCVCAP13,
+	"CV-STACK-1":                     checkCVSTACK1,
+	"CV-STACK-2":                     checkCVSTACK2,
+	"CV-CUSTODY-1":                   checkCVCUSTODY1,
+	"CV-CUSTODY-2":                   checkCVCUSTODY2,
+	"CV-CUSTODY-3":                   checkCVCUSTODY3,
+	"CV-CUSTODY-4":                   checkCVCUSTODY4,
+	"CV-CUSTODY-5":                   checkCVCUSTODY5,
+	"CV-CUSTODY-6":                   checkCVCUSTODY6,
+	"CV-CUSTODY-9":                   checkCVCUSTODY9,
+	"CV-CUSTODY-10":                  checkCVCUSTODY10,
+	"CV-CUSTODY-11":                  checkCVCUSTODY11,
 	"CV-CAP-5":                       checkCVCAP5,
 	"CV-CAP-6":                       checkCVCAP6,
 	"CV-CAP-7":                       checkCVCAP7,
@@ -4577,6 +5323,10 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-STRUCT-LOCALS-1":      checkCVSTRUCTLOCALS1,
 	"CV-STRUCT-TOTALLOCALS-1": checkCVSTRUCTTOTALLOCALS1,
 	"CV-STRUCT-ATCAP-1":       checkCVSTRUCTATCAP1,
+	"CV-STRUCT-FRAMESLOTS-1":  checkCVSTRUCTFRAMESLOTS1,
+	"CV-STRUCT-FRAMESLOTS-2":  checkCVSTRUCTFRAMESLOTS2,
+	"CV-STRUCT-FRAMESLOTS-3":  checkCVSTRUCTFRAMESLOTS3,
+	"CV-STACK-3":              checkCVSTACK3,
 	"CV-FIT-DATA-1":           checkCVFITDATA1,
 	"CV-FIT-ELEM-1":           checkCVFITELEM1,
 	"CV-IMPORT-MODULE-1":      checkCVIMPORTMODULE1,
@@ -4842,6 +5592,16 @@ func capVariants() map[string]capVariant {
 			}
 			return false
 		},
+		// totals count the contract's withdrawals alone; the harness hands this variant
+		// totals without the burns.
+		"ignores burns": func(_ []codec.L1Withdrawal, sorted, _ []string, totals map[string]*big.Int, c func(string) *big.Int) bool {
+			for _, a := range sorted {
+				if over(totals[a], c(a)) {
+					return true
+				}
+			}
+			return false
+		},
 		"wrapping u256 sum":          wrapped(256),
 		"u64 sum":                    wrapped(64),
 		"u128 sum":                   wrapped(128),
@@ -5029,9 +5789,18 @@ func TestCapVectorsRejectWrongImplementations(t *testing.T) {
 			outbox := withdrawalsOf(t, vec)
 			totals := withdrawalTotals(t, vec)
 			var sorted, seen []string
-			for _, w := range outbox {
+			for _, w := range debitMessagesOf(t, vec) {
 				if a := hex.EncodeToString(w.Asset[:]); !slices.Contains(seen, a) {
 					seen = append(seen, a)
+				}
+			}
+			if name == "ignores burns" {
+				totals = map[string]*big.Int{}
+				for _, a := range seen {
+					totals[a] = new(big.Int)
+				}
+				for _, w := range outbox {
+					totals[hex.EncodeToString(w.Asset[:])].Add(totals[hex.EncodeToString(w.Asset[:])], new(big.Int).SetBytes(w.Amount[:]))
 				}
 			}
 			sorted = append(sorted, seen...)
@@ -5600,15 +6369,15 @@ func checkCVSTRUCTTYPEPARAMS1(t *testing.T, vec vectorJSON) {
 	params := typeParams(t, vec)
 	at := -1
 	for i, p := range params {
-		if p == MaxLocalsPerFunction+1 {
+		if p == MaxTypeParams+1 {
 			if at != -1 {
-				t.Fatalf("%s: more than one type declares %d parameters", vec.ID, MaxLocalsPerFunction+1)
+				t.Fatalf("%s: more than one type declares %d parameters", vec.ID, MaxTypeParams+1)
 			}
 			at = i
 		}
 	}
 	if at == -1 {
-		t.Fatalf("%s: no type declares %d parameters", vec.ID, MaxLocalsPerFunction+1)
+		t.Fatalf("%s: no type declares %d parameters", vec.ID, MaxTypeParams+1)
 	}
 	if sumU64(params) > MaxTotalParams {
 		t.Fatalf("%s: type parameters sum to %d, want at most %d", vec.ID, sumU64(params), MaxTotalParams)
@@ -5626,8 +6395,8 @@ func checkCVSTRUCTPARAMS1(t *testing.T, vec vectorJSON) {
 	if sumU64(params) != MaxTotalParams+1 {
 		t.Fatalf("%s: type parameters sum to %d, want %d", vec.ID, sumU64(params), MaxTotalParams+1)
 	}
-	if maxU64(params) > MaxLocalsPerFunction {
-		t.Fatalf("%s: a type declares %d parameters, want at most %d", vec.ID, maxU64(params), MaxLocalsPerFunction)
+	if maxU64(params) > MaxTypeParams {
+		t.Fatalf("%s: a type declares %d parameters, want at most %d", vec.ID, maxU64(params), MaxTypeParams)
 	}
 }
 
@@ -5715,8 +6484,8 @@ func checkCVSTRUCTATCAP1(t *testing.T, vec vectorJSON) {
 		t.Fatalf("%s: largest parameters plus locals = %d, want %d", vec.ID, maxU64(total), MaxLocalsPerFunction)
 	}
 	params := typeParams(t, vec)
-	if sumU64(params) != MaxTotalParams || maxU64(params) > MaxLocalsPerFunction {
-		t.Fatalf("%s: type parameters sum to %d with largest %d, want %d and at most %d", vec.ID, sumU64(params), maxU64(params), MaxTotalParams, MaxLocalsPerFunction)
+	if sumU64(params) != MaxTotalParams || maxU64(params) > MaxTypeParams {
+		t.Fatalf("%s: type parameters sum to %d with largest %d, want %d and at most %d", vec.ID, sumU64(params), maxU64(params), MaxTotalParams, MaxTypeParams)
 	}
 }
 
@@ -5819,6 +6588,265 @@ func checkCVEXPORTRUNIMPORT1(t *testing.T, vec vectorJSON) {
 	requireSection(t, vec, 1, hx(t, "01 60 02 7F 7F 01 7E"))
 	requireSection(t, vec, 2, cat(hx(t, "01"), wasmName("env"), wasmName("storage_len"), hx(t, "00 00")))
 	requireSection(t, vec, 7, memRunAt(t, 0)) // run is function 0, the import
+}
+
+// requireFrameSlotsRow fails unless vec's code section ends with a second
+// function of 8,192 i64 locals, lead, n i64.const 0 and br 0, whose frame
+// of 8,192 + n slots is want. It reads the bytes by hand and never calls
+// the instrumenter.
+func requireFrameSlotsRow(t *testing.T, vec vectorJSON, lead []byte, n int, want uint64) {
+	t.Helper()
+	body := cat(hx(t, "01 80 40 7E"), lead, bytes.Repeat(hx(t, "42 00"), n), hx(t, "0C 00 0B"))
+	if !bytes.HasSuffix(sectionOf(t, vec, 10), body) {
+		t.Fatalf("%s: the second function's body is not 8,192 i64 locals, the lead %x, %d i64.const 0 and br 0", vec.ID, lead, n)
+	}
+	if got := 8192 + uint64(n); got != want {
+		t.Fatalf("%s: frame = %d slots, want %d", vec.ID, got, want)
+	}
+}
+
+// checkCVSTRUCTFRAMESLOTS1 is the CV-STRUCT-FRAMESLOTS-1 invariant: a
+// function whose frame is MaxFrameSlots + 1 is rejected.
+func checkCVSTRUCTFRAMESLOTS1(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	requireFrameSlotsRow(t, vec, nil, 24577, MaxFrameSlots+1)
+}
+
+// checkCVSTRUCTFRAMESLOTS2 is the CV-STRUCT-FRAMESLOTS-2 invariant: a
+// function whose frame is exactly MaxFrameSlots deploys.
+func checkCVSTRUCTFRAMESLOTS2(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	requireFrameSlotsRow(t, vec, nil, 24576, MaxFrameSlots)
+}
+
+// checkCVSTRUCTFRAMESLOTS3 is the CV-STRUCT-FRAMESLOTS-3 invariant: the
+// pushes after an unreachable count, so the frame is MaxFrameSlots + 1.
+func checkCVSTRUCTFRAMESLOTS3(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	requireFrameSlotsRow(t, vec, hx(t, "00"), 24577, MaxFrameSlots+1)
+}
+
+// codeBodies splits vec's code section into its function bodies, each
+// as its locals vector then its code, by hand.
+func codeBodies(t *testing.T, vec vectorJSON) [][]byte {
+	t.Helper()
+	code := sectionOf(t, vec, 10)
+	pos := 0
+	n := readULEB(t, code, &pos)
+	var out [][]byte
+	for i := uint64(0); i < n; i++ {
+		size := int(readULEB(t, code, &pos))
+		if size > len(code)-pos {
+			t.Fatalf("%s: function body %d runs past the code section", vec.ID, i)
+		}
+		out = append(out, code[pos:pos+size])
+		pos += size
+	}
+	return out
+}
+
+// requireStackRow fails unless vec is a CV-STACK module whose run has
+// runLocals i64 locals, and whose live frames sum to want slots. It
+// reads the two bodies byte for byte from the layout the vector
+// documents, and never calls the instrumenter.
+func requireStackRow(t *testing.T, vec vectorJSON, status string, runLocals, want uint64) {
+	t.Helper()
+	requireStatus(t, vec, status)
+	requireSection(t, vec, 1, hx(t, "02 60 02 7F 7F 01 7E 60 01 7F 00"))
+	bodies := codeBodies(t, vec)
+	if len(bodies) != 2 {
+		t.Fatalf("%s: %d function bodies, want 2", vec.ID, len(bodies))
+	}
+
+	// The data segment is 00 41 <offset> 0B <length> <blob>: it gives the blob
+	// length that run's return sequence encodes.
+	data := sectionOf(t, vec, 11)
+	if !bytes.HasPrefix(data, hx(t, "01 00 41 80 08 0B")) {
+		t.Fatalf("%s: data section does not begin with one segment at offset 1024: %x", vec.ID, data[:8])
+	}
+	pos := 6
+	blobLen := readULEB(t, data, &pos)
+	if uint64(len(data)-pos) != blobLen {
+		t.Fatalf("%s: data segment holds %d bytes, its length says %d", vec.ID, len(data)-pos, blobLen)
+	}
+
+	const fLocals = 8191
+	const operands = 24573
+	run := cat(hx(t, "01"), appendVarU32(nil, uint32(runLocals)), hx(t, "7E 41 1F 10 01 42"), appendVarS64(nil, int64(1024)<<32|int64(blobLen)), hx(t, "0B"))
+	if !bytes.Equal(bodies[0], run) {
+		t.Fatalf("%s: run's body = %x, want %x", vec.ID, bodies[0], run)
+	}
+	f := cat(hx(t, "01"), appendVarU32(nil, fLocals), hx(t, "7E"), bytes.Repeat(hx(t, "20 00 AD"), operands), hx(t, "20 00 04 40 20 00 41 01 6B 10 01 0B 0C 00 0B"))
+	if !bytes.Equal(bodies[1], f) {
+		t.Fatalf("%s: f's body is not 8,191 i64 locals, %d computed operands and the recursive tail", vec.ID, operands)
+	}
+
+	// run's frame: 2 parameters, its locals and a height of 1. f's frame: 1
+	// parameter, its locals and a height of the operands plus 2 for the
+	// condition and the argument. run's i32.const 31 makes 32 frames of f.
+	runFrame := 2 + runLocals + 1
+	fFrame := 1 + uint64(fLocals) + operands + 2
+	frames := uint64(31) + 1
+	if got := runFrame + frames*fFrame; got != want {
+		t.Fatalf("%s: live frames sum to %d slots, want %d", vec.ID, got, want)
+	}
+}
+
+// checkCVSTACK1 is the CV-STACK-1 invariant: the live frames sum to
+// exactly MaxOperandStackValues and the call succeeds.
+func checkCVSTACK1(t *testing.T, vec vectorJSON) {
+	requireStackRow(t, vec, "SUCCESS", 29, MaxOperandStackValues)
+}
+
+// checkCVSTACK2 is the CV-STACK-2 invariant: one more local in run
+// brings the live frames to MaxOperandStackValues + 1 and the call
+// faults with no effects blob.
+func checkCVSTACK2(t *testing.T, vec vectorJSON) {
+	requireStackRow(t, vec, "RUNTIME_FAULT", 30, MaxOperandStackValues+1)
+	if vec.ContractEffectsBlobHex != "" {
+		t.Fatalf("%s: contract_effects_blob_hex is present on a fault", vec.ID)
+	}
+}
+
+// checkCVSTACK3 is the CV-STACK-3 invariant: the deploy succeeds and
+// each code-section body is the frame-rule row's, in order.
+func checkCVSTACK3(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	rows := stackRulesRows()
+	bodies := codeBodies(t, vec)
+	if len(bodies) != len(rows) {
+		t.Fatalf("%s: %d function bodies, want %d", vec.ID, len(bodies), len(rows))
+	}
+	for i, r := range rows {
+		if want := cat(r.locals, r.body); !bytes.Equal(bodies[i], want) {
+			t.Fatalf("%s: function %d (%s) = %x, want %x", vec.ID, i, r.name, bodies[i], want)
+		}
+	}
+}
+
+// checkCVALIGN1 to checkCVALIGN3 are the CV-ALIGN-1 to -3 invariants:
+// the one function body is an i32.load whose alignment exponent a is
+// above 2, log2 of its 4-byte access.
+func checkCVALIGN1(t *testing.T, vec vectorJSON) { requireAlignedLoad(t, vec, 3) }
+func checkCVALIGN2(t *testing.T, vec vectorJSON) { requireAlignedLoad(t, vec, 63) }
+func checkCVALIGN3(t *testing.T, vec vectorJSON) { requireAlignedLoad(t, vec, 64) }
+
+func requireAlignedLoad(t *testing.T, vec vectorJSON, align byte) {
+	t.Helper()
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	requireCount(t, vec, 10, 1)
+	want := []byte{0x00, 0x41, 0x00, 0x28, align, 0x00, 0x1A, 0x42, 0x00, 0x0B}
+	bodies := codeBodies(t, vec)
+	if len(bodies) != 1 || !bytes.Equal(bodies[0], want) {
+		t.Fatalf("%s: code bodies = %x, want one body %x", vec.ID, bodies, want)
+	}
+	const i32LoadWidthLog2 = 2
+	if align <= i32LoadWidthLog2 {
+		t.Fatalf("%s: alignment exponent %d does not exceed %d", vec.ID, align, i32LoadWidthLog2)
+	}
+}
+
+// checkCVALIGN5 is the CV-ALIGN-5 invariant: the one body is an
+// i32.load with memarg flags 0x42 and an extra 0x00, so it is a valid
+// load of alignment exponent 2 at memory 0 if bit 6 selects a memory.
+func checkCVALIGN5(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	requireCount(t, vec, 10, 1)
+	want := []byte{0x00, 0x41, 0x00, 0x28, 0x42, 0x00, 0x00, 0x1A, 0x42, 0x00, 0x0B}
+	bodies := codeBodies(t, vec)
+	if len(bodies) != 1 || !bytes.Equal(bodies[0], want) {
+		t.Fatalf("%s: code bodies = %x, want one body %x", vec.ID, bodies, want)
+	}
+	const multiMemoryBit, i32LoadWidthLog2 = 0x40, 2
+	if want[4]&^multiMemoryBit != i32LoadWidthLog2 {
+		t.Fatalf("%s: flags %#x do not read as exponent %d with bit 6 cleared", vec.ID, want[4], i32LoadWidthLog2)
+	}
+}
+
+// checkCVALIGN4 is the CV-ALIGN-4 invariant: the one body is each of
+// the 19 integer loads and stores at log2 of its access width, listed
+// here from the width in bytes.
+func checkCVALIGN4(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	log2 := map[int]byte{1: 0, 2: 1, 4: 2, 8: 3}
+	loads := []struct {
+		op    byte
+		width int
+	}{{0x28, 4}, {0x29, 8}, {0x2C, 1}, {0x2D, 1}, {0x2E, 2}, {0x2F, 2}, {0x30, 1}, {0x31, 1}, {0x32, 2}, {0x33, 2}, {0x34, 4}, {0x35, 4}}
+	i32Stores := []struct {
+		op    byte
+		width int
+	}{{0x36, 4}, {0x3A, 1}, {0x3B, 2}}
+	i64Stores := []struct {
+		op    byte
+		width int
+	}{{0x37, 8}, {0x3C, 1}, {0x3D, 2}, {0x3E, 4}}
+	want := []byte{0x00}
+	for _, l := range loads {
+		want = append(want, 0x41, 0x00, l.op, log2[l.width], 0x00, 0x1A)
+	}
+	for _, st := range i32Stores {
+		want = append(want, 0x41, 0x00, 0x41, 0x00, st.op, log2[st.width], 0x00)
+	}
+	for _, st := range i64Stores {
+		want = append(want, 0x41, 0x00, 0x42, 0x00, st.op, log2[st.width], 0x00)
+	}
+	want = append(want, 0x42, 0x00, 0x0B)
+	bodies := codeBodies(t, vec)
+	if len(bodies) != 1 || !bytes.Equal(bodies[0], want) {
+		t.Fatalf("%s: code bodies = %x, want one body %x", vec.ID, bodies, want)
+	}
+}
+
+// checkCVSTRUCTTYPEPARAMS2 is the CV-STRUCT-TYPEPARAMS-2 invariant: one
+// type has exactly MaxTypeParams parameters and a function uses it.
+func checkCVSTRUCTTYPEPARAMS2(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	at := -1
+	for i, p := range typeParams(t, vec) {
+		if p == MaxTypeParams {
+			if at != -1 {
+				t.Fatalf("%s: more than one type declares %d parameters", vec.ID, MaxTypeParams)
+			}
+			at = i
+		}
+	}
+	if at == -1 {
+		t.Fatalf("%s: no type declares %d parameters", vec.ID, MaxTypeParams)
+	}
+	for _, ft := range funcTypes(t, vec) {
+		if ft == uint64(at) {
+			return
+		}
+	}
+	t.Fatalf("%s: no function uses type %d", vec.ID, at)
+}
+
+// checkCVEXPORTNAME1 and checkCVEXPORTNAME2 are the CV-EXPORT-NAME-1
+// and -2 invariants: the export section holds an export of function 0
+// named by 257 or 256 bytes of a.
+func checkCVEXPORTNAME1(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	requireLongExport(t, vec, 257)
+}
+
+func checkCVEXPORTNAME2(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	requireLongExport(t, vec, 256)
+}
+
+func requireLongExport(t *testing.T, vec vectorJSON, n int) {
+	t.Helper()
+	// The length is a two-byte LEB128, which wasmName does not write.
+	name := append([]byte{byte(n&0x7F) | 0x80, byte(n >> 7)}, strings.Repeat("a", n)...)
+	requireSection(t, vec, 7, memRunTail(t, cat(name, hx(t, "00 00"))))
+}
+
+// checkCVMEMMAX1 is the CV-MEM-MAX-1 invariant: the memory section
+// declares minimum 1 and maximum 65,536 pages.
+func checkCVMEMMAX1(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	requireSection(t, vec, 5, hx(t, "01 01 01 80 80 04"))
 }
 
 func checkCVINSTRSIZE1(t *testing.T, vec vectorJSON) {

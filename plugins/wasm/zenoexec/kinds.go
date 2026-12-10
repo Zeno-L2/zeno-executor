@@ -55,6 +55,7 @@ var moduleKinds = []kindEntry{
 	{"ErrRunImported", module.ErrRunImported, "run_imported"},
 	{"ErrRunSignature", module.ErrRunSignature, "run_signature"},
 	{"ErrReservedExport", module.ErrReservedExport, "reserved_export"},
+	{"ErrExportNameTooLong", module.ErrExportNameTooLong, "export_name_too_long"},
 	{"ErrMutableGlobalExport", module.ErrMutableGlobalExport, "mutable_global_export"},
 	{"ErrBulkMemory", module.ErrBulkMemory, "bulk_memory"},
 	{"ErrNonConstantSegmentOffset", module.ErrNonConstantSegmentOffset, "non_constant_segment_offset"},
@@ -68,6 +69,7 @@ var moduleKinds = []kindEntry{
 	{"ErrTooManyParams", module.ErrTooManyParams, "too_many_params"},
 	{"ErrTotalParamsExceeded", module.ErrTotalParamsExceeded, "total_params_exceeded"},
 	{"ErrMalformedFunctionBody", module.ErrMalformedFunctionBody, "malformed_function_body"},
+	{"ErrAlignmentTooLarge", module.ErrAlignmentTooLarge, "alignment_too_large"},
 	{"ErrExceptionHandling", module.ErrExceptionHandling, "exception_handling"},
 	{"ErrTypedSelect", module.ErrTypedSelect, "typed_select"},
 	{"ErrFloatInstruction", module.ErrFloatInstruction, "float_instruction"},
@@ -88,6 +90,7 @@ var moduleKinds = []kindEntry{
 	{"ErrTotalElementEntriesExceeded", module.ErrTotalElementEntriesExceeded, "total_element_entries_exceeded"},
 	{"ErrInstrumentedTooLarge", module.ErrInstrumentedTooLarge, "instrumented_too_large"},
 	{"ErrNotValidated", module.ErrNotValidated, "not_validated"},
+	{"ErrFrameTooLarge", module.ErrFrameTooLarge, "frame_too_large"},
 }
 
 // Kind returns the stable kind of a module-check error, or "unknown"

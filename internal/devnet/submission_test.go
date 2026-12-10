@@ -25,7 +25,10 @@ import (
 // deposit's refund, with a batch sent beside a relay or release and a
 // restart while both are unresolved, and then the deploy, storage
 // purchase and call of a contract, whose state both gateways prove
-// against Settlement and whose call matches its simulation, and then a
+// against Settlement and whose call matches its simulation, and then the
+// deploy and payable call of a contract that burns part of its claimed
+// deposit, whose custody balance both gateways prove and whose burn the
+// executor relays and the Token contract receives, and then a
 // second executor from pillar dev2, each following the other's
 // accepted batches with a re-cut across a fee-epoch change, while
 // relays of the other's batches wait for its own and are taken over
@@ -206,8 +209,9 @@ func TestSubmissionOnDevnet(t *testing.T) {
 	t.Logf("phase 5: withdrawals, and a batch sent beside a withdrawal send across a restart")
 	e5 := d.withdrawalPhase(storage, last, executorBin, configPath, e4)
 	d.compareGateways(local, remote, last+1)
-	t.Logf("phase 6: a contract's state, proofs and simulation")
+	t.Logf("phase 6: a contract's state, proofs and simulation, and a contract's burn")
 	d.contractPhase(local, remote, last+1)
+	d.burnPhase(local, remote, storage)
 	t.Logf("phase 7: two executors that follow each other's batches across a fee-epoch change")
 	running := d.followPhase(&runner{pillar: pillarName, address: executorAddress, config: configPath, storage: storage, prefix: "executor", starts: 5, exec: e5, local: local}, remote, executorBin, workerBin, gatewayBin)
 	remote.stop()

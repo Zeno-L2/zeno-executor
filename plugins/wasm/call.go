@@ -2,6 +2,7 @@ package wasm
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/zenon-network/go-zenon/common/crypto"
@@ -53,14 +54,26 @@ func toCallArgs(args codec.InputArgs) (callArgs, bool) {
 	}
 }
 
+// ErrChunksHashMismatch is returned by Apply for a kind-8 input whose
+// supplied bytes, split into MaxChunkData pieces, do not hash to its
+// chunks_hash. Such bytes are not the chunks Settlement accepted, so
+// the input is not applied and gets no receipt: the batch driver
+// halts on the error as a consistency fault.
+var ErrChunksHashMismatch = errors.New("wasm: supplied bytes are not the accepted chunks")
+
 // applyChunkedFinalize runs a kind-8 input as a call to its
-// target_contract with the assembled payload as the frame payload and no
-// deposit. A payload that is not total_size bytes, or does not hash to
-// payload_hash is VALIDATION_FAILED with gas_used 0 and no effects. Its
-// reads and receipt contract_id and code_hash follow a call's. A call to
-// WASM_DEPLOYER runs a deployer op, and a failed check on it carries a
-// zero contract id.
+// target_contract with the supplied bytes as the frame payload and no
+// deposit. Before any state read it requires the bytes, split into
+// MaxChunkData pieces, to hash to chunks_hash, and returns
+// ErrChunksHashMismatch otherwise. Bytes that then are not total_size
+// long, or do not hash to payload_hash, are VALIDATION_FAILED with
+// gas_used 0 and no effects. Its reads and receipt contract_id and
+// code_hash follow a call's. A call to WASM_DEPLOYER runs a deployer
+// op, and a failed check on it carries a zero contract id.
 func (p *Plugin) applyChunkedFinalize(state domain.StateAccess, ctx domain.InputContext, args codec.ChunkedInputFinalizeArgs) (domain.Effects, error) {
+	if got := codec.PayloadChunksHash(ctx.SourceData); got != args.ChunksHash {
+		return domain.Effects{}, fmt.Errorf("wasm: apply chunked input: %d supplied bytes hash to chunks_hash %s, the input's is %s: %w", len(ctx.SourceData), got, args.ChunksHash, ErrChunksHashMismatch)
+	}
 	mismatch := uint64(len(ctx.SourceData)) != args.TotalSize || hashOf(crypto.Hash(ctx.SourceData)) != args.PayloadHash
 	if args.TargetContract == codec.WasmDeployer {
 		if mismatch {
@@ -146,14 +159,18 @@ func (p *Plugin) applyCall(state domain.StateAccess, ctx domain.InputContext, ar
 		return s.fail(codec.StatusOutOfGas, gasBudget), nil
 	}
 
-	if instrumented == nil {
+	// A cached compiled module runs without loading or re-hashing the
+	// instrumented module, which is nil here unless moduleShape loaded
+	// it.
+	hc := engine.HostContext{State: state, ContractID: args.TargetContract, MaxReturnData: ctx.RuntimeConfig.MaxReturnData}
+	out, err := p.engine.Run(hc, s.CodeHash, instrumented, encodedFrame, gasBudget-loadCost)
+	if errors.Is(err, engine.ErrNotCached) {
 		instrumented, err = p.loadInstrumented(codeHash, preCodeHash, preCodeHashPresent)
 		if err != nil {
 			return domain.Effects{}, fmt.Errorf("wasm: apply call: %w", err)
 		}
+		out, err = p.engine.Run(hc, s.CodeHash, instrumented, encodedFrame, gasBudget-loadCost)
 	}
-
-	out, err := p.engine.Run(engine.HostContext{State: state, ContractID: args.TargetContract, MaxReturnData: ctx.RuntimeConfig.MaxReturnData}, s.CodeHash, instrumented, encodedFrame, gasBudget-loadCost)
 	if err != nil {
 		return domain.Effects{}, fmt.Errorf("wasm: apply call: run: %w", err)
 	}

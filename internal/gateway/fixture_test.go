@@ -49,7 +49,7 @@ type fixtureInput struct {
 	index   uint64
 	effects domain.Effects
 	// args is the input's kind-specific tail; nil keeps a CallL2 to
-	// {0xC0}.
+	// {0xC0} that deposits what effects refund and nothing otherwise.
 	args codec.InputArgs
 	// chunk is the input's source data, a chunked call's payload.
 	chunk []byte
@@ -121,11 +121,7 @@ func hashOfIndex(i uint64) types.Hash {
 func inputPayload(t *testing.T, index uint64, args codec.InputArgs) []byte {
 	t.Helper()
 	if args == nil {
-		args = codec.CallL2Args{
-			TargetContract: types.Hash{0xC0},
-			DepositAsset:   fixtureAsset,
-			DepositAmount:  fixtureDeposit,
-		}
+		args = codec.CallL2Args{TargetContract: types.Hash{0xC0}}
 	}
 	in := codec.Input{SourceAccountBlockHash: hashOfIndex(index), Args: args}
 	b, err := in.Encode(codec.Phase1RuntimeConfig())
@@ -153,12 +149,24 @@ func buildHistoryWith(t *testing.T, storage string, genesis []domain.StateDiffEn
 	for i, b := range batches {
 		for _, in := range b {
 			dom.effects[in.index] = in.effects
-			payload := inputPayload(t, in.index, in.args)
+			args, sender := in.args, types.Address{}
+			if args == nil {
+				// A default input deposits what its scripted effects
+				// refund, from the refund's recipient, so the executor
+				// owes exactly the refund the effects carry.
+				for _, m := range in.effects.OutboxMessages {
+					if w, ok := m.Target.(codec.L1Withdrawal); ok && m.SourceContract == (types.Hash{}) {
+						args = codec.CallL2Args{TargetContract: types.Hash{0xC0}, DepositAsset: w.Asset, DepositAmount: w.Amount}
+						sender = w.RecipientL1
+					}
+				}
+			}
+			payload := inputPayload(t, in.index, args)
 			if in.send != (types.Hash{}) {
 				copy(payload[1:33], in.send[:])
 			}
 			ledgerBatches[i] = append(ledgerBatches[i], ledger.Input{
-				Ctx:     domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: in.index, SourceData: in.chunk},
+				Ctx:     domain.InputContext{RuntimeConfig: codec.Phase1RuntimeConfig(), GlobalInputIndex: in.index, L1Sender: sender, SourceData: in.chunk},
 				Payload: payload,
 			})
 		}
@@ -1156,7 +1164,7 @@ func synthDeploy(t *testing.T, g uint64, sendHash types.Hash, contract types.Has
 func historyC() [][]fixtureInput {
 	x, y := types.Hash{0xD1}, types.Hash{0xD2}
 	call := func(c types.Hash) codec.InputArgs {
-		return codec.CallL2Args{TargetContract: c, DepositAsset: fixtureAsset, DepositAmount: fixtureDeposit}
+		return codec.CallL2Args{TargetContract: c}
 	}
 	deployArgs, deployPayload := deployerInput(codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata(), Bytecode: []byte("module-one")})
 	upgradeArgs, upgradePayload := deployerInput(codec.DeployerCall{Op: codec.DeployerUpgrade, ContractID: x, Bytecode: []byte("module-two")})

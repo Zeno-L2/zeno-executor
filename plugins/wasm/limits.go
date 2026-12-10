@@ -19,6 +19,17 @@ const (
 	// MaxStackDepth is the injected call-stack depth ceiling, fixed and
 	// identical across implementations.
 	MaxStackDepth = 512
+	// MaxFrameSlots bounds one function's frame: its parameters,
+	// declared locals and maximum operand height. A wider frame is
+	// VALIDATION_FAILED at deploy, so every admitted function fits
+	// the 16-bit frame slot index of the engines that run it.
+	MaxFrameSlots = 32768
+	// MaxOperandStackValues bounds the slots of every live frame
+	// together. The injected entry sequence adds a function's frame
+	// to a slot count and faults above this bound before the entry
+	// charge; the exit sequence subtracts it. 2^20 slots of 8 bytes
+	// is an 8 MiB value stack.
+	MaxOperandStackValues = 1 << 20
 	// MaxInstrumentedCodeSize is the post-instrumentation size ceiling.
 	MaxInstrumentedCodeSize = 1 << 20
 	// MaxLocalsPerFunction bounds params + declared locals per
@@ -40,15 +51,21 @@ const (
 	MaxTotalLocals = 1 << 20
 	// MaxTableEntries bounds a declared table minimum.
 	MaxTableEntries = 10000
-	// MaxTotalParams bounds the sum of every declared function type's parameter count across a
-	// module's type section. wazero's decode-time cache key for a function type is built with
-	// O(n^2) string concatenation over its params, for every declared type whether or not any
-	// function references it, so MaxLocalsPerFunction alone (checked against a function's
-	// locals, not an unused type's declared params) does not bound it. Measured worst case at
-	// MaxLocalsPerFunction-sized types (8 types x 8,192 params) is roughly 125ms and 808 MB of
-	// compile-time allocation churn, so this cap keeps that worst case bounded regardless of
-	// how the type section's params are shaped, while still comfortably admitting realistic
-	// modules.
+	// MaxTypeParams bounds the parameter count of each declared
+	// function type, whether or not a function uses it. wasmparser
+	// rejects a type above 1,000 parameters, so the cap keeps every
+	// admitted module inside the engines that run it.
+	MaxTypeParams = 1000
+	// MaxTotalParams bounds the sum of every declared function type's
+	// parameter count across a module's type section. wazero's
+	// decode-time cache key for a function type is built with O(n^2)
+	// string concatenation over its params, for every declared type
+	// whether or not any function references it, so MaxTypeParams
+	// alone, which caps each type, does not bound the section. Measured
+	// worst case with 8 types of 8,192 params is roughly 125ms and
+	// 808 MB of compile-time allocation churn, so this cap keeps that
+	// worst case bounded regardless of how the type section's params
+	// are shaped, while still comfortably admitting realistic modules.
 	MaxTotalParams = 1 << 16
 	// MaxGlobals bounds a module's declared global count. ~36ns of
 	// instantiation work each (one heap-allocated GlobalInstance per
@@ -78,6 +95,8 @@ const (
 	// section's parameters), against ~800 KiB for the worst uncapped
 	// shape.
 	MaxTypeCount = 1024
+	// MaxExportNameLength bounds one export name in bytes.
+	MaxExportNameLength = 256
 	// StateLeafOverhead is the per-leaf byte cost added to a leaf's
 	// value length when counting it against the storage quota.
 	StateLeafOverhead = 64
@@ -97,5 +116,7 @@ func moduleLimits() module.Limits {
 		MaxFunctions:           MaxFunctions,
 		MaxTotalElementEntries: MaxTotalElementEntries,
 		MaxTypeCount:           MaxTypeCount,
+		MaxTypeParams:          MaxTypeParams,
+		MaxExportNameLength:    MaxExportNameLength,
 	}
 }

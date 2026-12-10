@@ -276,7 +276,7 @@ func TestBatchRecordCarriesInputFees(t *testing.T) {
 			OutboxVersion:   codec.OutboxVersion,
 			DAModeVersion:   codec.DAModeVersion,
 		},
-		BatchID: 4, FirstInputSeq: 3, LastInputSeq: 12, DAMode: 1,
+		BatchID: 4, FirstInputSeq: 3, LastInputSeq: 12, DAMode: 0,
 		FeeTotal: codec.U256{31: 11},
 	}
 	fees := map[uint64]codec.U256{9: {31: 6}, 5: {31: 5}}

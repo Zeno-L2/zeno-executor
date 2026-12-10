@@ -132,15 +132,28 @@ func (e *Engine) rebuild(ctx context.Context) error {
 	return nil
 }
 
+// ErrBudgetOutOfRange is returned by Run for a gas budget above
+// math.MaxInt64, the most the engine's i64 gas ledger holds.
+var ErrBudgetOutOfRange = errors.New("engine: gas budget out of range")
+
+// ErrNotCached is returned by Run when instrumented is nil and no
+// compiled module for codeHash is cached. Run returns it before it
+// instantiates, charges or reads anything.
+var ErrNotCached = errors.New("engine: module not cached")
+
 // Run executes instrumented against frame, seeded with gasBudget gas, and returns a
 // deterministic Outcome.
 //
-// Precondition: codeHash must equal SHA3-256(instrumented). On a cache
-// hit, instrumented is ignored entirely and never re-verified against
-// codeHash, so a caller passing a mismatched pair silently executes the
-// cached code; re-hashing per call would defeat the cache. The
-// plugins/wasm caller is the trust boundary and should be reviewed
-// against this precondition.
+// Precondition: when instrumented is non-nil, codeHash must equal
+// SHA3-256(instrumented). On a cache hit Run uses the cached compiled
+// module and never reads instrumented, which may be nil. On a miss with
+// a nil instrumented Run returns ErrNotCached. A compiled module enters
+// the cache only from bytes a caller passed, so plugins/wasm, which
+// checks every module against its hash before passing it, is the trust
+// boundary.
+//
+// A gasBudget above math.MaxInt64 is ErrBudgetOutOfRange, returned
+// before anything compiles or runs; the budget is never clamped.
 //
 // gasBudget is the budget left after the caller's pre-load charge. Run applies the
 // pre-execution initial-memory charge itself, because it is the only code positioned to know
@@ -157,13 +170,14 @@ func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if gasBudget > math.MaxInt64 {
+		return Outcome{}, fmt.Errorf("engine: gas budget %d exceeds %d: %w", gasBudget, uint64(math.MaxInt64), ErrBudgetOutOfRange)
+	}
+
 	hc.witnessed = make(map[domain.Path]struct{})
 	ctx := withHostContext(context.Background(), hc)
 
 	budget := gasBudget
-	if budget > math.MaxInt64 {
-		budget = math.MaxInt64
-	}
 
 	if e.compiles >= e.compilesPerRebuild {
 		if err := e.rebuild(ctx); err != nil {
@@ -293,6 +307,9 @@ func (e *Engine) compiledModule(ctx context.Context, codeHash types.Hash, instru
 	if entry, ok := e.cache[codeHash]; ok {
 		e.touch(codeHash)
 		return entry.compiled, nil
+	}
+	if instrumented == nil {
+		return nil, ErrNotCached
 	}
 
 	compiled, err := e.rt.CompileModule(ctx, instrumented)

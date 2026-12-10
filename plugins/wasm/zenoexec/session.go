@@ -120,14 +120,7 @@ func (s *Session) apply(args codec.InputArgs, sender types.Address, sourceData [
 	if err != nil {
 		return domain.Effects{}, &execError{"halt", err.Error()}
 	}
-	var deposit codec.U256
-	switch a := args.(type) {
-	case codec.CallL2Args:
-		deposit = a.DepositAmount
-	case codec.DepositArgs:
-		deposit = a.DepositAmount
-	}
-	if err := batch.CheckEffects(eff, deposit); err != nil {
+	if err := batch.CheckEffects(eff, ctx, args); err != nil {
 		return domain.Effects{}, &execError{"halt", "the executor refuses the plugin's effects: " + err.Error()}
 	}
 	for _, d := range eff.StateDiff {

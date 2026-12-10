@@ -643,7 +643,7 @@ func TestBundleWitnessForms(t *testing.T) {
 func TestDecodeBundleBoundedWitnessValues(t *testing.T) {
 	cfg := Phase1RuntimeConfig()
 	cfg.MaxInputGas = 3200
-	const bound = 32*320 + 113
+	const bound = 32*320 + 113 + 32*(MaxOutboxPerExecution+1)
 	valueRecord := func(index uint64, sizes ...int) BundleInputRecord {
 		ws := make([]WitnessEntry, len(sizes))
 		for i, n := range sizes {
@@ -656,7 +656,7 @@ func TestDecodeBundleBoundedWitnessValues(t *testing.T) {
 	}
 
 	t.Run("AtTheBound", func(t *testing.T) {
-		b, err := EncodeBundle([]BundleInputRecord{valueRecord(1, 10000, 353), valueRecord(2, 10000, 353)}, cfg)
+		b, err := EncodeBundle([]BundleInputRecord{valueRecord(1, 10000, 1409), valueRecord(2, 10000, 1409)}, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -667,7 +667,7 @@ func TestDecodeBundleBoundedWitnessValues(t *testing.T) {
 	})
 
 	t.Run("OverTheBound", func(t *testing.T) {
-		b, err := EncodeBundle([]BundleInputRecord{valueRecord(1, 10000, 354)}, cfg)
+		b, err := EncodeBundle([]BundleInputRecord{valueRecord(1, 10000, 1410)}, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -708,10 +708,12 @@ func TestDecodeBundleBoundedWitnessValues(t *testing.T) {
 	t.Run("MaxWitnessValueBytes", func(t *testing.T) {
 		huge := cfg
 		huge.MaxInputGas = math.MaxInt64 - 1
+		wide := Phase1RuntimeConfig()
+		wide.MaxOutboxPerExecution = 255
 		for _, row := range []struct {
 			cfg  RuntimeConfig
 			want uint64
-		}{{cfg, bound}, {Phase1RuntimeConfig(), 320000113}, {huge, ^uint64(0)}} {
+		}{{cfg, bound}, {Phase1RuntimeConfig(), 320001169}, {wide, 320008305}, {huge, ^uint64(0)}} {
 			if got := maxWitnessValueBytes(row.cfg); got != row.want {
 				t.Errorf("MaxInputGas %d: got %d, want %d", row.cfg.MaxInputGas, got, row.want)
 			}
@@ -734,11 +736,13 @@ func absentWitnesses(n int) []WitnessEntry {
 }
 
 func TestDecodeBundleBoundedWitnessCount(t *testing.T) {
-	// 3 paid keys, 5 runtime keys and 2 state diff entries.
+	// 3 paid keys, 5 runtime keys, 33 custody keys and 2 state diff
+	// entries.
 	cfg := Phase1RuntimeConfig()
 	cfg.MaxInputGas = 3*WitnessKeyGas + WitnessKeyGas - 1
 	cfg.MaxExecutionResult = minExecutionResultFixedBytes + 2*minDerivedStateDiffEncodedSize + 35
-	const bound = 3 + RuntimeReadKeys + 2
+	const custodyKeys = MaxOutboxPerExecution + 1
+	const bound = 3 + RuntimeReadKeys + custodyKeys + 2
 	decodeBounded := func(b []byte) ([]BundleInputRecord, error) {
 		return DecodeBundleBounded(b, cfg, 40, 6)
 	}
@@ -747,14 +751,17 @@ func TestDecodeBundleBoundedWitnessCount(t *testing.T) {
 		deployer := cfg
 		deployer.MaxInputGas = WitnessKeyGas - 1
 		deployer.MaxExecutionResult = minExecutionResultFixedBytes - 1
+		wide := Phase1RuntimeConfig()
+		wide.MaxOutboxPerExecution = 255
 		for _, row := range []struct {
 			name string
 			cfg  RuntimeConfig
 			want uint64
 		}{
 			{"Rows", cfg, bound},
-			{"Phase1", Phase1RuntimeConfig(), 6250 + 5 + 908},
-			{"DeployerGasBelowOneKey", deployer, RuntimeReadKeys},
+			{"Phase1", Phase1RuntimeConfig(), 6250 + 5 + 33 + 908},
+			{"Phase1WideOutbox", wide, 6250 + 5 + 256 + 908},
+			{"DeployerGasBelowOneKey", deployer, RuntimeReadKeys + custodyKeys},
 		} {
 			if got := maxWitnessCount(row.cfg); got != row.want {
 				t.Errorf("%s: got %d, want %d", row.name, got, row.want)
@@ -821,10 +828,11 @@ func TestDecodeBundleBoundedWitnessCount(t *testing.T) {
 			most++
 		}
 		paid := int(cfg.MaxInputGas / WitnessKeyGas)
-		if most+paid+RuntimeReadKeys > int(maxWitnessCount(cfg)) {
-			t.Fatalf("honest worst case %d entries, bound %d", most+paid+RuntimeReadKeys, maxWitnessCount(cfg))
+		honest := most + paid + RuntimeReadKeys + custodyKeys
+		if honest > int(maxWitnessCount(cfg)) {
+			t.Fatalf("honest worst case %d entries, bound %d", honest, maxWitnessCount(cfg))
 		}
-		b, err := EncodeBundle([]BundleInputRecord{witnessRecord(1, absentWitnesses(most+paid+RuntimeReadKeys)...)}, cfg)
+		b, err := EncodeBundle([]BundleInputRecord{witnessRecord(1, absentWitnesses(honest)...)}, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -837,7 +845,7 @@ func TestDecodeBundleBoundedWitnessCount(t *testing.T) {
 		deployer := cfg
 		deployer.MaxInputGas = WitnessKeyGas - 1
 		deployer.MaxExecutionResult = minExecutionResultFixedBytes
-		for n, ok := range map[int]bool{RuntimeReadKeys: true, RuntimeReadKeys + 1: false} {
+		for n, ok := range map[int]bool{RuntimeReadKeys + custodyKeys: true, RuntimeReadKeys + custodyKeys + 1: false} {
 			b, err := EncodeBundle([]BundleInputRecord{witnessRecord(1, absentWitnesses(n)...)}, deployer)
 			if err != nil {
 				t.Fatal(err)

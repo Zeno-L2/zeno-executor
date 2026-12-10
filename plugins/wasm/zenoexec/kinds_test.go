@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -42,7 +43,17 @@ func declaredSentinels(t *testing.T, files ...string) map[string]bool {
 }
 
 func TestKindTableCoversEverySentinel(t *testing.T) {
-	declared := declaredSentinels(t, "../internal/module/errors.go", "../internal/module/instrument.go")
+	files, err := filepath.Glob("../internal/module/*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sources []string
+	for _, f := range files {
+		if !strings.HasSuffix(f, "_test.go") {
+			sources = append(sources, f)
+		}
+	}
+	declared := declaredSentinels(t, sources...)
 	if len(declared) == 0 {
 		t.Fatal("no sentinels parsed")
 	}

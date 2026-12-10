@@ -443,19 +443,94 @@ func TestRunFrameLongerThanMemory(t *testing.T) {
 	}
 }
 
-func TestRunBudgetClampedToInt64(t *testing.T) {
+func TestRunBudgetAboveInt64Halts(t *testing.T) {
 	body := []byte{0x42, 0x2A, 0x0B}
 	instrumented, codeHash := buildAndInstrument(t, buildModule(nil, nil, []byte{0x00}, body, 1))
 
 	e := newTestEngine(t)
 	hc := testHostContext(t, newTestState(t, nil))
 
-	out, err := e.Run(hc, codeHash, instrumented, nil, math.MaxUint64)
+	for _, budget := range []uint64{math.MaxInt64 + 1, math.MaxUint64} {
+		_, err := e.Run(hc, codeHash, instrumented, nil, budget)
+		if !errors.Is(err, ErrBudgetOutOfRange) {
+			t.Fatalf("Run(budget %d) error = %v, want ErrBudgetOutOfRange", budget, err)
+		}
+	}
+	if e.compiles != 0 || len(e.cache) != 0 {
+		t.Fatalf("Run compiled %d modules and cached %d before refusing the budget", e.compiles, len(e.cache))
+	}
+
+	out, err := e.Run(hc, codeHash, instrumented, nil, math.MaxInt64)
 	if err != nil {
-		t.Fatalf("Run: %v", err)
+		t.Fatalf("Run(budget MaxInt64): %v", err)
 	}
 	if out.Kind != Returned {
-		t.Fatalf("Kind = %v, want Returned (clamp), got %v", out.Kind, out)
+		t.Fatalf("Kind = %v, want Returned", out.Kind)
+	}
+}
+
+// countingState counts the reads a Run makes through it.
+type countingState struct {
+	domain.StateAccess
+	calls int
+}
+
+func (c *countingState) Read(path domain.Path) ([]byte, bool, error) {
+	c.calls++
+	return c.StateAccess.Read(path)
+}
+
+func (c *countingState) Len(path domain.Path) (int, bool, error) {
+	c.calls++
+	return c.StateAccess.Len(path)
+}
+
+// TestRunNilModuleMissReadsNothing holds a nil-module miss to no state
+// access, so a cold call and a warm call witness the same keys.
+func TestRunNilModuleMissReadsNothing(t *testing.T) {
+	body := []byte{0x42, 0x2A, 0x0B}
+	_, codeHash := buildAndInstrument(t, buildModule(nil, nil, []byte{0x00}, body, 1))
+
+	e := newTestEngine(t)
+	st := &countingState{StateAccess: newTestState(t, nil)}
+	if _, err := e.Run(testHostContext(t, st), codeHash, nil, nil, 1_000_000); !errors.Is(err, ErrNotCached) {
+		t.Fatalf("Run error = %v, want ErrNotCached", err)
+	}
+	if st.calls != 0 {
+		t.Fatalf("a nil-module miss made %d state accesses, want 0", st.calls)
+	}
+}
+
+func TestRunNilModule(t *testing.T) {
+	body := []byte{0x42, 0x2A, 0x0B}
+	instrumented, codeHash := buildAndInstrument(t, buildModule(nil, nil, []byte{0x00}, body, 1))
+
+	e := newTestEngine(t)
+	hc := testHostContext(t, newTestState(t, nil))
+
+	if _, err := e.Run(hc, codeHash, nil, nil, 1_000_000); !errors.Is(err, ErrNotCached) {
+		t.Fatalf("cold Run error = %v, want ErrNotCached", err)
+	}
+	if e.compiles != 0 || len(e.cache) != 0 {
+		t.Fatalf("a nil-module miss compiled %d modules and cached %d", e.compiles, len(e.cache))
+	}
+
+	want, err := e.Run(hc, codeHash, instrumented, nil, 1_000_000)
+	if err != nil {
+		t.Fatalf("warming Run: %v", err)
+	}
+	if want.Kind != Returned {
+		t.Fatalf("warming Run: Kind = %v, want Returned", want.Kind)
+	}
+	got, err := e.Run(hc, codeHash, nil, nil, 1_000_000)
+	if err != nil {
+		t.Fatalf("cache-hit Run: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("cache-hit Run = %+v, want %+v", got, want)
+	}
+	if e.compiles != 1 {
+		t.Fatalf("compiles = %d, want 1", e.compiles)
 	}
 }
 

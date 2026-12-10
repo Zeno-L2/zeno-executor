@@ -3,6 +3,7 @@ package wasm
 import (
 	"bytes"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/crypto"
@@ -90,6 +91,15 @@ var rejectionReasons = map[string]error{
 	"CV-EXPORT-RUNIMPORT-1":   module.ErrRunImported,
 	"CV-INSTR-SIZE-1":         module.ErrInstrumentedTooLarge,
 	"CV-LEB-PADDED-1":         module.ErrNonCanonicalLEB128,
+
+	"CV-STRUCT-FRAMESLOTS-1": module.ErrFrameTooLarge,
+	"CV-STRUCT-FRAMESLOTS-3": module.ErrFrameTooLarge,
+
+	"CV-ALIGN-1":       module.ErrAlignmentTooLarge,
+	"CV-ALIGN-2":       module.ErrAlignmentTooLarge,
+	"CV-ALIGN-3":       module.ErrAlignmentTooLarge,
+	"CV-ALIGN-5":       module.ErrAlignmentTooLarge,
+	"CV-EXPORT-NAME-1": module.ErrExportNameTooLong,
 }
 
 // wantValidateErr returns the module.Validate error vector id's module
@@ -802,11 +812,41 @@ func deployVectors(t *testing.T) []vectorSpec {
 		})
 	}
 
+	specs = append(specs, frameSlotVectors(t, nextIndex)...)
+	specs = append(specs, deployRuleVectors(t, nextIndex)...)
+
 	return specs
 }
 
+// rejectionVector returns a validation_rejection row for bad, after
+// checking that good, bad with its one defect undone, validates and
+// instruments.
+func rejectionVector(t *testing.T, ctx domain.InputContext, id, purpose string, bad, good wasmModuleSpec) vectorSpec {
+	t.Helper()
+	goodRaw := buildWasmModule(good)
+	if err := module.Validate(goodRaw, moduleLimits()); err != nil {
+		t.Fatalf("%s: module with its defect undone: Validate: %v", id, err)
+	}
+	if _, err := module.Instrument(goodRaw, moduleLimits()); err != nil {
+		t.Fatalf("%s: module with its defect undone: Instrument: %v", id, err)
+	}
+	fixture := buildWasmModule(bad)
+	call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
+	ctx, args := chunkedDeployerCall(ctx, call)
+	return vectorSpec{
+		ID:         id,
+		Purpose:    purpose,
+		Shape:      "validation_rejection",
+		BatchID:    4,
+		Ctx:        ctx,
+		Args:       args,
+		Call:       &call,
+		WantStatus: codec.StatusValidationFailed,
+	}
+}
+
 // instrSizeReturns is the number of `return`s in CV-INSTR-SIZE-1's run body. Each instruments to
-// 7 bytes, so the module stays under MaxCodeSize and the instrumented module exceeds
+// 9 bytes, so the module stays under MaxCodeSize and the instrumented module exceeds
 // MaxInstrumentedCodeSize.
 const instrSizeReturns = 151_000
 
@@ -843,26 +883,7 @@ func deployValidationVectors(t *testing.T, nextIndex func() uint64) []vectorSpec
 	// reject appends a validation_rejection row for bad after checking that good, bad with its
 	// one defect undone, validates and instruments.
 	reject := func(id, purpose string, bad, good wasmModuleSpec) {
-		goodRaw := buildWasmModule(good)
-		if err := module.Validate(goodRaw, moduleLimits()); err != nil {
-			t.Fatalf("%s: module with its defect undone: Validate: %v", id, err)
-		}
-		if _, err := module.Instrument(goodRaw, moduleLimits()); err != nil {
-			t.Fatalf("%s: module with its defect undone: Instrument: %v", id, err)
-		}
-		fixture := buildWasmModule(bad)
-		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: fixture}
-		ctx, args := chunkedDeployerCall(stdCtx(nextIndex()), call)
-		specs = append(specs, vectorSpec{
-			ID:         id,
-			Purpose:    purpose,
-			Shape:      "validation_rejection",
-			BatchID:    4,
-			Ctx:        ctx,
-			Args:       args,
-			Call:       &call,
-			WantStatus: codec.StatusValidationFailed,
-		})
+		specs = append(specs, rejectionVector(t, stdCtx(nextIndex()), id, purpose, bad, good))
 	}
 
 	{
@@ -873,18 +894,19 @@ func deployValidationVectors(t *testing.T, nextIndex func() uint64) []vectorSpec
 	}
 	{
 		bad, good := base(), base()
-		bad.Types = append(bad.Types, wasmFuncType{Params: i32s(8193)})
-		good.Types = append(good.Types, wasmFuncType{Params: i32s(8192)})
-		reject("CV-STRUCT-TYPEPARAMS-1", "a deploy of a module declaring an unused function type with `MaxLocalsPerFunction` + 1 (8,193) parameters is `VALIDATION_FAILED`, though the type section's total stays under `MaxTotalParams`", bad, good)
+		bad.Types = append(bad.Types, wasmFuncType{Params: i32s(1001)})
+		good.Types = append(good.Types, wasmFuncType{Params: i32s(1000)})
+		reject("CV-STRUCT-TYPEPARAMS-1", "a deploy of a module declaring an unused function type with `MaxTypeParams` + 1 (1,001) parameters is `VALIDATION_FAILED`, though the type section's total stays under `MaxTotalParams`", bad, good)
 	}
 	{
 		bad, good := base(), base()
-		for i := 0; i < 7; i++ {
-			bad.Types = append(bad.Types, wasmFuncType{Params: i32s(8192)})
-			good.Types = append(good.Types, wasmFuncType{Params: i32s(8192)})
+		for i := 0; i < 65; i++ {
+			bad.Types = append(bad.Types, wasmFuncType{Params: i32s(1000)})
+			good.Types = append(good.Types, wasmFuncType{Params: i32s(1000)})
 		}
-		bad.Types = append(bad.Types, wasmFuncType{Params: i32s(8191)})
-		reject("CV-STRUCT-PARAMS-1", "a deploy of a module whose function types declare `MaxTotalParams` + 1 (65,537) parameters in total, none above `MaxLocalsPerFunction`, is `VALIDATION_FAILED`", bad, good)
+		bad.Types = append(bad.Types, wasmFuncType{Params: i32s(535)})
+		good.Types = append(good.Types, wasmFuncType{Params: i32s(534)})
+		reject("CV-STRUCT-PARAMS-1", "a deploy of a module whose function types declare `MaxTotalParams` + 1 (65,537) parameters in total, none above `MaxTypeParams`, is `VALIDATION_FAILED`", bad, good)
 	}
 	{
 		bad, good := base(), base()
@@ -1076,12 +1098,169 @@ func deployValidationVectors(t *testing.T, nextIndex func() uint64) []vectorSpec
 			body := append([]byte{0x42, 0x00}, bytes.Repeat([]byte{0x0F}, n)...)
 			return runModuleSpec(nil, 1, []byte{0x00}, append(body, 0x0B), nil)
 		}
-		reject("CV-INSTR-SIZE-1", "a deploy of a module under `MaxCodeSize` whose `run` is `i64.const 0` then 151,000 `return`s: each `return` instruments to 7 bytes, so the instrumented module exceeds `MaxInstrumentedCodeSize` (1 MiB) and the deploy is `VALIDATION_FAILED`", returns(instrSizeReturns), returns(1000))
+		reject("CV-INSTR-SIZE-1", "a deploy of a module under `MaxCodeSize` whose `run` is `i64.const 0` then 151,000 `return`s: each `return` instruments to 9 bytes, so the instrumented module exceeds `MaxInstrumentedCodeSize` (1 MiB) and the deploy is `VALIDATION_FAILED`", returns(instrSizeReturns), returns(1000))
 	}
 	{
 		bad := runModuleSpec(nil, 1, []byte{0x80, 0x00}, []byte{0x42, 0x00, 0x0B}, nil)
 		reject("CV-LEB-PADDED-1", "a deploy of a module whose only defect is `run`'s locals vector count 0 encoded in two bytes (`80 00`), within Core 1.0's five-byte limit, is `VALIDATION_FAILED`: every LEB128 integer must use its shortest encoding", bad, base())
 	}
+
+	return specs
+}
+
+// frameWideModule returns base's module plus a () -> () function that
+// declares 8,192 i64 locals and whose body is lead, then height
+// i64.const 0, then br 0: a frame of 8,192 + height slots.
+func frameWideModule(lead []byte, height int) []byte {
+	spec := runModuleSpec(nil, 1, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, nil)
+	body := append([]byte(nil), lead...)
+	for i := 0; i < height; i++ {
+		body = append(body, 0x42, 0x00)
+	}
+	body = append(body, 0x0C, 0x00, 0x0B)
+	spec.Types = append(spec.Types, wasmFuncType{})
+	spec.Funcs = append(spec.Funcs, wasmFunc{TypeIdx: 1, Locals: localsDecl(8192, 0x7E), Body: body})
+	return buildWasmModule(spec)
+}
+
+// frameSlotVectors returns the deploy vectors that pin the frame size
+// and its cap, drawing their indices from nextIndex.
+func frameSlotVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	rows := []struct {
+		id      string
+		shape   string
+		raw     []byte
+		status  codec.Status
+		purpose string
+	}{
+		{
+			id:      "CV-STRUCT-FRAMESLOTS-1",
+			shape:   "validation_rejection",
+			raw:     frameWideModule(nil, 24577),
+			status:  codec.StatusValidationFailed,
+			purpose: "a deploy of a module with a function of 8,192 declared locals and an operand height of 24,577, a frame of `MaxFrameSlots` + 1 (32,769) slots, is `VALIDATION_FAILED`",
+		},
+		{
+			id:      "CV-STRUCT-FRAMESLOTS-2",
+			shape:   "deploy",
+			raw:     frameWideModule(nil, 24576),
+			status:  codec.StatusSuccess,
+			purpose: "the same function with an operand height of 24,576, a frame of exactly `MaxFrameSlots` (32,768) slots, deploys",
+		},
+		{
+			id:      "CV-STRUCT-FRAMESLOTS-3",
+			shape:   "validation_rejection",
+			raw:     frameWideModule([]byte{0x00}, 24577),
+			status:  codec.StatusValidationFailed,
+			purpose: "as `CV-STRUCT-FRAMESLOTS-1` with every push after an `unreachable`: operands pushed in unreachable code count toward the height, so the frame is 32,769 slots and the deploy is `VALIDATION_FAILED`",
+		},
+		{
+			id:      "CV-STACK-3",
+			shape:   "deploy",
+			raw:     stackRulesModule(),
+			status:  codec.StatusSuccess,
+			purpose: "a deploy of a module with one function per edge rule of the operand height (calls, call_indirect, select, stores, br_if into a block and a loop in reachable and unreachable code, return, br and br_table inside a block, else, pushes and pops after unreachable, and end of a block whose body ended unreachable) succeeds; its CodeHash fixes every function's frame size",
+		},
+	}
+
+	var specs []vectorSpec
+	for _, r := range rows {
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: r.raw}
+		ctx, args := chunkedDeployerCall(stdCtx(nextIndex()), call)
+		specs = append(specs, vectorSpec{
+			ID:         r.id,
+			Purpose:    r.purpose,
+			Shape:      r.shape,
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: r.status,
+		})
+	}
+	return specs
+}
+
+// deployRuleVectors returns the vectors for the alignment, type
+// parameter and export name rules and for a memory maximum above
+// MaxMemory, drawing their indices from nextIndex.
+func deployRuleVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	base := func() wasmModuleSpec {
+		return runModuleSpec(nil, 1, []byte{0x00}, []byte{0x42, 0x00, 0x0B}, nil)
+	}
+	load := func(align uint32) wasmModuleSpec {
+		body := []byte{0x41, 0x00, 0x28}
+		body = appendVarU32(body, align)
+		body = append(body, 0x00, 0x1A, 0x42, 0x00, 0x0B)
+		return runModuleSpec(nil, 1, []byte{0x00}, body, nil)
+	}
+	withExport := func(n int) wasmModuleSpec {
+		s := base()
+		s.Exports = append(s.Exports, wasmExport{Name: strings.Repeat("a", n), Kind: 0x00, Index: 0})
+		return s
+	}
+
+	// accessBody is CV-ALIGN-4's run body: each integer load and store
+	// at its largest alignment exponent.
+	accessBody := func() []byte {
+		var b []byte
+		for _, l := range [][2]byte{{0x28, 2}, {0x29, 3}, {0x2C, 0}, {0x2D, 0}, {0x2E, 1}, {0x2F, 1}, {0x30, 0}, {0x31, 0}, {0x32, 1}, {0x33, 1}, {0x34, 2}, {0x35, 2}} {
+			b = append(b, 0x41, 0x00, l[0], l[1], 0x00, 0x1A)
+		}
+		for _, st := range [][2]byte{{0x36, 2}, {0x3A, 0}, {0x3B, 1}} {
+			b = append(b, 0x41, 0x00, 0x41, 0x00, st[0], st[1], 0x00)
+		}
+		for _, st := range [][2]byte{{0x37, 3}, {0x3C, 0}, {0x3D, 1}, {0x3E, 2}} {
+			b = append(b, 0x41, 0x00, 0x42, 0x00, st[0], st[1], 0x00)
+		}
+		return append(b, 0x42, 0x00, 0x0B)
+	}
+
+	var specs []vectorSpec
+	reject := func(id, purpose string, bad, good wasmModuleSpec) {
+		specs = append(specs, rejectionVector(t, stdCtx(nextIndex()), id, purpose, bad, good))
+	}
+	succeed := func(id, purpose string, spec wasmModuleSpec) {
+		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: buildWasmModule(spec)}
+		ctx, args := chunkedDeployerCall(stdCtx(nextIndex()), call)
+		specs = append(specs, vectorSpec{
+			ID:         id,
+			Purpose:    purpose,
+			Shape:      "deploy",
+			BatchID:    4,
+			Ctx:        ctx,
+			Args:       args,
+			Call:       &call,
+			WantStatus: codec.StatusSuccess,
+		})
+	}
+
+	reject("CV-ALIGN-1", "a deploy of a module whose `run` has an `i32.load` with alignment exponent 3, 8 bytes for a 4-byte access, is `VALIDATION_FAILED`", load(3), load(2))
+	reject("CV-ALIGN-2", "as `CV-ALIGN-1` with alignment exponent 63", load(63), load(2))
+	reject("CV-ALIGN-3", "as `CV-ALIGN-1` with alignment exponent 64", load(64), load(2))
+	succeed("CV-ALIGN-4", "a deploy of a module with each of the 19 integer loads and stores at its largest alignment exponent, `2^a` equal to its access width, succeeds",
+		runModuleSpec(nil, 1, []byte{0x00}, accessBody(), nil))
+
+	typed := base()
+	typed.Types = append(typed.Types, wasmFuncType{Params: bytes.Repeat([]byte{0x7F}, 1000)})
+	typed.Funcs = append(typed.Funcs, wasmFunc{TypeIdx: 1, Locals: []byte{0x00}, Body: []byte{0x0B}})
+	succeed("CV-STRUCT-TYPEPARAMS-2", "a deploy of a module defining a function whose type has exactly `MaxTypeParams` (1,000) parameters succeeds", typed)
+
+	reject("CV-EXPORT-NAME-1", "a deploy of a module that also exports `run` under a name of `MaxExportNameLength` + 1 (257) bytes is `VALIDATION_FAILED`", withExport(257), withExport(256))
+	succeed("CV-EXPORT-NAME-2", "the same module with a name of exactly `MaxExportNameLength` (256) bytes deploys", withExport(256))
+
+	capped := base()
+	capped.MemoryMax = 65536
+	succeed("CV-MEM-MAX-1", "a deploy of a module declaring a memory maximum of 65,536 pages, above `MaxMemory`, succeeds: the maximum is capped, not rejected", capped)
+
+	// The extra 0x00 after the flags keeps the body well formed if a
+	// decoder reads flags 0x42 as exponent 2 plus a memory index.
+	multiMemory := runModuleSpec(nil, 1, []byte{0x00}, []byte{0x41, 0x00, 0x28, 0x42, 0x00, 0x00, 0x1A, 0x42, 0x00, 0x0B}, nil)
+	reject("CV-ALIGN-5", "as `CV-ALIGN-1` with memarg flags 0x42, read as the raw `u32` alignment exponent 66: no flag bit selects a memory, so a decoder that clears bit 6 and reads a memory index does not apply the rule", multiMemory, load(2))
 
 	return specs
 }

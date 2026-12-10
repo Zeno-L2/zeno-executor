@@ -126,6 +126,15 @@ func (d *simDomain) Apply(state domain.StateAccess, in domain.Input) (domain.Eff
 		return domain.Effects{Status: codec.StatusRevert, StateDiff: []domain.StateDiffEntry{{Path: domain.Path{1}, Value: []byte("v")}}}, nil
 	case "exact-claim":
 		return domain.Effects{Status: codec.StatusSuccess, ClaimedDeposit: codec.U256{31: 100}}, nil
+	case "refund-sender", "refund-other":
+		recipient := si.ctx.L1Sender
+		if cmd == "refund-other" {
+			recipient[0] ^= 0xFF
+		}
+		return domain.Effects{Status: codec.StatusRevert, OutboxMessages: []codec.OutboxMessage{{
+			InputIndex: si.ctx.GlobalInputIndex,
+			Target:     codec.L1Withdrawal{RecipientL1: recipient, Asset: codec.AssetID{31: 1}, Amount: codec.U256{31: 100}},
+		}}}, nil
 	}
 
 	idx := si.ctx.GlobalInputIndex
@@ -538,6 +547,20 @@ func TestSimulateFailures(t *testing.T) {
 	if er.ClaimedDeposit != (codec.U256{31: 100}) {
 		t.Errorf("ClaimedDeposit = %v, want 100", er.ClaimedDeposit)
 	}
+
+	// The refund is checked against the simulated input's own context
+	// and deposit.
+	deposit := func(cmd string, amount byte) simipc.Simulate {
+		data, err := codec.Input{Args: codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1, Payload: []byte(cmd), DepositAsset: codec.AssetID{31: 1}, DepositAmount: codec.U256{31: amount}}}.Encode(codec.Phase1RuntimeConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return simipc.Simulate{GlobalInputIndex: 3, L1Sender: types.Address{0x33}, InputData: data}
+	}
+	expectFailed(g.simulate(deposit("exact-claim", 150)), "no refund for a deposit remainder")
+	mustResult(t, g.simulate(deposit("refund-sender", 100)))
+	expectFailed(g.simulate(deposit("refund-other", 100)), "refund recipient")
+	expectFailed(g.simulate(deposit("refund-sender", 90)), "refund amount")
 }
 
 func TestSimulateResult(t *testing.T) {

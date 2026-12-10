@@ -39,6 +39,7 @@ type smtVector struct {
 	RootAbsent     string            `json:"root_absent"`
 	RootPresentEmp string            `json:"root_present_empty"`
 	Steps          []smtStep         `json:"steps"`
+	AppliesTo      []string          `json:"applies_to"`
 }
 
 type smtProofVector struct {
@@ -116,13 +117,26 @@ func openTestStore(t *testing.T) *Store {
 
 func TestSMTConformanceVectors(t *testing.T) {
 	vf := loadVectors(t)
+	byID := make(map[string]smtVector, len(vf.Vectors))
+	for _, vec := range vf.Vectors {
+		byID[vec.ID] = vec
+	}
+	if vec := byID["CV-PATH-2"]; len(vec.AppliesTo) == 0 {
+		t.Fatalf("CV-PATH-2 = %+v, want a vector with a non-empty applies_to", vec)
+	}
+	pathChecked := 0
 
 	for _, vec := range vf.Vectors {
 		vec := vec
+		if vec.ID == "CV-PATH-2" {
+			t.Run(vec.ID, func(t *testing.T) { pathChecked = checkPathAPI(t, vec, byID) })
+			continue
+		}
 		if vec.ExpectedRoot == "" {
-			// A vector with no expected_root (invalid proofs, applies_to
-			// declarations, diff_steps sequences, stateless witnesses) is
-			// go-zenon's conformance suite to run; skip it here.
+			// A vector with no expected_root (invalid proofs,
+			// diff_steps sequences, stateless witnesses) is go-zenon's
+			// conformance suite to run; skip it here. CV-PATH-2 runs in
+			// its own subtest below.
 			continue
 		}
 		t.Run(vec.ID, func(t *testing.T) {
@@ -203,6 +217,39 @@ func TestSMTConformanceVectors(t *testing.T) {
 			}
 		})
 	}
+
+	if want := len(byID["CV-PATH-2"].AppliesTo); pathChecked != want {
+		t.Errorf("CV-PATH-2 checked %d of the %d vectors it applies to", pathChecked, want)
+	}
+}
+
+// checkPathAPI requires the path-native API to reproduce the
+// expected_root of every vector vec applies to, and returns how many it
+// checked.
+func checkPathAPI(t *testing.T, vec smtVector, byID map[string]smtVector) int {
+	t.Helper()
+	checked := 0
+	for _, id := range vec.AppliesTo {
+		target, ok := byID[id]
+		if !ok || target.ExpectedRoot == "" {
+			t.Fatalf("%s: applies_to %s: vector %+v has no expected_root", vec.ID, id, target)
+		}
+		paths := make([]trie.Path, 0, len(target.ResultingState))
+		values := make([][]byte, 0, len(target.ResultingState))
+		for pathHex, valHex := range target.ResultingState {
+			paths = append(paths, mustPath(t, pathHex))
+			values = append(values, mustValue(t, valHex))
+		}
+		got, err := trie.RootOfLeaves(paths, values)
+		if err != nil {
+			t.Fatalf("%s: RootOfLeaves: %v", id, err)
+		}
+		if want := mustHash(t, target.ExpectedRoot); got != want {
+			t.Errorf("%s: RootOfLeaves = %x, want %x", id, got, want)
+		}
+		checked++
+	}
+	return checked
 }
 
 // testPath returns a distinct 32-byte SMT path seeded from b.

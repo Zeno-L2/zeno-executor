@@ -44,8 +44,8 @@ func historyL() [][]fixtureInput {
 	var b []fixtureInput
 	for g := uint64(1); g <= 4; g++ {
 		b = append(b, fixtureInput{index: g, args: codec.CallL2Args{
-			TargetContract: types.Hash{0xC0}, DepositAsset: fixtureAsset, DepositAmount: fixtureDeposit,
-			Payload: bytes.Repeat([]byte{byte(g)}, codec.MaxCallPayload),
+			TargetContract: types.Hash{0xC0},
+			Payload:        bytes.Repeat([]byte{byte(g)}, codec.MaxCallPayload),
 		}})
 	}
 	return [][]fixtureInput{b}

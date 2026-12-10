@@ -23,13 +23,15 @@ import (
 
 // testDomain is a minimal, deterministic domain.Domain whose Apply can be told, through its
 // input payload, to allocate memory or sleep. Both are deliberate test side effects: the leaf
-// value Apply writes is still a pure function of the input.
+// value Apply writes is still a pure function of the input. It claims the whole deposit, so it
+// owes no refund.
 type testDomain struct{}
 
 type testInput struct {
-	idx uint64
-	raw []byte
-	cmd string
+	idx     uint64
+	raw     []byte
+	cmd     string
+	deposit codec.U256
 }
 
 // retained holds every slice an "alloc:" command allocates, so it survives past the Apply call
@@ -47,7 +49,7 @@ func (d testDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain
 	if !ok {
 		return nil, fmt.Errorf("testbin worker: input kind %T is not CallL2Args", in.Args)
 	}
-	return testInput{idx: ctx.GlobalInputIndex, raw: append([]byte(nil), payload...), cmd: string(args.Payload)}, nil
+	return testInput{idx: ctx.GlobalInputIndex, raw: append([]byte(nil), payload...), cmd: string(args.Payload), deposit: args.DepositAmount}, nil
 }
 
 func (d testDomain) Apply(_ domain.StateAccess, in domain.Input) (domain.Effects, error) {
@@ -59,8 +61,9 @@ func (d testDomain) Apply(_ domain.StateAccess, in domain.Input) (domain.Effects
 	var path domain.Path
 	binary.BigEndian.PutUint64(path[:8], ti.idx)
 	return domain.Effects{
-		Status:    codec.StatusSuccess,
-		StateDiff: []domain.StateDiffEntry{{Path: path, Value: ti.raw}},
+		Status:         codec.StatusSuccess,
+		ClaimedDeposit: ti.deposit,
+		StateDiff:      []domain.StateDiffEntry{{Path: path, Value: ti.raw}},
 	}, nil
 }
 
@@ -99,10 +102,11 @@ type simDomain struct {
 }
 
 type simInput struct {
-	ctx    domain.InputContext
-	raw    []byte
-	target types.Hash
-	cmd    string
+	ctx     domain.InputContext
+	raw     []byte
+	target  types.Hash
+	cmd     string
+	deposit codec.U256
 }
 
 func (simDomain) Genesis() domain.StateInit { return domain.StateInit{} }
@@ -115,9 +119,9 @@ func (d simDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.
 	si := simInput{ctx: ctx, raw: append([]byte(nil), payload...)}
 	switch a := in.Args.(type) {
 	case codec.CallL2Args:
-		si.target, si.cmd = a.TargetContract, string(a.Payload)
+		si.target, si.cmd, si.deposit = a.TargetContract, string(a.Payload), a.DepositAmount
 	case codec.DepositArgs:
-		si.target = a.TargetContract
+		si.target, si.deposit = a.TargetContract, a.DepositAmount
 	default:
 		return nil, fmt.Errorf("testbin simulator: input kind %T is not CallL2Args or DepositArgs", in.Args)
 	}
@@ -226,7 +230,7 @@ func simPath(s string) (domain.Path, error) {
 
 // simEcho returns the effects of a simulation with no command: the
 // input and its context come back in the diff, an event and an outbox
-// message.
+// message. It claims the whole deposit, so it owes no refund.
 func simEcho(si simInput) domain.Effects {
 	g := si.ctx.GlobalInputIndex
 	data := binary.BigEndian.AppendUint64(nil, g)
@@ -237,6 +241,7 @@ func simEcho(si simInput) domain.Effects {
 	return domain.Effects{
 		Status:         codec.StatusSuccess,
 		ContractID:     si.target,
+		ClaimedDeposit: si.deposit,
 		StateDiff:      []domain.StateDiffEntry{{Path: domain.Path{0x01}, Value: si.raw}},
 		Events:         []codec.Event{{ContractID: si.target, InputIndex: g, EventIndex: 0, Data: data}},
 		OutboxMessages: []codec.OutboxMessage{{SourceContract: si.target, InputIndex: g, OutboxIndex: 0, Target: codec.L2Delivery{TargetContract: si.target}, Payload: []byte("echo")}},

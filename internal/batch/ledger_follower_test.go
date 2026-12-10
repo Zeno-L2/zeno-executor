@@ -3,6 +3,7 @@ package batch
 import (
 	"encoding/binary"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/chain/nom"
@@ -12,6 +13,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger/ledgertest"
+	"github.com/Zeno-L2/zeno-executor/plugins/wasm"
 )
 
 // This file drives Driver.NextBatch through a real *ledger.Follower (as opposed to the
@@ -191,5 +193,94 @@ func TestDriverRealFollowerPermanentErrorClosesThenRepresents(t *testing.T) {
 	var re *ledger.ReorgError
 	if errors.As(err, &re) {
 		t.Fatalf("second NextBatch err classified as *ledger.ReorgError, want a permanent halt-with-nil-batch-error, not a reorg")
+	}
+}
+
+// foldedSource is followerSource with Settlement's input chain values
+// folded under cfg: each record carries the hash of cfg's encoding.
+type foldedSource struct {
+	*followerSource
+	cfg codec.RuntimeConfig
+}
+
+// Assignment answers Settlement's assignment over the source's
+// momenta, folded under s.cfg.
+func (s foldedSource) Assignment(domainID uint32, height uint64, hash types.Hash, nextOrdinal uint64) ([]ledger.AssignmentEntry, error) {
+	return ledgertest.AssignUnder(s.cfg, s.moms, domainID, height, hash, nextOrdinal)
+}
+
+// TestNoReceiptUnderAConfigThatIsNotTheInputs drives the batch driver
+// over the real WASM plugin, fed by a real follower whose config source
+// serves a config other than the one Settlement folded. The input never
+// reaches Apply, and no receipt or bundle is stored.
+func TestNoReceiptUnderAConfigThatIsNotTheInputs(t *testing.T) {
+	rows := []struct {
+		name   string
+		folded codec.RuntimeConfig
+		served bool
+	}{
+		{"folded under the served config", codec.Phase1RuntimeConfig(), true},
+		{"folded under another config", raisedRuntimeConfig(), false},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			m1 := followerMomentum(1, types.Hash{}, []*nom.AccountBlock{followerBlock(1, 1)})
+			src := &followerSource{frontier: 2, moms: []*nom.DetailedMomentum{m1}}
+			follower, err := ledger.New(ledger.Config{
+				Configs:           ledgertest.Configs{New: codec.Phase1RuntimeConfig()},
+				DomainID:          7,
+				ConfirmationDepth: 1,
+				StartHeight:       1,
+				Source:            src,
+				Assignments:       foldedSource{src, row.folded},
+			})
+			if err != nil {
+				t.Fatalf("ledger.New: %v", err)
+			}
+			plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: t.TempDir()})
+			if err != nil {
+				t.Fatalf("wasm.New: %v", err)
+			}
+			t.Cleanup(func() { plugin.Close() })
+			receipts, bundles := newFakeReceiptStore(), newFakeBundleStore()
+			var applied []uint64
+			d, err := New(Config{
+				DomainID:     7,
+				ExecutorID:   types.Address{9},
+				Domain:       plugin,
+				Store:        openTestStore(t),
+				Inputs:       follower,
+				Bundles:      bundles,
+				Receipts:     receipts,
+				FirstBatchID: 1,
+				OnApplied:    func(i uint64) { applied = append(applied, i) },
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			got, ok, err := d.NextBatch()
+			if row.served {
+				if err != nil || !ok {
+					t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
+				}
+				if len(got.Receipts) != 1 || got.Receipts[0].InputIndex != 0 {
+					t.Fatalf("Receipts = %+v, want one at input index 0", got.Receipts)
+				}
+				if len(applied) != 1 || applied[0] != 0 {
+					t.Fatalf("applied = %v, want [0]", applied)
+				}
+				if len(receipts.puts) != 1 {
+					t.Fatalf("receipt puts = %d, want 1", len(receipts.puts))
+				}
+				return
+			}
+			if ok || !errors.Is(err, ledger.ErrAssignmentFault) || !strings.Contains(err.Error(), "input chain value") {
+				t.Fatalf("NextBatch: ok=%v err=%v, want ok=false and an assignment fault on the input chain value", ok, err)
+			}
+			if len(applied) != 0 || len(receipts.puts) != 0 || len(bundles.m) != 0 {
+				t.Fatalf("applied %v, %d receipt puts, %d bundles, want none", applied, len(receipts.puts), len(bundles.m))
+			}
+		})
 	}
 }

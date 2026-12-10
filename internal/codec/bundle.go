@@ -152,13 +152,16 @@ var unboundedBundle = bundleBounds{inputData: ^uint32(0), executionResult: ^uint
 
 // maxWitnessValueBytes is the most bytes a record's form 1 values can
 // hold under cfg: what max_input_gas pays storage_read for, plus the
-// leaves the runtime reads itself. It saturates at the uint64 maximum.
+// leaves the runtime reads itself, including up to
+// max_outbox_per_execution + 1 custody balances of 32 bytes each. It
+// saturates at the uint64 maximum.
 func maxWitnessValueBytes(cfg RuntimeConfig) uint64 {
 	perGas := cfg.MaxInputGas / StorageReadGasPer32Bytes
-	if perGas > (^uint64(0)-RuntimeReadValueBytes)/32 {
+	fixed := uint64(RuntimeReadValueBytes) + 32*(uint64(cfg.MaxOutboxPerExecution)+1)
+	if perGas > (^uint64(0)-fixed)/32 {
 		return ^uint64(0)
 	}
-	return 32*perGas + RuntimeReadValueBytes
+	return 32*perGas + fixed
 }
 
 // minExecutionResultFixedBytes is the encoded size of an
@@ -174,10 +177,12 @@ const minExecutionResultFixedBytes = 2 + 8 + 4 + 4 + 4 + 4 + 32
 // WitnessKeyGas, such as a deploy, does not pay for), plus the most
 // StateDiff entries max_execution_result can hold. The terms overlap
 // for a key that is paid, read and written, so the sum never falls
-// below an honest record. A domain whose runtime proves further keys
-// adds its own term, as the custody ledger does for its leaves.
+// below an honest record. The WASM runtime also reads up to
+// max_outbox_per_execution + 1 custody leaves, one per asset of the
+// contract's withdrawals and burns plus the deposit asset, and pays no
+// witness charge for them.
 func maxWitnessCount(cfg RuntimeConfig) uint64 {
-	count := cfg.MaxInputGas/WitnessKeyGas + RuntimeReadKeys
+	count := cfg.MaxInputGas/WitnessKeyGas + RuntimeReadKeys + uint64(cfg.MaxOutboxPerExecution) + 1
 	if cfg.MaxExecutionResult > minExecutionResultFixedBytes {
 		count += uint64(cfg.MaxExecutionResult-minExecutionResultFixedBytes) / minDerivedStateDiffEncodedSize
 	}
@@ -347,10 +352,11 @@ func DecodeBundle(b []byte, cfg RuntimeConfig) ([]BundleInputRecord, error) {
 // longer than maxExecutionResult bytes with ErrLimitExceeded, before it
 // allocates either. It also rejects a record whose form 1 witness values
 // total more than 32 × floor(max_input_gas / 10) + RuntimeReadValueBytes
-// bytes, before it allocates the value that passes the total. It also
-// rejects a record with more witness entries than maxWitnessCount(cfg),
-// before it allocates them. It also rejects a bundle of more than
-// MaxBatchInputs records before it decodes the record past that count.
+// + 32 × (max_outbox_per_execution + 1) bytes, before it allocates the
+// value that passes the total. It also rejects a record with more
+// witness entries than maxWitnessCount(cfg), before it allocates them.
+// It also rejects a bundle of more than MaxBatchInputs records before
+// it decodes the record past that count.
 func DecodeBundleBounded(b []byte, cfg RuntimeConfig, maxInputData, maxExecutionResult uint32) ([]BundleInputRecord, error) {
 	return decodeBundle(b, cfg, bundleBounds{inputData: maxInputData, executionResult: maxExecutionResult, witnessValues: maxWitnessValueBytes(cfg), witnessCount: maxWitnessCount(cfg), records: MaxBatchInputs})
 }

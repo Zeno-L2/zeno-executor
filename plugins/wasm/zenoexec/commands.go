@@ -150,6 +150,11 @@ func receiptOf(eff domain.Effects) (receiptJSON, error) {
 			asset := hexBytes(t.Asset[:])
 			amount := new(big.Int).SetBytes(t.Amount[:]).String()
 			o.Recipient, o.AssetID, o.Amount = &t.RecipientL1, &asset, &amount
+		case codec.L1Burn:
+			o.Kind = "L1_BURN"
+			asset := hexBytes(t.Asset[:])
+			amount := new(big.Int).SetBytes(t.Amount[:]).String()
+			o.AssetID, o.Amount = &asset, &amount
 		default:
 			return receiptJSON{}, fmt.Errorf("outbox message of unknown kind %d", m.Target.Kind())
 		}

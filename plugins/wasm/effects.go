@@ -90,19 +90,14 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	}
 
 	// Step 2a: every event and outbox message must be attributed to the
-	// executing contract, and the outbox must be valid.
+	// executing contract, and every outbox message must be relayable.
 	for _, e := range eff.Events {
 		if e.ContractID != s.ContractID {
 			return s.fail(codec.StatusRuntimeFault, metered), nil
 		}
 	}
 	for _, m := range eff.Outbox {
-		if m.SourceContract != s.ContractID || m.SourceContract == (types.Hash{}) {
-			return s.fail(codec.StatusRuntimeFault, metered), nil
-		}
-		// The WASM runtime has no fee market, so no contract emits an
-		// L1Burn.
-		if _, ok := m.Target.(codec.L1Burn); ok {
+		if m.SourceContract != s.ContractID || m.SourceContract == (types.Hash{}) || !relayable(m) {
 			return s.fail(codec.StatusRuntimeFault, metered), nil
 		}
 	}
@@ -127,6 +122,21 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 		return s.fail(codec.StatusRuntimeFault, metered), nil
 	}
 
+	// The contract's withdrawals and burns, summed per asset: step 4a
+	// debits them from its custody balance and step 5a bounds them by
+	// the cap.
+	totals := debits(eff.Outbox)
+
+	// Step 4a: the contract's custody balance of each asset, credited
+	// by the claim, must cover its debit.
+	custody, ok, err := s.custody(totals, eff.ClaimedDeposit)
+	if err != nil {
+		return domain.Effects{}, err
+	}
+	if !ok {
+		return s.fail(codec.StatusRuntimeFault, metered), nil
+	}
+
 	// Step 5: outbox capacity for the refund. The refund takes the slot
 	// after the contract's own messages, so the bound is the
 	// ExecutionResult's, max_outbox_per_execution + 1. Step 1's decode
@@ -142,26 +152,13 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	}
 
 	// Step 5a: the per-asset withdrawal cap applies to this input's
-	// contract withdrawals, summed per asset. The caps are the input's
-	// Caps answers, read in one call after the footprint check
-	// (Settlement's MaxBatchWithdrawal at the momentum confirming the
-	// receive, 0 for an asset with no AssetConfig). The deposit amount
-	// is not counted, so step 5a never limits a deposit's size; the
-	// deposit asset counts toward the asset footprint because every
+	// contract withdrawals and burns, summed per asset. The caps are
+	// the input's Caps answers, read in one call after the footprint
+	// check (Settlement's MaxBatchWithdrawal at the momentum confirming
+	// the receive, 0 for an asset with no AssetConfig). The deposit
+	// amount is not counted, so step 5a never limits a deposit's size;
+	// the deposit asset counts toward the asset footprint because every
 	// deposit adds a depositCredit to the batch's AssetFlowSummary.
-	totals := map[codec.AssetID]*big.Int{}
-	for _, m := range eff.Outbox {
-		w, ok := m.Target.(codec.L1Withdrawal)
-		if !ok {
-			continue
-		}
-		total, ok := totals[w.Asset]
-		if !ok {
-			total = new(big.Int)
-			totals[w.Asset] = total
-		}
-		total.Add(total, new(big.Int).SetBytes(w.Amount[:]))
-	}
 	footprint := len(totals)
 	if _, ok := totals[s.DepositAsset]; s.DepositAmount != (codec.U256{}) && !ok {
 		footprint++
@@ -172,9 +169,9 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	// The deposit refund leaves in the deposit asset after the
 	// contract's own messages, so the batch's withdrawal debit for that
 	// asset carries both. An uncapped asset's cap is 2^256 - 1, which
-	// does not stop a contract withdrawal that the refund then pushes
-	// past 2^256 - 1. Such an input faults here, so no input's own
-	// debit in any asset exceeds 2^256 - 1.
+	// does not stop a contract withdrawal or burn that the refund then
+	// pushes past 2^256 - 1. Such an input faults here, so no input's
+	// own debit in any asset exceeds 2^256 - 1.
 	if total, ok := totals[s.DepositAsset]; ok && remainder != (codec.U256{}) {
 		if new(big.Int).Add(total, new(big.Int).SetBytes(remainder[:])).BitLen() > 256 {
 			return s.fail(codec.StatusRuntimeFault, metered), nil
@@ -240,6 +237,10 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	if len(eff.ReturnData) > int(s.RuntimeConfig.MaxReturnData) {
 		return s.fail(codec.StatusResultTooLarge, gasUsed), nil
 	}
+
+	// The custody entries join the diff after steps 6 and 6a, which
+	// neither charge nor count them.
+	derived = append(derived, custody...)
 
 	// Assemble the canonical state diff and the final message set.
 	derived = sortStateDiff(derived)
@@ -315,6 +316,19 @@ func (s settlement) fail(status codec.Status, gasUsed uint64) domain.Effects {
 		OutboxMessages: s.refund(codec.U256{}, 0),
 		ReturnData:     nil,
 	}
+}
+
+// relayable reports whether Settlement relays m: a withdrawal or a
+// burn of a non-zero amount, and a withdrawal whose recipient is not
+// an embedded contract. A delivery is not relayed on L1.
+func relayable(m codec.OutboxMessage) bool {
+	switch t := m.Target.(type) {
+	case codec.L1Withdrawal:
+		return t.Amount != (codec.U256{}) && !types.IsEmbeddedAddress(t.RecipientL1)
+	case codec.L1Burn:
+		return t.Amount != (codec.U256{})
+	}
+	return true
 }
 
 // effectCharge is the post-execution charge over the contract's

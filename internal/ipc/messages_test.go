@@ -36,9 +36,9 @@ func validCommitment() codec.BatchCommitment {
 		ReceiptRoot:       types.Hash{0x04},
 		OutboxRoot:        types.Hash{0x06},
 		DAHash:            types.Hash{0x07},
-		DAMode:            1,
+		DAMode:            0,
 		ExecutorID:        types.Address{0x08},
-		SubmittedAtHeight: 9,
+		SubmittedAtHeight: 0,
 		FeeTotal:          codec.U256{31: 9},
 	}
 }
@@ -257,6 +257,41 @@ func TestShortAndTrailingInput(t *testing.T) {
 				t.Fatalf("trailing byte: err = %v, want ErrMalformed", err)
 			}
 		})
+	}
+}
+
+// TestCommitmentFramesRefuseUnsettleableFields holds a Committed or
+// Recovered frame whose commitment carries a DAMode or
+// submittedAtHeight Settlement refuses to ErrMalformed, with the
+// codec's reason beneath it.
+func TestCommitmentFramesRefuseUnsettleableFields(t *testing.T) {
+	for _, msg := range []Message{Committed{Commitment: validCommitment()}, Recovered{Commitment: validCommitment()}} {
+		enc, err := Encode(msg)
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		payload := enc[5:]
+		for _, tc := range []struct {
+			name   string
+			offset int
+			want   error
+		}{
+			{"DAMode 1", 194, codec.ErrInvalidDAMode},
+			{"submittedAtHeight 1", 222, codec.ErrNonZeroSubmittedAtHeight},
+		} {
+			t.Run(fmt.Sprintf("%T %s", msg, tc.name), func(t *testing.T) {
+				bad := append([]byte(nil), payload...)
+				bad[tc.offset] = 1
+				frame, err := assembleFrame(msg.Type(), bad, MaxFrame)
+				if err != nil {
+					t.Fatalf("assembleFrame: %v", err)
+				}
+				_, err = ReadMessage(bytes.NewReader(frame), Worker)
+				if !errors.Is(err, ErrMalformed) || !errors.Is(err, tc.want) {
+					t.Fatalf("ReadMessage: err = %v, want ErrMalformed wrapping %v", err, tc.want)
+				}
+			})
+		}
 	}
 }
 

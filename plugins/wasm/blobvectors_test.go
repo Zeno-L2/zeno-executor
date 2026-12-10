@@ -152,7 +152,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 			})
 		}))
 	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-7",
-		"an outbox message of kind 2: only kinds 0 and 1 exist, so RUNTIME_FAULT at the metered gas",
+		"an outbox message of kind 2 followed by an L2_DELIVERY body: the bytes read as a burn name a non-canonical AssetID, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
 			eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: []codec.OutboxMessage{minimalDelivery(idx, 0)}}
@@ -162,10 +162,10 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 			})
 		}))
 	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-8",
-		"a zero-amount withdrawal naming a non-canonical AssetID whose only non-zero byte in [0:22] is byte 21, the last byte that must be zero: the decoder rejects it, so RUNTIME_FAULT at the metered gas",
+		"a withdrawal of 1 naming a non-canonical AssetID whose only non-zero byte in [0:22] is byte 21, the last byte that must be zero: the decoder rejects it, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, capsOfOne(),
 		func(idx uint64) []byte {
-			eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 0)}}
+			eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 1)}}
 			return corruptBlob(t, eff, codec.ErrInvalidAssetID, func(b []byte) []byte {
 				b[108] = 0x01
 				return b
@@ -357,10 +357,10 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 			})
 		}))
 	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-15",
-		"an outbox message of kind 2 followed by an L1_WITHDRAWAL body: only kinds 0 and 1 exist, and kind 2 is never read as a withdrawal, so RUNTIME_FAULT at the metered gas",
+		"an outbox message of kind 2 followed by an L1_WITHDRAWAL body: the bytes read as a burn name a non-canonical AssetID, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, capsOfOne(),
 		func(idx uint64) []byte {
-			eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 0)}}
+			eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 1)}}
 			return corruptBlob(t, eff, codec.ErrInvalidAssetID, func(b []byte) []byte {
 				b[66] = 2
 				return b
@@ -388,10 +388,10 @@ func blobOrderVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 	var specs []vectorSpec
 
 	specs = append(specs, orderVector(t, nextIndex(), "CV-DECODE-17",
-		"a zero-amount withdrawal naming a non-canonical AssetID whose only non-zero byte in [0:22] is byte 0, the first byte that must be zero: the decoder rejects it, so RUNTIME_FAULT at the metered gas",
+		"a withdrawal of 1 naming a non-canonical AssetID whose only non-zero byte in [0:22] is byte 0, the first byte that must be zero: the decoder rejects it, so RUNTIME_FAULT at the metered gas",
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, capsOfOne(),
 		func(idx uint64) []byte {
-			eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 0)}}
+			eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 1)}}
 			return corruptBlob(t, eff, codec.ErrInvalidAssetID, func(b []byte) []byte {
 				b[87] = 0x01
 				return b

@@ -385,7 +385,8 @@ func (p *simPool) launch(slot int) (m *simulator, err error) {
 	}
 
 	m.conn.SetDeadline(time.Now().Add(simStartTimeout))
-	stop := context.AfterFunc(p.ctx, func() { m.conn.SetDeadline(time.Now()) })
+	conn := m.conn
+	stop := context.AfterFunc(p.ctx, func() { conn.SetDeadline(time.Now()) })
 	err = simipc.WriteMessage(m.conn, simipc.Config{DomainID: p.domainID, MemoryLimit: simMemoryLimit, NetworkName: p.s.networkName, RuntimeConfig: cfg})
 	if err != nil {
 		stop()
