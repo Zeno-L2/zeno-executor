@@ -708,6 +708,20 @@ func TestGetReceiptContents(t *testing.T) {
 		t.Fatalf("outbox = %+v", o)
 	}
 
+	burn, err := outboxJSONOf(codec.OutboxMessage{
+		SourceContract: types.Hash{0x31},
+		Target:         codec.L1Burn{Asset: codec.AssetIDFromZTS(types.ZnnTokenStandard), Amount: codec.U256{31: 5}},
+	})
+	if err != nil {
+		t.Fatalf("outboxJSONOf burn: %v", err)
+	}
+	wantAsset := codec.AssetIDFromZTS(types.ZnnTokenStandard)
+	if burn.Kind != "L1_BURN" || burn.Recipient != nil || burn.TargetContract != nil ||
+		burn.AssetID == nil || !bytes.Equal(*burn.AssetID, wantAsset[:]) ||
+		burn.Amount == nil || *burn.Amount != "5" {
+		t.Fatalf("burn outbox = %+v", burn)
+	}
+
 	requireRPCErr(t, srv, "zeno_getReceipt", fmt.Sprintf(`["%s"]`, types.Hash{0x99}), -32004, fmt.Sprintf("send %s not found", types.Hash{0x99}))
 }
 

@@ -33,6 +33,9 @@ var (
 	// ErrNonEmptyWithdrawalPayload is returned when an L1Withdrawal outbox message carries a
 	// non-empty payload.
 	ErrNonEmptyWithdrawalPayload = errors.New("codec: non-empty withdrawal payload")
+	// ErrNonEmptyBurnPayload is returned when an L1Burn outbox message carries a non-empty
+	// payload.
+	ErrNonEmptyBurnPayload = errors.New("codec: non-empty burn payload")
 	// ErrNonEmptyProofData is returned when a batch commitment's
 	// proofData is not the zero-length encoding.
 	ErrNonEmptyProofData = errors.New("codec: non-empty proof data")

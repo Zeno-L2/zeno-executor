@@ -200,8 +200,21 @@ func sampleL1Withdrawal(inputIndex uint64, outboxIndex uint32) OutboxMessage {
 	}
 }
 
+func sampleL1Burn(inputIndex uint64, outboxIndex uint32) OutboxMessage {
+	return OutboxMessage{
+		SourceContract: fillHash(0x32),
+		InputIndex:     inputIndex,
+		OutboxIndex:    outboxIndex,
+		Target: L1Burn{
+			Asset:  AssetIDFromZTS(types.ZnnTokenStandard),
+			Amount: U256{31: 7},
+		},
+		Payload: nil,
+	}
+}
+
 func TestOutboxMessageRoundTrip(t *testing.T) {
-	for _, m := range []OutboxMessage{sampleL2Delivery(1, 0), sampleL1Withdrawal(2, 1)} {
+	for _, m := range []OutboxMessage{sampleL2Delivery(1, 0), sampleL1Withdrawal(2, 1), sampleL1Burn(3, 2)} {
 		b, err := m.Encode()
 		if err != nil {
 			t.Fatalf("Encode: %v", err)
@@ -214,6 +227,9 @@ func TestOutboxMessageRoundTrip(t *testing.T) {
 			got.OutboxIndex != m.OutboxIndex || got.Target.Kind() != m.Target.Kind() {
 			t.Errorf("got %+v, want %+v", got, m)
 		}
+		if got.Target != m.Target {
+			t.Errorf("Target = %+v, want %+v", got.Target, m.Target)
+		}
 	}
 }
 
@@ -223,7 +239,7 @@ func TestOutboxMessageInvalidKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
-	b[44] = 2 // kind byte: source_contract(32) + input_index(8) + outbox_index(4) = offset 44
+	b[44] = 3 // kind byte: source_contract(32) + input_index(8) + outbox_index(4) = offset 44
 	if _, err := DecodeOutboxMessage(b); !errors.Is(err, ErrInvalidKind) {
 		t.Fatalf("got %v, want ErrInvalidKind", err)
 	}
@@ -245,6 +261,66 @@ func TestOutboxMessageWithdrawalPayloadRejected(t *testing.T) {
 	b = append(b[:len(b)-4], 0, 0, 0, 1, 0xFF) // rewrite the zero-length payload as one byte
 	if _, err := DecodeOutboxMessage(b); !errors.Is(err, ErrNonEmptyWithdrawalPayload) {
 		t.Fatalf("Decode: got %v, want ErrNonEmptyWithdrawalPayload", err)
+	}
+}
+
+func TestOutboxMessageBurnEncodedSize(t *testing.T) {
+	b, err := sampleL1Burn(0, 0).Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != 113 {
+		t.Fatalf("encoded length %d, want 113", len(b))
+	}
+}
+
+func TestOutboxMessageBurnPayloadRejected(t *testing.T) {
+	m := sampleL1Burn(0, 0)
+	m.Payload = []byte{0x01}
+	if _, err := m.Encode(); !errors.Is(err, ErrNonEmptyBurnPayload) {
+		t.Fatalf("Encode: got %v, want ErrNonEmptyBurnPayload", err)
+	}
+
+	good := sampleL1Burn(0, 0)
+	b, err := good.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	b = append(b[:len(b)-4], 0, 0, 0, 1, 0xFF) // rewrite the zero-length payload as one byte
+	if _, err := DecodeOutboxMessage(b); !errors.Is(err, ErrNonEmptyBurnPayload) {
+		t.Fatalf("Decode: got %v, want ErrNonEmptyBurnPayload", err)
+	}
+}
+
+func TestOutboxMessageBurnInvalidAsset(t *testing.T) {
+	m := sampleL1Burn(0, 0)
+	bad := AssetIDFromZTS(types.ZnnTokenStandard)
+	bad[0] = 1
+	m.Target = L1Burn{Asset: bad, Amount: U256{31: 7}}
+	if _, err := m.Encode(); !errors.Is(err, ErrInvalidAssetID) {
+		t.Fatalf("Encode: got %v, want ErrInvalidAssetID", err)
+	}
+
+	b, err := sampleL1Burn(0, 0).Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	b[45] = 1 // first asset byte follows the kind byte
+	if _, err := DecodeOutboxMessage(b); !errors.Is(err, ErrInvalidAssetID) {
+		t.Fatalf("Decode: got %v, want ErrInvalidAssetID", err)
+	}
+}
+
+func TestOutboxMessageBurnTruncatedAndTrailingRejected(t *testing.T) {
+	b, err := sampleL1Burn(0, 0).Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if _, err := DecodeOutboxMessage(b[:len(b)-1]); err == nil {
+		t.Fatal("Decode of a burn missing its last byte succeeded")
+	}
+	if _, err := DecodeOutboxMessage(append(append([]byte{}, b...), 0)); err == nil {
+		t.Fatal("Decode of a burn with a trailing byte succeeded")
 	}
 }
 

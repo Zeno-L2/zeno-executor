@@ -46,6 +46,7 @@ const (
 const (
 	KindL2Delivery   uint8 = 0
 	KindL1Withdrawal uint8 = 1
+	KindL1Burn       uint8 = 2
 )
 
 // EmptyValueLength is the EMPTY deletion sentinel: a StateDiff value

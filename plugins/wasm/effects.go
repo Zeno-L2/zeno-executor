@@ -89,7 +89,7 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	}
 
 	// Step 2a: every event and outbox message must be attributed to the
-	// executing contract.
+	// executing contract, and the outbox must be valid.
 	for _, e := range eff.Events {
 		if e.ContractID != s.ContractID {
 			return s.fail(codec.StatusRuntimeFault, metered), nil
@@ -97,6 +97,11 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	}
 	for _, m := range eff.Outbox {
 		if m.SourceContract != s.ContractID || m.SourceContract == (types.Hash{}) {
+			return s.fail(codec.StatusRuntimeFault, metered), nil
+		}
+		// The WASM runtime has no fee market, so no contract emits an
+		// L1Burn.
+		if _, ok := m.Target.(codec.L1Burn); ok {
 			return s.fail(codec.StatusRuntimeFault, metered), nil
 		}
 	}
