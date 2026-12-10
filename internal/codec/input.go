@@ -122,7 +122,7 @@ type Input struct {
 }
 
 // Encode returns the canonical input encoding.
-func (in Input) Encode() ([]byte, error) {
+func (in Input) Encode(cfg RuntimeConfig) ([]byte, error) {
 	if in.Args == nil {
 		return nil, fmt.Errorf("codec: encode input: %w", ErrInvalidKind)
 	}
@@ -136,7 +136,7 @@ func (in Input) Encode() ([]byte, error) {
 		if err := args.DepositAsset.Validate(); err != nil {
 			return nil, fmt.Errorf("codec: encode input: %w", err)
 		}
-		if len(args.Payload) > MaxCallPayload {
+		if len(args.Payload) > int(cfg.MaxCallPayload) {
 			return nil, fmt.Errorf("codec: encode input: %w", ErrLimitExceeded)
 		}
 		w.hash(args.TargetContract)
@@ -184,7 +184,7 @@ func (in Input) Encode() ([]byte, error) {
 }
 
 // DecodeInput decodes a canonical Input encoding.
-func DecodeInput(b []byte) (Input, error) {
+func DecodeInput(b []byte, cfg RuntimeConfig) (Input, error) {
 	r := newReader(b)
 	var in Input
 
@@ -214,7 +214,7 @@ func DecodeInput(b []byte) (Input, error) {
 		if err != nil {
 			return in, fmt.Errorf("codec: decode input: %w", err)
 		}
-		payload, err := r.bytes(MaxCallPayload)
+		payload, err := r.bytes(cfg.MaxCallPayload)
 		if err != nil {
 			return in, fmt.Errorf("codec: decode input: %w", err)
 		}
@@ -332,8 +332,8 @@ func DecodeInput(b []byte) (Input, error) {
 // CanonicalInput reaches the prefix branch only through errors.Is(err, ErrInvalidKind), which
 // DecodeInput can report only after it has already consumed the 1-byte kind and the 32-byte
 // source hash; every other decode error is returned unchanged.
-func CanonicalInput(payload []byte) ([]byte, error) {
-	if _, err := DecodeInput(payload); err != nil {
+func CanonicalInput(payload []byte, cfg RuntimeConfig) ([]byte, error) {
+	if _, err := DecodeInput(payload, cfg); err != nil {
 		if errors.Is(err, ErrInvalidKind) {
 			return payload[:33:33], nil
 		}

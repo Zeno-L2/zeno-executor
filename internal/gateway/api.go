@@ -323,7 +323,7 @@ func (s *Server) readBatch(c *Chain, t tag) (tagRead, *indexView, batchValue, er
 	if err := statusErr(r, t); err != nil {
 		return r, nil, batchValue{}, err
 	}
-	v, err := c.cfg.Index.view()
+	v, err := c.indexView()
 	if err != nil {
 		return r, nil, batchValue{}, err
 	}
@@ -401,8 +401,8 @@ func receiptJSONOf(rc codec.Receipt) receiptJSON {
 	}
 }
 
-func eventOf(enc []byte) (eventJSON, error) {
-	ev, err := codec.DecodeEvent(enc)
+func eventOf(enc []byte, cfg codec.RuntimeConfig) (eventJSON, error) {
+	ev, err := codec.DecodeEvent(enc, cfg)
 	if err != nil {
 		return eventJSON{}, err
 	}
@@ -594,8 +594,13 @@ func (s *Server) getReceipt(params []json.RawMessage, _ *budget) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var unready error
 	for _, c := range s.order {
 		res, err := s.receiptIn(c, h)
+		if notBooted(err) {
+			unready = err
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -603,13 +608,16 @@ func (s *Server) getReceipt(params []json.RawMessage, _ *budget) (any, error) {
 			return res, nil
 		}
 	}
+	if unready != nil {
+		return nil, unready
+	}
 	return nil, &rpcError{codeNotFound, fmt.Sprintf("send %s not found", h)}
 }
 
 // receiptIn returns the receipt of send h from c, or nil when c's
 // index holds no visible input for it.
 func (s *Server) receiptIn(c *Chain, h types.Hash) (*receiptResult, error) {
-	v, err := c.cfg.Index.view()
+	v, err := c.indexView()
 	if err != nil {
 		return nil, err
 	}
@@ -634,6 +642,10 @@ func (s *Server) receiptFrom(c *Chain, v *indexView, h types.Hash) (*receiptResu
 	if err != nil || !ok {
 		return nil, err
 	}
+	cfg, err := c.limits()
+	if err != nil {
+		return nil, err
+	}
 	rc, err := codec.DecodeReceipt(in.Receipt)
 	if err != nil {
 		return nil, damaged(ikey(pfxInput, be64(g)), err)
@@ -648,7 +660,7 @@ func (s *Server) receiptFrom(c *Chain, v *indexView, h types.Hash) (*receiptResu
 	}
 	events := make([]eventJSON, 0, len(encEvents))
 	for j, enc := range encEvents {
-		ev, err := eventOf(enc)
+		ev, err := eventOf(enc, cfg)
 		if err != nil {
 			return nil, damaged(ikey(pfxEvent, be64(g), be32(uint32(j))), err)
 		}
@@ -674,7 +686,7 @@ func (s *Server) receiptFrom(c *Chain, v *indexView, h types.Hash) (*receiptResu
 		ReturnData:       in.ReturnData,
 		Events:           events,
 		Outbox:           outbox,
-		Input:            describe(s.readerOf(c), in.InputData),
+		Input:            describe(s.readerOf(c), cfg, in.InputData),
 	}, nil
 }
 
@@ -827,8 +839,13 @@ func (s *Server) getReceiptSidecar(params []json.RawMessage, _ *budget) (any, er
 // head shows a batch the index holds for daHash h, with the resolved
 // batch.
 func (s *Server) findDAHash(h types.Hash) (*Chain, tagRead, batchValue, error) {
+	var unready error
 	for _, c := range s.order {
 		r, bv, ok, err := batchWithDAHash(c, h)
+		if notBooted(err) {
+			unready = err
+			continue
+		}
 		if err != nil {
 			return nil, tagRead{}, batchValue{}, err
 		}
@@ -836,13 +853,16 @@ func (s *Server) findDAHash(h types.Hash) (*Chain, tagRead, batchValue, error) {
 			return c, r, bv, nil
 		}
 	}
+	if unready != nil {
+		return nil, tagRead{}, batchValue{}, unready
+	}
 	return nil, tagRead{}, batchValue{}, &rpcError{codeNotFound, fmt.Sprintf("daHash %s not found", h)}
 }
 
 // batchWithDAHash is findDAHash for one chain; ok is false when c
 // shows no batch for h.
 func batchWithDAHash(c *Chain, h types.Hash) (tagRead, batchValue, bool, error) {
-	v, err := c.cfg.Index.view()
+	v, err := c.indexView()
 	if err != nil {
 		return tagRead{}, batchValue{}, false, err
 	}
@@ -898,8 +918,11 @@ func rawResult(prefix, data []byte) json.RawMessage {
 	return out
 }
 
-// maxBatchOutbox is the most outbox messages one batch can hold.
-const maxBatchOutbox = codec.MaxBatchInputs * codec.MaxOutboxPerResult
+// batchOutboxCap is the most outbox messages one batch of a domain
+// under cfg can hold.
+func batchOutboxCap(cfg codec.RuntimeConfig) int {
+	return codec.MaxBatchInputs * (int(cfg.MaxOutboxPerExecution) + 1)
+}
 
 // errOutboxBusy reports a processedOutbox read refused because
 // maxOutboxReads reads are running. outboxProcessed alone returns it.
@@ -928,8 +951,13 @@ func (s *Server) getOutboxProof(params []json.RawMessage, b *budget) (any, error
 	if err != nil {
 		return nil, err
 	}
+	var unready error
 	for _, c := range s.order {
 		res, err := s.outboxProofIn(c, id, b)
+		if notBooted(err) {
+			unready = err
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -937,13 +965,16 @@ func (s *Server) getOutboxProof(params []json.RawMessage, b *budget) (any, error
 			return res, nil
 		}
 	}
+	if unready != nil {
+		return nil, unready
+	}
 	return nil, &rpcError{codeNotFound, fmt.Sprintf("outbox message %s not found", id)}
 }
 
 // outboxProofIn returns the proof of outbox message id from c, or nil
 // when c's index holds no visible message for it.
 func (s *Server) outboxProofIn(c *Chain, id types.Hash, b *budget) (*outboxProofResult, error) {
-	v, err := c.cfg.Index.view()
+	v, err := c.indexView()
 	if err != nil {
 		return nil, err
 	}
@@ -966,9 +997,13 @@ func (s *Server) outboxProofIn(c *Chain, id types.Hash, b *budget) (*outboxProof
 	if b.scan <= 0 || b.scanBytes <= 0 {
 		return nil, &rpcError{codeInvalidRequest, scanBudgetMsg}
 	}
+	cfg, err := c.limits()
+	if err != nil {
+		return nil, err
+	}
 
 	var sufs, encs [][]byte
-	stop, visited, err := v.scanDesc([]byte(pfxOutbox), bv.FirstInputSeq, bv.LastInputSeq, nil, maxBatchOutbox+1, func(suffix, value []byte) (bool, error) {
+	stop, visited, err := v.scanDesc([]byte(pfxOutbox), bv.FirstInputSeq, bv.LastInputSeq, nil, batchOutboxCap(cfg)+1, func(suffix, value []byte) (bool, error) {
 		b.scanBytes -= len(value)
 		sufs, encs = append(sufs, suffix), append(encs, value)
 		return true, nil

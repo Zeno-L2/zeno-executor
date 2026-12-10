@@ -29,12 +29,12 @@ type StateDiffEntry struct {
 // EMPTY deletion sentinel (length prefix 0xFFFFFFFF, no bytes); any
 // other Value, including zero-length, is a present value of that
 // length.
-func writeStateValue(w *writer, value []byte) error {
+func writeStateValue(w *writer, value []byte, cfg RuntimeConfig) error {
 	if value == nil {
 		w.u32(EmptyValueLength)
 		return nil
 	}
-	if len(value) > MaxStateValueSize {
+	if len(value) > int(cfg.MaxStateValueSize) {
 		return ErrReservedLength
 	}
 	w.bytes(value)
@@ -43,9 +43,9 @@ func writeStateValue(w *writer, value []byte) error {
 
 // readStateValue decodes the state value form: 0xFFFFFFFF decodes to
 // nil (deletion); 0x00000000 decodes to a non-nil empty value; any
-// length in [MaxStateValueSize+1, 0xFFFFFFFE] is rejected as
+// length in [cfg.MaxStateValueSize+1, 0xFFFFFFFE] is rejected as
 // ErrReservedLength.
-func readStateValue(r *reader) ([]byte, error) {
+func readStateValue(r *reader, cfg RuntimeConfig) ([]byte, error) {
 	l, err := r.u32()
 	if err != nil {
 		return nil, err
@@ -53,7 +53,7 @@ func readStateValue(r *reader) ([]byte, error) {
 	if l == EmptyValueLength {
 		return nil, nil
 	}
-	if l > MaxStateValueSize {
+	if l > cfg.MaxStateValueSize {
 		return nil, ErrReservedLength
 	}
 	if uint64(l) > uint64(r.remaining()) {
@@ -68,37 +68,37 @@ func readStateValue(r *reader) ([]byte, error) {
 	return v, nil
 }
 
-func encodeLocalStateDiffEntry(w *writer, e LocalStateDiffEntry) error {
+func encodeLocalStateDiffEntry(w *writer, e LocalStateDiffEntry, cfg RuntimeConfig) error {
 	if len(e.LocalKey) > MaxStateKeySize {
 		return ErrLimitExceeded
 	}
 	w.bytes(e.LocalKey)
-	return writeStateValue(w, e.Value)
+	return writeStateValue(w, e.Value, cfg)
 }
 
-func decodeLocalStateDiffEntry(r *reader) (LocalStateDiffEntry, error) {
+func decodeLocalStateDiffEntry(r *reader, cfg RuntimeConfig) (LocalStateDiffEntry, error) {
 	key, err := r.bytes(MaxStateKeySize)
 	if err != nil {
 		return LocalStateDiffEntry{}, err
 	}
-	value, err := readStateValue(r)
+	value, err := readStateValue(r, cfg)
 	if err != nil {
 		return LocalStateDiffEntry{}, err
 	}
 	return LocalStateDiffEntry{LocalKey: key, Value: value}, nil
 }
 
-func encodeStateDiffEntry(w *writer, e StateDiffEntry) error {
+func encodeStateDiffEntry(w *writer, e StateDiffEntry, cfg RuntimeConfig) error {
 	w.path(e.Key)
-	return writeStateValue(w, e.Value)
+	return writeStateValue(w, e.Value, cfg)
 }
 
-func decodeStateDiffEntry(r *reader) (StateDiffEntry, error) {
+func decodeStateDiffEntry(r *reader, cfg RuntimeConfig) (StateDiffEntry, error) {
 	key, err := r.path()
 	if err != nil {
 		return StateDiffEntry{}, err
 	}
-	value, err := readStateValue(r)
+	value, err := readStateValue(r, cfg)
 	if err != nil {
 		return StateDiffEntry{}, err
 	}
@@ -109,10 +109,10 @@ func decodeStateDiffEntry(r *reader) (StateDiffEntry, error) {
 // verbatim, in the given order: local entries need not be sorted, and
 // duplicate local keys are not rejected (canonical order is over
 // derived keys, which this package does not compute).
-func writeLocalStateDiffList(w *writer, entries []LocalStateDiffEntry) error {
+func writeLocalStateDiffList(w *writer, entries []LocalStateDiffEntry, cfg RuntimeConfig) error {
 	w.u32(uint32(len(entries)))
 	for _, e := range entries {
-		if err := encodeLocalStateDiffEntry(w, e); err != nil {
+		if err := encodeLocalStateDiffEntry(w, e, cfg); err != nil {
 			return err
 		}
 	}
@@ -123,14 +123,14 @@ func writeLocalStateDiffList(w *writer, entries []LocalStateDiffEntry) error {
 // length(4) + value length(4), with a zero-length key and the EMPTY sentinel.
 const minLocalStateDiffEncodedSize = 4 + 4
 
-func readLocalStateDiffList(r *reader) ([]LocalStateDiffEntry, error) {
+func readLocalStateDiffList(r *reader, cfg RuntimeConfig) ([]LocalStateDiffEntry, error) {
 	count, err := r.count(minLocalStateDiffEncodedSize)
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]LocalStateDiffEntry, 0, count)
 	for i := uint32(0); i < count; i++ {
-		e, err := decodeLocalStateDiffEntry(r)
+		e, err := decodeLocalStateDiffEntry(r, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -141,7 +141,7 @@ func readLocalStateDiffList(r *reader) ([]LocalStateDiffEntry, error) {
 
 // writeDerivedStateDiffList encodes a List<StateDiffEntry>, requiring
 // strictly ascending order by derived key with no duplicates.
-func writeDerivedStateDiffList(w *writer, entries []StateDiffEntry) error {
+func writeDerivedStateDiffList(w *writer, entries []StateDiffEntry, cfg RuntimeConfig) error {
 	for i := 1; i < len(entries); i++ {
 		switch bytes.Compare(entries[i].Key[:], entries[i-1].Key[:]) {
 		case 0:
@@ -152,7 +152,7 @@ func writeDerivedStateDiffList(w *writer, entries []StateDiffEntry) error {
 	}
 	w.u32(uint32(len(entries)))
 	for _, e := range entries {
-		if err := encodeStateDiffEntry(w, e); err != nil {
+		if err := encodeStateDiffEntry(w, e, cfg); err != nil {
 			return err
 		}
 	}
@@ -163,14 +163,14 @@ func writeDerivedStateDiffList(w *writer, entries []StateDiffEntry) error {
 // value length(4), with the EMPTY sentinel.
 const minDerivedStateDiffEncodedSize = 32 + 4
 
-func readDerivedStateDiffList(r *reader) ([]StateDiffEntry, error) {
+func readDerivedStateDiffList(r *reader, cfg RuntimeConfig) ([]StateDiffEntry, error) {
 	count, err := r.count(minDerivedStateDiffEncodedSize)
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]StateDiffEntry, 0, count)
 	for i := uint32(0); i < count; i++ {
-		e, err := decodeStateDiffEntry(r)
+		e, err := decodeStateDiffEntry(r, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -204,12 +204,12 @@ type ContractEffects struct {
 // whose bytes would also parse as a 9-field ExecutionResult (i.e. one
 // that would carry roots) with ErrRootsPresent, so no invalid struct
 // has an encoding.
-func (c ContractEffects) Encode() ([]byte, error) {
+func (c ContractEffects) Encode(cfg RuntimeConfig) ([]byte, error) {
 	w := &writer{}
-	if err := encodeContractEffectsBody(w, c); err != nil {
+	if err := encodeContractEffectsBody(w, c, cfg); err != nil {
 		return nil, fmt.Errorf("codec: encode contract effects: %w", err)
 	}
-	if parsesAsExecutionResult(w.buf) {
+	if parsesAsExecutionResult(w.buf, cfg) {
 		return nil, fmt.Errorf("codec: encode contract effects: %w", ErrRootsPresent)
 	}
 	return w.buf, nil
@@ -220,34 +220,34 @@ func (c ContractEffects) Encode() ([]byte, error) {
 // DecodeExecutionResult on the same bytes and returns ErrRootsPresent
 // if that also succeeds: the fail-safe direction for a blob that
 // happens to parse both ways.
-func DecodeContractEffects(b []byte) (ContractEffects, error) {
+func DecodeContractEffects(b []byte, cfg RuntimeConfig) (ContractEffects, error) {
 	r := newReader(b)
-	c, err := decodeContractEffectsBody(r)
+	c, err := decodeContractEffectsBody(r, cfg)
 	if err != nil {
 		return ContractEffects{}, fmt.Errorf("codec: decode contract effects: %w", err)
 	}
 	if err := r.end(); err != nil {
 		return ContractEffects{}, fmt.Errorf("codec: decode contract effects: %w", err)
 	}
-	if parsesAsExecutionResult(b) {
+	if parsesAsExecutionResult(b, cfg) {
 		return ContractEffects{}, fmt.Errorf("codec: decode contract effects: %w", ErrRootsPresent)
 	}
 	return c, nil
 }
 
-func encodeContractEffectsBody(w *writer, c ContractEffects) error {
+func encodeContractEffectsBody(w *writer, c ContractEffects, cfg RuntimeConfig) error {
 	if c.Version != ExecutionResultVersion {
 		return ErrUnknownVersion
 	}
 	w.u16(c.Version)
 	w.u64(c.GlobalInputIndex)
-	if err := writeLocalStateDiffList(w, c.StateDiff); err != nil {
+	if err := writeLocalStateDiffList(w, c.StateDiff, cfg); err != nil {
 		return err
 	}
-	if err := writeEventList(w, c.Events, c.GlobalInputIndex); err != nil {
+	if err := writeEventList(w, c.Events, c.GlobalInputIndex, cfg); err != nil {
 		return err
 	}
-	if err := writeOutboxList(w, c.Outbox, c.GlobalInputIndex, MaxOutboxPerExecution); err != nil {
+	if err := writeOutboxList(w, c.Outbox, c.GlobalInputIndex, int(cfg.MaxOutboxPerExecution)); err != nil {
 		return err
 	}
 	w.bytes(c.ReturnData)
@@ -255,7 +255,7 @@ func encodeContractEffectsBody(w *writer, c ContractEffects) error {
 	return nil
 }
 
-func decodeContractEffectsBody(r *reader) (ContractEffects, error) {
+func decodeContractEffectsBody(r *reader, cfg RuntimeConfig) (ContractEffects, error) {
 	var c ContractEffects
 	var err error
 
@@ -271,13 +271,13 @@ func decodeContractEffectsBody(r *reader) (ContractEffects, error) {
 	if c.GlobalInputIndex, err = r.u64(); err != nil {
 		return c, err
 	}
-	if c.StateDiff, err = readLocalStateDiffList(r); err != nil {
+	if c.StateDiff, err = readLocalStateDiffList(r, cfg); err != nil {
 		return c, err
 	}
-	if c.Events, err = readEventList(r, c.GlobalInputIndex); err != nil {
+	if c.Events, err = readEventList(r, c.GlobalInputIndex, cfg); err != nil {
 		return c, err
 	}
-	if c.Outbox, err = readOutboxList(r, c.GlobalInputIndex, MaxOutboxPerExecution); err != nil {
+	if c.Outbox, err = readOutboxList(r, c.GlobalInputIndex, int(cfg.MaxOutboxPerExecution)); err != nil {
 		return c, err
 	}
 	if c.ReturnData, err = r.bytes(^uint32(0)); err != nil {
@@ -299,28 +299,29 @@ type ExecutionResult struct {
 	PostStateRoot    types.Hash
 	StateDiff        []StateDiffEntry
 	Events           []Event
-	// Outbox is bounded at MaxOutboxPerResult on decode. The codec places no constraint on
-	// which slot (if any) is the runtime-emitted deposit refund, or on that message's
-	// SourceContract; attributing the 33rd slot to the refund is the runtime's invariant, not
-	// this type's.
+	// Outbox is bounded at cfg.MaxOutboxPerExecution + 1 on decode.
+	// The codec places no constraint on which slot (if any) is the
+	// runtime-emitted deposit refund, or on that message's
+	// SourceContract; attributing the last slot to the refund is the
+	// runtime's invariant, not this type's.
 	Outbox         []OutboxMessage
 	ReturnData     []byte
 	ClaimedDeposit U256
 }
 
 // Encode returns the canonical encoding of e.
-func (e ExecutionResult) Encode() ([]byte, error) {
+func (e ExecutionResult) Encode(cfg RuntimeConfig) ([]byte, error) {
 	w := &writer{}
-	if err := encodeExecutionResultBody(w, e); err != nil {
+	if err := encodeExecutionResultBody(w, e, cfg); err != nil {
 		return nil, fmt.Errorf("codec: encode execution result: %w", err)
 	}
 	return w.buf, nil
 }
 
 // DecodeExecutionResult decodes a canonical ExecutionResult.
-func DecodeExecutionResult(b []byte) (ExecutionResult, error) {
+func DecodeExecutionResult(b []byte, cfg RuntimeConfig) (ExecutionResult, error) {
 	r := newReader(b)
-	e, err := decodeExecutionResultBody(r, MaxReturnData)
+	e, err := decodeExecutionResultBody(r, cfg, cfg.MaxReturnData)
 	if err != nil {
 		return e, fmt.Errorf("codec: decode execution result: %w", err)
 	}
@@ -333,15 +334,15 @@ func DecodeExecutionResult(b []byte) (ExecutionResult, error) {
 // parsesAsExecutionResult reports whether b is a canonical 9-field
 // ExecutionResult with no bound on ReturnData, which is the
 // roots-present probe.
-func parsesAsExecutionResult(b []byte) bool {
+func parsesAsExecutionResult(b []byte, cfg RuntimeConfig) bool {
 	r := newReader(b)
-	if _, err := decodeExecutionResultBody(r, ^uint32(0)); err != nil {
+	if _, err := decodeExecutionResultBody(r, cfg, ^uint32(0)); err != nil {
 		return false
 	}
 	return r.end() == nil
 }
 
-func encodeExecutionResultBody(w *writer, e ExecutionResult) error {
+func encodeExecutionResultBody(w *writer, e ExecutionResult, cfg RuntimeConfig) error {
 	if e.Version != ExecutionResultVersion {
 		return ErrUnknownVersion
 	}
@@ -349,16 +350,16 @@ func encodeExecutionResultBody(w *writer, e ExecutionResult) error {
 	w.u64(e.GlobalInputIndex)
 	w.hash(e.PreStateRoot)
 	w.hash(e.PostStateRoot)
-	if err := writeDerivedStateDiffList(w, e.StateDiff); err != nil {
+	if err := writeDerivedStateDiffList(w, e.StateDiff, cfg); err != nil {
 		return err
 	}
-	if err := writeEventList(w, e.Events, e.GlobalInputIndex); err != nil {
+	if err := writeEventList(w, e.Events, e.GlobalInputIndex, cfg); err != nil {
 		return err
 	}
-	if err := writeOutboxList(w, e.Outbox, e.GlobalInputIndex, MaxOutboxPerResult); err != nil {
+	if err := writeOutboxList(w, e.Outbox, e.GlobalInputIndex, cfg.maxOutboxPerResult()); err != nil {
 		return err
 	}
-	if len(e.ReturnData) > MaxReturnData {
+	if len(e.ReturnData) > int(cfg.MaxReturnData) {
 		return ErrLimitExceeded
 	}
 	w.bytes(e.ReturnData)
@@ -366,7 +367,7 @@ func encodeExecutionResultBody(w *writer, e ExecutionResult) error {
 	return nil
 }
 
-func decodeExecutionResultBody(r *reader, maxReturnData uint32) (ExecutionResult, error) {
+func decodeExecutionResultBody(r *reader, cfg RuntimeConfig, maxReturnData uint32) (ExecutionResult, error) {
 	var e ExecutionResult
 	var err error
 
@@ -388,13 +389,13 @@ func decodeExecutionResultBody(r *reader, maxReturnData uint32) (ExecutionResult
 	if e.PostStateRoot, err = r.hash(); err != nil {
 		return e, err
 	}
-	if e.StateDiff, err = readDerivedStateDiffList(r); err != nil {
+	if e.StateDiff, err = readDerivedStateDiffList(r, cfg); err != nil {
 		return e, err
 	}
-	if e.Events, err = readEventList(r, e.GlobalInputIndex); err != nil {
+	if e.Events, err = readEventList(r, e.GlobalInputIndex, cfg); err != nil {
 		return e, err
 	}
-	if e.Outbox, err = readOutboxList(r, e.GlobalInputIndex, MaxOutboxPerResult); err != nil {
+	if e.Outbox, err = readOutboxList(r, e.GlobalInputIndex, cfg.maxOutboxPerResult()); err != nil {
 		return e, err
 	}
 	if e.ReturnData, err = r.bytes(maxReturnData); err != nil {

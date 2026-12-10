@@ -3,9 +3,12 @@ package worker
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"net"
+	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -92,6 +95,7 @@ func validWorkerConfig(storagePath string) ipc.WorkerConfig {
 		NetworkName:       "test",
 		StoragePath:       storagePath,
 		MaxPendingBatches: 8,
+		RuntimeConfig:     codec.Phase1RuntimeConfig,
 	}
 }
 
@@ -682,6 +686,7 @@ func TestEquivalence(t *testing.T) {
 		ExecutorID:        cfg.ExecutorAddress.String(),
 		StoragePath:       refStorage,
 		STFSpecHash:       cfg.STFSpecHash,
+		RuntimeConfig:     cfg.RuntimeConfig,
 		ConfirmationDepth: cfg.ConfirmationDepth,
 		Momenta:           refSrc,
 		Assignments:       refSrc,
@@ -747,5 +752,35 @@ func TestEquivalence(t *testing.T) {
 		if c.ExecutorID != (types.Address{0x42}) {
 			t.Fatalf("commitment %d ExecutorID = %v, want {0x42}", i, c.ExecutorID)
 		}
+	}
+}
+
+func TestRunUsesTheFrameRuntimeConfig(t *testing.T) {
+	storagePath := t.TempDir()
+	cfg := validWorkerConfig(storagePath)
+	cfg.RuntimeConfig.MaxCallPayload--
+	a, b := net.Pipe()
+	defer a.Close()
+	fake := newFake(t, b, cfg, nil, fixedFrontier(0))
+	fake.anchor = func() ipc.Message { return ipc.SourceError{Kind: ipc.SourceUnavailable, Message: "down"} }
+	go fake.run()
+
+	var seen codec.RuntimeConfig
+	status := run(context.Background(), a, func(c ipc.WorkerConfig) (domain.Domain, error) {
+		seen = c.RuntimeConfig
+		return payloadDomain{}, nil
+	})
+	if status != ipc.ExitTempFail {
+		t.Fatalf("status = %d, want %d", status, ipc.ExitTempFail)
+	}
+	if seen != cfg.RuntimeConfig {
+		t.Fatalf("plugin factory saw %+v, want the frame's %+v", seen, cfg.RuntimeConfig)
+	}
+	meta, err := os.ReadFile(recovery.ResolveLayout(storagePath, cfg.DomainID).Meta)
+	if err != nil {
+		t.Fatalf("ReadFile meta.json: %v", err)
+	}
+	if want := hex.EncodeToString(cfg.RuntimeConfig.Encode()); !strings.Contains(string(meta), want) {
+		t.Fatalf("meta.json = %s, want it to pin runtimeConfig %s", meta, want)
 	}
 }

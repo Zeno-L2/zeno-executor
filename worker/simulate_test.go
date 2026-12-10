@@ -33,6 +33,7 @@ import (
 // 100.
 type simDomain struct {
 	fetch       CodeFetcher
+	cfg         codec.RuntimeConfig
 	decodeCalls atomic.Int32
 }
 
@@ -45,7 +46,7 @@ func (*simDomain) Genesis() domain.StateInit { return domain.StateInit{} }
 
 func (d *simDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.Input, error) {
 	d.decodeCalls.Add(1)
-	in, err := codec.DecodeInput(payload)
+	in, err := codec.DecodeInput(payload, d.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -149,8 +150,8 @@ func (d *simDomain) Apply(state domain.StateAccess, in domain.Input) (domain.Eff
 }
 
 func newTestSim(out **simDomain) NewSimulator {
-	return func(_ SimConfig, code CodeFetcher) (domain.Domain, error) {
-		d := &simDomain{fetch: code}
+	return func(c SimConfig, code CodeFetcher) (domain.Domain, error) {
+		d := &simDomain{fetch: code, cfg: c.RuntimeConfig}
 		if out != nil {
 			*out = d
 		}
@@ -160,7 +161,7 @@ func newTestSim(out **simDomain) NewSimulator {
 
 func callInput(t *testing.T, payload string) []byte {
 	t.Helper()
-	b, err := codec.Input{Args: codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1, Payload: []byte(payload)}}.Encode()
+	b, err := codec.Input{Args: codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1, Payload: []byte(payload)}}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("encode input: %v", err)
 	}
@@ -231,7 +232,9 @@ func (g *gateway) start(cfg simipc.Config) {
 	}
 }
 
-func defaultConfig() simipc.Config { return simipc.Config{DomainID: 3, NetworkName: "testnet"} }
+func defaultConfig() simipc.Config {
+	return simipc.Config{DomainID: 3, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig}
+}
 
 // simulate sends one Simulate and answers requests until a Result or
 // Failed arrives.
@@ -282,7 +285,7 @@ func mustResult(t *testing.T, m simipc.Message) (simipc.Result, codec.ExecutionR
 	if !ok {
 		t.Fatalf("got %T %+v, want a Result", m, m)
 	}
-	er, err := codec.DecodeExecutionResult(res.ExecutionResult)
+	er, err := codec.DecodeExecutionResult(res.ExecutionResult, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("decode execution result: %v", err)
 	}
@@ -508,7 +511,7 @@ func TestSimulateFailures(t *testing.T) {
 	expectFailed(g.simulate(simipc.Simulate{InputData: []byte{0}}), "the input does not decode")
 
 	before := d.decodeCalls.Load()
-	start, err := codec.Input{Args: codec.DeployStartArgs{CodeHash: types.Hash{2}, MetadataHash: types.Hash{3}, TotalSize: 100, ChunkCount: 1}}.Encode()
+	start, err := codec.Input{Args: codec.DeployStartArgs{CodeHash: types.Hash{2}, MetadataHash: types.Hash{3}, TotalSize: 100, ChunkCount: 1}}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +531,7 @@ func TestSimulateFailures(t *testing.T) {
 	expectFailed(m, "the executor refuses the plugin's effects: ")
 	expectFailed(m, "ClaimedDeposit exceeds the input's deposit_amount")
 
-	claim, err := codec.Input{Args: codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1, Payload: []byte("exact-claim"), DepositAsset: codec.AssetID{31: 1}, DepositAmount: codec.U256{31: 100}}}.Encode()
+	claim, err := codec.Input{Args: codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1, Payload: []byte("exact-claim"), DepositAsset: codec.AssetID{31: 1}, DepositAmount: codec.U256{31: 100}}}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +655,7 @@ func TestSimulateMalformed(t *testing.T) {
 	})
 	t.Run("config with memory limit 1", func(t *testing.T) {
 		g := startGateway(t, newTestSim(nil))
-		f := encoded(t, simipc.Config{NetworkName: "x"})
+		f := encoded(t, simipc.Config{NetworkName: "x", RuntimeConfig: codec.Phase1RuntimeConfig})
 		binary.BigEndian.PutUint64(f[9:17], 1)
 		if _, err := g.conn.Write(f); err != nil {
 			t.Fatal(err)
@@ -767,6 +770,31 @@ func TestDispatch(t *testing.T) {
 		})
 		if code != ipc.ExitConfig || plugins != 0 || sims != 0 {
 			t.Fatalf("exit %d, newPlugin %d, newSim %d", code, plugins, sims)
+		}
+	})
+}
+
+func TestSimulateRuntimeConfigPayloadBound(t *testing.T) {
+	wide := codec.Phase1RuntimeConfig
+	wide.MaxCallPayload = 8193
+	input, err := codec.Input{Args: codec.CallL2Args{TargetContract: types.Hash{1}, PlasmaLimit: 1, Payload: bytes.Repeat([]byte("x"), 8193)}}.Encode(wide)
+	if err != nil {
+		t.Fatalf("encode input: %v", err)
+	}
+
+	t.Run("wider config runs the input", func(t *testing.T) {
+		g := startGateway(t, newTestSim(nil))
+		cfg := defaultConfig()
+		cfg.RuntimeConfig = wide
+		g.start(cfg)
+		mustResult(t, g.simulate(simipc.Simulate{InputData: input}))
+	})
+	t.Run("Phase 1 config refuses the input", func(t *testing.T) {
+		g := startGateway(t, newTestSim(nil))
+		g.start(defaultConfig())
+		f, ok := g.simulate(simipc.Simulate{InputData: input}).(simipc.Failed)
+		if !ok || !strings.Contains(f.Message, "the input does not decode") {
+			t.Fatalf("answer = %+v, want Failed containing the input does not decode", f)
 		}
 	})
 }

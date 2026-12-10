@@ -40,13 +40,22 @@ func readPathClient(t *testing.T, fx *znndtest.Fixture, srv *znndtest.Server, de
 	executor := types.Address{0x09}
 	cfg := Config{ExecutorAddress: executor, NetworkName: "devnet", ConfirmationDepth: depth, StoragePath: "/var/lib/executor"}
 	w := WorkerConfig{DomainID: fx.DomainID, STFSpecHash: types.Hash{0x01}, MemoryLimit: 1 << 30, CPULimit: 1}
-	if err := ipc.WriteMessage(sEnd, cfg.workerConfig(w)); err != nil {
+	rc, err := codec.DecodeRuntimeConfig(fx.Expected.DomainRecord.RuntimeConfig)
+	if err != nil {
+		t.Fatalf("DecodeRuntimeConfig: %v", err)
+	}
+	wc := cfg.workerConfig(w)
+	wc.RuntimeConfig = rc
+	if err := ipc.WriteMessage(sEnd, wc); err != nil {
 		t.Fatalf("WriteMessage config: %v", err)
 	}
 
 	zc := znnd.NewClient(srv.URL)
-	src := Sources{Momenta: zc, Anchors: settlement.NewAnchorSource(settlement.NewReader(zc), depth), Assignments: settlement.NewReader(zc), Caps: NewCapCache(settlement.NewReader(zc))}
-	done := runServe(t, sEnd, w, executor, src, &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, fx.DomainID)})
+	src := Sources{Momenta: zc, Anchors: settlement.NewAnchorSource(settlement.NewReader(zc), depth), Assignments: settlement.NewReader(zc), Caps: NewCapCache(settlement.NewReader(zc)),
+		Records: fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
+			return &fx.Expected.DomainRecord, true, nil
+		}}}
+	done := runServe(t, sEnd, w, executor, src, &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, fx.DomainID), runtimeConfig: rc})
 
 	client := ipc.NewClient(wEnd, nil)
 	if _, err := client.ReadConfig(); err != nil {
@@ -72,6 +81,7 @@ func bootConfig(t *testing.T, fx *znndtest.Fixture, depth uint64, client *ipc.Cl
 		t.Fatalf("NewBundleStore: %v", err)
 	}
 	return recovery.Config{
+		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		Layout:            layout,
 		DomainID:          fx.DomainID,
 		ExecutorID:        "exec-1",
@@ -214,7 +224,8 @@ func TestFollowerEndToEnd(t *testing.T) {
 	newFollower := func(startOrdinal uint64) *ledger.Follower {
 		t.Helper()
 		f, err := ledger.New(ledger.Config{
-			DomainID: fx.DomainID, ConfirmationDepth: 10, StartHeight: a.ReceiveHeight,
+			RuntimeConfig: codec.Phase1RuntimeConfig,
+			DomainID:      fx.DomainID, ConfirmationDepth: 10, StartHeight: a.ReceiveHeight,
 			StartOrdinal: startOrdinal, Source: client, Assignments: client,
 		})
 		if err != nil {
@@ -241,7 +252,7 @@ func TestFollowerEndToEnd(t *testing.T) {
 	}
 	sendMomentum := fx.DetailedMomentum(t, a.SendHeight)
 	for i, e := range a.Entries {
-		want, err := ledger.DecodeAssignedInput(fx.DomainID, sendMomentum, e.GlobalInputIndex, e.SourceAccountBlockHash)
+		want, err := ledger.DecodeAssignedInput(fx.DomainID, sendMomentum, e.GlobalInputIndex, e.SourceAccountBlockHash, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("DecodeAssignedInput %d: %v", i, err)
 		}
@@ -257,7 +268,7 @@ func TestFollowerEndToEnd(t *testing.T) {
 		if got[i].Ctx.MomentumHash != sendMomentum.Momentum.Hash {
 			t.Fatalf("input %d: momentum hash %s, want %s", i, got[i].Ctx.MomentumHash, sendMomentum.Momentum.Hash)
 		}
-		decoded, err := codec.DecodeInput(got[i].Payload)
+		decoded, err := codec.DecodeInput(got[i].Payload, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("DecodeInput %d: %v", i, err)
 		}
@@ -345,7 +356,7 @@ func TestAcceptedEntriesEndToEnd(t *testing.T) {
 		if w == nil {
 			t.Fatalf("no fixture entry for batch %d", e.BatchId)
 		}
-		if e.FirstInputSeq != w.FirstInputSeq || e.LastInputSeq != w.LastInputSeq || e.PostStateRoot != w.PostStateRoot || e.InputRoot != w.InputRoot {
+		if e.FirstInputSeq != w.FirstInputSeq || e.LastInputSeq != w.LastInputSeq || e.PostStateRoot != w.PostStateRoot {
 			t.Fatalf("batch %d = %+v, want %+v", e.BatchId, e, w)
 		}
 	}

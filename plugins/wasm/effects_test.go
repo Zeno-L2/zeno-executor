@@ -49,7 +49,8 @@ func baseSettlement() settlement {
 		State: &mapState{values: map[domain.Path][]byte{
 			derive(testContractID, keyQuota): encodeQuota(1<<20, 0),
 		}},
-		Caps: capFunc(func(codec.AssetID) (codec.U256, error) { return codec.U256{0x80}, nil }),
+		Caps:          capFunc(func(codec.AssetID) (codec.U256, error) { return codec.U256{0x80}, nil }),
+		RuntimeConfig: codec.Phase1RuntimeConfig,
 	}
 }
 
@@ -108,7 +109,7 @@ func validEffects(s settlement, claimed uint64) codec.ContractEffects {
 
 func encodeEffects(t *testing.T, eff codec.ContractEffects) []byte {
 	t.Helper()
-	b, err := eff.Encode()
+	b, err := eff.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("ContractEffects.Encode: %v", err)
 	}
@@ -340,7 +341,7 @@ func TestSettleAbortCode(t *testing.T) {
 func TestSettleRootsInBlobRejected(t *testing.T) {
 	s := baseSettlement()
 	execResult := codec.ExecutionResult{Version: codec.ExecutionResultVersion, GlobalInputIndex: s.GlobalInputIndex, ClaimedDeposit: codec.U256{}}
-	b, err := execResult.Encode()
+	b, err := execResult.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("ExecutionResult.Encode: %v", err)
 	}
@@ -1286,4 +1287,141 @@ func TestSettleQuotaWitnessCharge(t *testing.T) {
 			t.Fatalf("settle = %v, gas %d, %v; want RESULT_TOO_LARGE at %d", got.Status, got.GasUsed, err, want)
 		}
 	})
+}
+
+// TestSettleReadsRuntimeConfig proves settle takes its bounds from the settlement's
+// RuntimeConfig: a lowered bound rejects content the Phase 1 bound admits, and a raised bound
+// admits content the Phase 1 bound rejects.
+func TestSettleReadsRuntimeConfig(t *testing.T) {
+	phase1 := codec.Phase1RuntimeConfig
+	with := func(edit func(*codec.RuntimeConfig)) codec.RuntimeConfig {
+		cfg := phase1
+		edit(&cfg)
+		return cfg
+	}
+
+	lowered := []struct {
+		name string
+		cfg  codec.RuntimeConfig
+		want codec.Status
+	}{
+		{"unchanged", phase1, codec.StatusSuccess},
+		{"max_events_per_execution 0", with(func(c *codec.RuntimeConfig) { c.MaxEventsPerExecution = 0 }), codec.StatusRuntimeFault},
+		{"max_return_data below the return data", with(func(c *codec.RuntimeConfig) { c.MaxReturnData = uint32(len("return-data")) - 1 }), codec.StatusResultTooLarge},
+		{"max_execution_result 1", with(func(c *codec.RuntimeConfig) { c.MaxExecutionResult = 1 }), codec.StatusResultTooLarge},
+	}
+	for _, row := range lowered {
+		t.Run("lowered/"+row.name, func(t *testing.T) {
+			s := baseSettlement()
+			s.GasBudget = 100_000_000
+			s.RuntimeConfig = row.cfg
+			blob, err := validEffects(s, 500).Encode(phase1)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: 1000, ResultBlob: blob})
+			if err != nil || got.Status != row.want {
+				t.Fatalf("settle = %v, %v; want %v", got.Status, err, row.want)
+			}
+		})
+	}
+
+	raised := []struct {
+		name  string
+		edit  func(*codec.RuntimeConfig)
+		shape func(s settlement, eff *codec.ContractEffects)
+	}{
+		{"max_outbox_per_execution 33",
+			func(c *codec.RuntimeConfig) { c.MaxOutboxPerExecution = 33 },
+			func(s settlement, eff *codec.ContractEffects) {
+				eff.Outbox = nil
+				for i := uint32(0); i < 33; i++ {
+					eff.Outbox = append(eff.Outbox, codec.OutboxMessage{SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: i, Target: codec.L2Delivery{TargetContract: testOtherHash}, Payload: []byte("payload")})
+				}
+			}},
+		{"max_events_per_execution 65",
+			func(c *codec.RuntimeConfig) { c.MaxEventsPerExecution = 65 },
+			func(s settlement, eff *codec.ContractEffects) {
+				eff.Events = nil
+				for i := uint32(0); i < 65; i++ {
+					eff.Events = append(eff.Events, codec.Event{ContractID: s.ContractID, InputIndex: s.GlobalInputIndex, EventIndex: i, Data: []byte("event-data")})
+				}
+			}},
+		{"max_topics_per_event 5",
+			func(c *codec.RuntimeConfig) { c.MaxTopicsPerEvent = 5 },
+			func(s settlement, eff *codec.ContractEffects) {
+				eff.Events[0].Topics = []types.Hash{{1}, {2}, {3}, {4}, {5}}
+			}},
+		{"max_event_data_size 1025",
+			func(c *codec.RuntimeConfig) { c.MaxEventDataSize = 1025 },
+			func(s settlement, eff *codec.ContractEffects) { eff.Events[0].Data = make([]byte, 1025) }},
+		{"max_state_value_size 16385",
+			func(c *codec.RuntimeConfig) { c.MaxStateValueSize = 16385 },
+			func(s settlement, eff *codec.ContractEffects) { eff.StateDiff[0].Value = make([]byte, 16385) }},
+		{"max_return_data 4097",
+			func(c *codec.RuntimeConfig) { c.MaxReturnData = 4097 },
+			func(s settlement, eff *codec.ContractEffects) { eff.ReturnData = make([]byte, 4097) }},
+		{"max_execution_result 64 KiB",
+			func(c *codec.RuntimeConfig) { c.MaxExecutionResult = 64 << 10 },
+			func(s settlement, eff *codec.ContractEffects) {
+				eff.StateDiff = []codec.LocalStateDiffEntry{
+					{LocalKey: []byte("k1"), Value: make([]byte, 16384)},
+					{LocalKey: []byte("k3"), Value: make([]byte, 16384)},
+				}
+			}},
+	}
+	for _, row := range raised {
+		t.Run("raised/"+row.name, func(t *testing.T) {
+			s := baseSettlement()
+			s.GasBudget = 100_000_000
+			cfg := phase1
+			row.edit(&cfg)
+			s.RuntimeConfig = cfg
+			eff := validEffects(s, 500)
+			row.shape(s, &eff)
+			blob, err := eff.Encode(cfg)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: 1000, ResultBlob: blob})
+			if err != nil || got.Status != codec.StatusSuccess {
+				t.Fatalf("settle = %v, %v; want SUCCESS", got.Status, err)
+			}
+		})
+	}
+}
+
+// A bound lowered below the content of a blob that encodes under the Phase 1
+// config faults step 1's decode.
+func TestSettleFaultsOnContentAboveLoweredBound(t *testing.T) {
+	rows := []struct {
+		name  string
+		edit  func(*codec.RuntimeConfig)
+		shape func(eff *codec.ContractEffects)
+	}{
+		{"max_outbox_per_execution 0", func(c *codec.RuntimeConfig) { c.MaxOutboxPerExecution = 0 }, func(eff *codec.ContractEffects) {}},
+		{"max_topics_per_event 0", func(c *codec.RuntimeConfig) { c.MaxTopicsPerEvent = 0 },
+			func(eff *codec.ContractEffects) { eff.Events[0].Topics = []types.Hash{{1}} }},
+		{"max_event_data_size below the event data", func(c *codec.RuntimeConfig) { c.MaxEventDataSize = uint32(len("event-data")) - 1 }, func(eff *codec.ContractEffects) {}},
+		{"max_state_value_size below a state value", func(c *codec.RuntimeConfig) { c.MaxStateValueSize = 1 }, func(eff *codec.ContractEffects) {}},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			s := baseSettlement()
+			s.GasBudget = 100_000_000
+			cfg := codec.Phase1RuntimeConfig
+			row.edit(&cfg)
+			s.RuntimeConfig = cfg
+			eff := validEffects(s, 500)
+			row.shape(&eff)
+			blob, err := eff.Encode(codec.Phase1RuntimeConfig)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: 1000, ResultBlob: blob})
+			if err != nil || got.Status != codec.StatusRuntimeFault {
+				t.Fatalf("settle = %v, %v; want RUNTIME_FAULT", got.Status, err)
+			}
+		})
+	}
 }

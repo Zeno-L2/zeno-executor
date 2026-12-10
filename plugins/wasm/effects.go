@@ -25,7 +25,8 @@ type settlement struct {
 	DepositAmount    codec.U256
 	GasBudget        uint64 // the input's plasma_limit, one budget unit per unit
 	State            domain.StateAccess
-	Caps             domain.CapLookup // the input's withdrawal-cap lookup, read by step 5a
+	Caps             domain.CapLookup    // the input's withdrawal-cap lookup, read by step 5a
+	RuntimeConfig    codec.RuntimeConfig // the domain's runtimeConfig, read by steps 1, 5, 7 and 8
 }
 
 // settle maps a completed Outcome onto the receipt status, the gas_used
@@ -78,7 +79,7 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	remaining -= blobCharge
 
 	// Step 1: decode the returned blob.
-	eff, err := codec.DecodeContractEffects(out.ResultBlob)
+	eff, err := codec.DecodeContractEffects(out.ResultBlob, s.RuntimeConfig)
 	if err != nil {
 		return s.fail(codec.StatusRuntimeFault, metered), nil
 	}
@@ -126,18 +127,17 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 		return s.fail(codec.StatusRuntimeFault, metered), nil
 	}
 
-	// Step 5: outbox capacity for the refund. The refund occupies the
-	// 33rd slot, so the bound is the ExecutionResult's
-	// MaxOutboxPerResult, not the contract's MaxOutboxPerExecution.
-	// Step 1's decode already bounds the contract's own messages at
-	// MaxOutboxPerExecution, so this cannot fail today; it is kept
-	// because it mirrors the MaxOutboxPerResult >=
-	// MaxOutboxPerExecution + 1 invariant that result.Encode()'s own
-	// bound depends on below. If that invariant ever breaks, a
-	// contract-triggered Encode failure at the end of settle becomes
-	// this step's RUNTIME_FAULT instead of an uncontrolled halt.
+	// Step 5: outbox capacity for the refund. The refund takes the slot
+	// after the contract's own messages, so the bound is the
+	// ExecutionResult's, max_outbox_per_execution + 1. Step 1's decode
+	// already bounds the contract's own messages at
+	// max_outbox_per_execution, so this cannot fail; it is kept
+	// because result.Encode's own bound depends on the same invariant.
+	// If that invariant ever breaks, a contract-triggered Encode
+	// failure at the end of settle becomes this step's RUNTIME_FAULT
+	// instead of an uncontrolled halt.
 	remainder := subU256(s.DepositAmount, eff.ClaimedDeposit)
-	if remainder != (codec.U256{}) && len(eff.Outbox)+1 > codec.MaxOutboxPerResult {
+	if remainder != (codec.U256{}) && len(eff.Outbox)+1 > int(s.RuntimeConfig.MaxOutboxPerExecution)+1 {
 		return s.fail(codec.StatusRuntimeFault, metered), nil
 	}
 
@@ -226,7 +226,7 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	}
 
 	// Step 7: return-data size.
-	if len(eff.ReturnData) > codec.MaxReturnData {
+	if len(eff.ReturnData) > int(s.RuntimeConfig.MaxReturnData) {
 		return s.fail(codec.StatusResultTooLarge, gasUsed), nil
 	}
 
@@ -247,12 +247,12 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 		ReturnData:       eff.ReturnData,
 		ClaimedDeposit:   eff.ClaimedDeposit,
 	}
-	encoded, err := result.Encode()
+	encoded, err := result.Encode(s.RuntimeConfig)
 	if err != nil {
 		return domain.Effects{}, err
 	}
 	// Step 8: final-message-set size.
-	if len(encoded) > MaxExecutionResult {
+	if len(encoded) > int(s.RuntimeConfig.MaxExecutionResult) {
 		return s.fail(codec.StatusResultTooLarge, gasUsed), nil
 	}
 

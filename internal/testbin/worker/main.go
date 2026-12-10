@@ -24,7 +24,7 @@ import (
 // testDomain is a minimal, deterministic domain.Domain whose Apply can be told, through its
 // input payload, to allocate memory or sleep. Both are deliberate test side effects: the leaf
 // value Apply writes is still a pure function of the input.
-type testDomain struct{}
+type testDomain struct{ cfg codec.RuntimeConfig }
 
 type testInput struct {
 	idx uint64
@@ -36,10 +36,10 @@ type testInput struct {
 // that allocated it, for a memory-limit test to observe.
 var retained [][]byte
 
-func (testDomain) Genesis() domain.StateInit { return domain.StateInit{} }
+func (d testDomain) Genesis() domain.StateInit { return domain.StateInit{} }
 
-func (testDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.Input, error) {
-	in, err := codec.DecodeInput(payload)
+func (d testDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.Input, error) {
+	in, err := codec.DecodeInput(payload, d.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -50,7 +50,7 @@ func (testDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.I
 	return testInput{idx: ctx.GlobalInputIndex, raw: append([]byte(nil), payload...), cmd: string(args.Payload)}, nil
 }
 
-func (testDomain) Apply(_ domain.StateAccess, in domain.Input) (domain.Effects, error) {
+func (d testDomain) Apply(_ domain.StateAccess, in domain.Input) (domain.Effects, error) {
 	ti := in.(testInput)
 	if err := applyCmd(ti.cmd); err != nil {
 		return domain.Effects{}, err
@@ -93,7 +93,10 @@ func applyCmd(cmd string) error {
 // simDomain is the simulate-mode domain of the gateway's simulator
 // tests: a CallL2 payload is a command, and an input without one
 // echoes the input and its context.
-type simDomain struct{ fetch worker.CodeFetcher }
+type simDomain struct {
+	fetch worker.CodeFetcher
+	cfg   codec.RuntimeConfig
+}
 
 type simInput struct {
 	ctx    domain.InputContext
@@ -104,8 +107,8 @@ type simInput struct {
 
 func (simDomain) Genesis() domain.StateInit { return domain.StateInit{} }
 
-func (simDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.Input, error) {
-	in, err := codec.DecodeInput(payload)
+func (d simDomain) DecodeInput(ctx domain.InputContext, payload []byte) (domain.Input, error) {
+	in, err := codec.DecodeInput(payload, d.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -237,9 +240,9 @@ func simEcho(si simInput) domain.Effects {
 
 func main() {
 	worker.Main(
-		func(worker.Config) (domain.Domain, error) { return testDomain{}, nil },
-		func(_ worker.SimConfig, code worker.CodeFetcher) (domain.Domain, error) {
-			return simDomain{fetch: code}, nil
+		func(c worker.Config) (domain.Domain, error) { return testDomain{cfg: c.RuntimeConfig}, nil },
+		func(c worker.SimConfig, code worker.CodeFetcher) (domain.Domain, error) {
+			return simDomain{fetch: code, cfg: c.RuntimeConfig}, nil
 		},
 	)
 }

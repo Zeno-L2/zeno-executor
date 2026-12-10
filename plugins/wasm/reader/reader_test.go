@@ -13,7 +13,6 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/vm/constants"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -40,6 +39,8 @@ func h32(b ...[]byte) types.Hash {
 	copy(h[:], crypto.Hash(b...))
 	return h
 }
+
+func (f *fakeContext) RuntimeConfig() codec.RuntimeConfig { return codec.Phase1RuntimeConfig }
 
 func (f *fakeContext) Read(p domain.Path) ([]byte, bool, error) {
 	f.reads = append(f.reads, p)
@@ -91,7 +92,7 @@ func (f *fakeContext) FirstCodeInput(h types.Hash) (domain.IndexedInput, bool, e
 		if in.Receipt.Status != codec.StatusSuccess {
 			continue
 		}
-		dec, err := codec.DecodeInput(in.InputData)
+		dec, err := codec.DecodeInput(in.InputData, codec.Phase1RuntimeConfig)
 		if err != nil {
 			continue
 		}
@@ -120,7 +121,7 @@ func (f *fakeContext) ChunkData(g uint64) ([]byte, error) {
 // add appends an input and returns its global index.
 func (f *fakeContext) add(sender types.Address, args codec.InputArgs, status codec.Status, contract types.Hash) uint64 {
 	g := uint64(len(f.inputs)) + 1
-	data, err := codec.Input{SourceAccountBlockHash: h32([]byte{byte(g)}), Args: args}.Encode()
+	data, err := codec.Input{SourceAccountBlockHash: h32([]byte{byte(g)}), Args: args}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		panic(err)
 	}
@@ -218,11 +219,11 @@ func TestDescribeInput(t *testing.T) {
 	}
 	r := New("test")
 	for _, c := range cases {
-		data, err := codec.Input{SourceAccountBlockHash: src, Args: c.args}.Encode()
+		data, err := codec.Input{SourceAccountBlockHash: src, Args: c.args}.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := r.DescribeInput(data)
+		got, err := r.DescribeInput(data, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("kind %d: %v", c.args.Kind(), err)
 		}
@@ -235,11 +236,29 @@ func TestDescribeInput(t *testing.T) {
 		}
 	}
 	bad := append([]byte{8}, src[:]...)
-	if _, err := r.DescribeInput(bad); !errors.Is(err, codec.ErrInvalidKind) {
+	if _, err := r.DescribeInput(bad, codec.Phase1RuntimeConfig); !errors.Is(err, codec.ErrInvalidKind) {
 		t.Fatalf("kind 8: err = %v, want ErrInvalidKind", err)
 	}
-	if _, err := r.DescribeInput([]byte{0}); err == nil {
+	if _, err := r.DescribeInput([]byte{0}, codec.Phase1RuntimeConfig); err == nil {
 		t.Fatal("a truncated input decoded")
+	}
+}
+
+// An input encoded under a raised max_call_payload describes under that
+// config and fails under the Phase 1 one.
+func TestDescribeInputUsesGivenConfig(t *testing.T) {
+	raised := codec.Phase1RuntimeConfig
+	raised.MaxCallPayload = 8193
+	data, err := codec.Input{SourceAccountBlockHash: types.Hash{0x51}, Args: codec.CallL2Args{Payload: make([]byte, 8193)}}.Encode(raised)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := New("test")
+	if _, err := r.DescribeInput(data, raised); err != nil {
+		t.Fatalf("DescribeInput under the raised config: %v", err)
+	}
+	if _, err := r.DescribeInput(data, codec.Phase1RuntimeConfig); !errors.Is(err, codec.ErrLimitExceeded) {
+		t.Fatalf("DescribeInput under the Phase 1 config = %v, want ErrLimitExceeded", err)
 	}
 }
 
@@ -550,7 +569,7 @@ func TestModuleView(t *testing.T) {
 		long.finalize(d, code, types.Hash{0xC1})
 
 		count := newFake()
-		count.start(d, code, 100, constants.MaxChunkCount+1, d)
+		count.start(d, code, 100, maxChunkCount+1, d)
 		count.finalize(d, code, types.Hash{0xC1})
 
 		zero := newFake()
@@ -558,7 +577,7 @@ func TestModuleView(t *testing.T) {
 		zero.finalize(d, code, types.Hash{0xC1})
 
 		size := newFake()
-		size.start(d, code, constants.MaxCodeSize+1, 3, d)
+		size.start(d, code, maxCodeSize+1, 3, d)
 		size.finalize(d, code, types.Hash{0xC1})
 
 		nostart := newFake()

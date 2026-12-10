@@ -510,7 +510,7 @@ func TestIndexBatchKeys(t *testing.T) {
 		}
 	}
 
-	ev, err := codec.Event{ContractID: hb(0xC0), InputIndex: 1, EventIndex: 0, Data: []byte("evt")}.Encode()
+	ev, err := codec.Event{ContractID: hb(0xC0), InputIndex: 1, EventIndex: 0, Data: []byte("evt")}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}

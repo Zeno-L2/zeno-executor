@@ -351,7 +351,10 @@ type indexBatch struct {
 	id           uint64
 	want         expect
 	preStateRoot types.Hash
-	inputs       []batchInput
+	// the bundle's input root and batch event root
+	inputRoot, eventRoot types.Hash
+	inputs               []batchInput
+	cfg                  codec.RuntimeConfig // the domain's pinned runtimeConfig
 }
 
 // sameIdentity reports whether a batch with daHash and receiptRoot is
@@ -494,7 +497,7 @@ func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted 
 		if in.inputData[0] == byte(codec.DeployChunk) {
 			put(ikey(pfxChunk, be64(g)), in.chunk)
 		}
-		if err := x.deployKeys(put, putFirst, in, sender); err != nil {
+		if err := x.deployKeys(put, putFirst, in, sender, b.cfg); err != nil {
 			return err
 		}
 	}
@@ -502,8 +505,8 @@ func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted 
 	bv, err := json.Marshal(batchValue{
 		FirstInputSeq: b.want.firstInputSeq, LastInputSeq: b.want.lastInputSeq,
 		PreStateRoot: b.preStateRoot, PostStateRoot: b.want.postStateRoot,
-		InputRoot: b.want.inputRoot, ReceiptRoot: b.want.receiptRoot,
-		EventRoot: b.want.eventRoot, OutboxRoot: b.want.outboxRoot,
+		InputRoot: b.inputRoot, ReceiptRoot: b.want.receiptRoot,
+		EventRoot: b.eventRoot, OutboxRoot: b.want.outboxRoot,
 		DAHash: b.want.daHash, Inputs: gs,
 	})
 	if err != nil {
@@ -531,7 +534,7 @@ func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted 
 
 // deployKeys adds the keys of a successful contract deploy or
 // upgrade.
-func (x *Index) deployKeys(put func(k, v []byte), putFirst func(k, v []byte) error, in batchInput, sender types.Address) error {
+func (x *Index) deployKeys(put func(k, v []byte), putFirst func(k, v []byte) error, in batchInput, sender types.Address, cfg codec.RuntimeConfig) error {
 	if in.receipt.Status != codec.StatusSuccess {
 		return nil
 	}
@@ -542,7 +545,7 @@ func (x *Index) deployKeys(put func(k, v []byte), putFirst func(k, v []byte) err
 		}
 		put(ikey(pfxDeployer, sender[:], be64(in.gidx)), in.receipt.ContractID[:])
 		put(ikey(pfxOwnerSet, in.receipt.ContractID[:], be64(in.gidx)), nil)
-		if dec, err := codec.DecodeInput(in.inputData); err == nil {
+		if dec, err := codec.DecodeInput(in.inputData, cfg); err == nil {
 			if a, ok := dec.Args.(codec.DeployFinalizeArgs); ok {
 				put(ikey(pfxCodeHash, a.CodeHash[:], be64(in.gidx)), nil)
 			}
@@ -550,7 +553,7 @@ func (x *Index) deployKeys(put func(k, v []byte), putFirst func(k, v []byte) err
 	case codec.TransferOwnership:
 		put(ikey(pfxOwnerSet, in.receipt.ContractID[:], be64(in.gidx)), nil)
 	case codec.Upgrade:
-		if dec, err := codec.DecodeInput(in.inputData); err == nil {
+		if dec, err := codec.DecodeInput(in.inputData, cfg); err == nil {
 			if a, ok := dec.Args.(codec.UpgradeArgs); ok {
 				put(ikey(pfxCodeHash, a.NewCodeHash[:], be64(in.gidx)), nil)
 			}

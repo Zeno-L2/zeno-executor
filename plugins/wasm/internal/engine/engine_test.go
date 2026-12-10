@@ -11,6 +11,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/module"
 )
@@ -230,7 +231,7 @@ func testHostContext(t *testing.T, accessor domain.StateAccess) HostContext {
 
 func newTestEngine(t *testing.T) *Engine {
 	t.Helper()
-	e, err := New()
+	e, err := New(codec.MaxReturnData)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

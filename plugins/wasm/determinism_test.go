@@ -23,6 +23,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/engine"
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/module"
@@ -77,7 +78,7 @@ func loadVectorFile(t *testing.T) vectorFile {
 // a cold-cache cell holds one wazero runtime at a time rather than one per run.
 func newPluginAt(t *testing.T, dir string) *Plugin {
 	t.Helper()
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: dir})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: dir, RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("newPluginAt: New: %v", err)
 	}
@@ -270,7 +271,7 @@ func runVector(t *testing.T, p *Plugin, vec vectorJSON, coldCache bool) runOutco
 		}
 		pe := p.engine
 		if coldCache {
-			pe, err = engine.New()
+			pe, err = engine.New(codec.MaxReturnData)
 			if err != nil {
 				t.Fatalf("runVector: %s: probe engine.New: %v", vec.ID, err)
 			}

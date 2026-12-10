@@ -91,13 +91,16 @@ func NewLayout(storagePath string, domainID uint32) (Layout, error) {
 type Meta struct {
 	DomainID   uint32 `json:"domainId"`
 	ExecutorID string `json:"executorId"`
+	// RuntimeConfig is the hex of the runtimeConfig encoding the tree
+	// was created under.
+	RuntimeConfig string `json:"runtimeConfig"`
 }
 
 // OpenMeta creates meta.json from want on first boot. On every later
 // boot it reads the file back and rejects a tree created for a
-// different domainId or executorId: a storage path reused under
-// another identity is a consistency fault, not a fresh start. It never
-// rewrites an existing file.
+// different domainId, executorId or runtimeConfig: a storage path
+// reused under another identity is a consistency fault, not a fresh
+// start. It never rewrites an existing file.
 func OpenMeta(l Layout, want Meta) error {
 	var got Meta
 	found, err := readJSON(l.Meta, &got)
@@ -115,6 +118,12 @@ func OpenMeta(l Layout, want Meta) error {
 	}
 	if got.ExecutorID != want.ExecutorID {
 		return fmt.Errorf("recovery: storage tree belongs to executor %q, configured for %q", got.ExecutorID, want.ExecutorID)
+	}
+	if got.RuntimeConfig == "" {
+		return fmt.Errorf("recovery: storage tree records no runtimeConfig, so an earlier build created it: "+resyncRemedy, l.Root)
+	}
+	if got.RuntimeConfig != want.RuntimeConfig {
+		return fmt.Errorf("recovery: storage tree belongs to runtimeConfig %q, the domain's runtimeConfig is %q: the executor does not serve a domain across a runtimeConfig change", got.RuntimeConfig, want.RuntimeConfig)
 	}
 	return nil
 }

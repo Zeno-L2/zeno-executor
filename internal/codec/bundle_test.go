@@ -47,11 +47,11 @@ func sampleBundleRecords(t testing.TB) []BundleInputRecord {
 
 func TestBundleRoundTrip(t *testing.T) {
 	records := sampleBundleRecords(t)
-	b, err := EncodeBundle(records)
+	b, err := EncodeBundle(records, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("EncodeBundle: %v", err)
 	}
-	got, err := DecodeBundle(b)
+	got, err := DecodeBundle(b, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestBundleRoundTrip(t *testing.T) {
 		}
 	}
 
-	rebuilt, err := EncodeBundle(got)
+	rebuilt, err := EncodeBundle(got, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("re-EncodeBundle: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestBundleRoundTrip(t *testing.T) {
 func TestBundleOutOfOrderRecords(t *testing.T) {
 	records := sampleBundleRecords(t)
 	reversed := []BundleInputRecord{records[1], records[0]}
-	if _, err := EncodeBundle(reversed); !errors.Is(err, ErrNotSorted) {
+	if _, err := EncodeBundle(reversed, Phase1RuntimeConfig); !errors.Is(err, ErrNotSorted) {
 		t.Fatalf("got %v, want ErrNotSorted", err)
 	}
 }
@@ -98,7 +98,7 @@ func TestBundleDuplicateAndOutOfOrderWitnesses(t *testing.T) {
 	t.Run("duplicate witness", func(t *testing.T) {
 		rec := records[0]
 		rec.Witnesses = []WitnessEntry{rec.Witnesses[0], rec.Witnesses[0]}
-		if _, err := EncodeBundle([]BundleInputRecord{rec}); !errors.Is(err, ErrDuplicateKey) {
+		if _, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig); !errors.Is(err, ErrDuplicateKey) {
 			t.Fatalf("got %v, want ErrDuplicateKey", err)
 		}
 	})
@@ -109,7 +109,7 @@ func TestBundleDuplicateAndOutOfOrderWitnesses(t *testing.T) {
 		if bytes.Compare(rec.Witnesses[0].DerivedKey[:], rec.Witnesses[1].DerivedKey[:]) < 0 {
 			t.Skip("witnesses already ascending after swap; construction assumption violated")
 		}
-		if _, err := EncodeBundle([]BundleInputRecord{rec}); !errors.Is(err, ErrNotSorted) {
+		if _, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig); !errors.Is(err, ErrNotSorted) {
 			t.Fatalf("got %v, want ErrNotSorted", err)
 		}
 	})
@@ -117,27 +117,27 @@ func TestBundleDuplicateAndOutOfOrderWitnesses(t *testing.T) {
 
 func TestBundleTruncatedTrailingRecord(t *testing.T) {
 	records := sampleBundleRecords(t)
-	b, err := EncodeBundle(records)
+	b, err := EncodeBundle(records, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("EncodeBundle: %v", err)
 	}
 	// Append a partial trailing record: three bytes is not enough for even the fixed-width
 	// globalInputIndex (u64) field the next record must start with.
 	torn := append(append([]byte{}, b...), 0x00, 0x00, 0x00)
-	if _, err := DecodeBundle(torn); !errors.Is(err, ErrTruncated) {
+	if _, err := DecodeBundle(torn, Phase1RuntimeConfig); !errors.Is(err, ErrTruncated) {
 		t.Fatalf("got %v, want ErrTruncated", err)
 	}
 }
 
 func TestBundleEmptyRecordSetRoundTrips(t *testing.T) {
-	b, err := EncodeBundle(nil)
+	b, err := EncodeBundle(nil, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("EncodeBundle(nil): %v", err)
 	}
 	if len(b) != 0 {
 		t.Fatalf("EncodeBundle(nil) = %x, want empty", b)
 	}
-	got, err := DecodeBundle(b)
+	got, err := DecodeBundle(b, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle(empty): %v", err)
 	}
@@ -158,11 +158,11 @@ func TestBundleKind3DeployChunkData(t *testing.T) {
 			ExecutionResult:  []byte("result-0"),
 			DeployChunkData:  []byte("chunk-bytes"),
 		}
-		b, err := EncodeBundle([]BundleInputRecord{rec})
+		b, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("EncodeBundle: %v", err)
 		}
-		got, err := DecodeBundle(b)
+		got, err := DecodeBundle(b, Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("DecodeBundle: %v", err)
 		}
@@ -172,7 +172,7 @@ func TestBundleKind3DeployChunkData(t *testing.T) {
 		if !bytes.Equal(got[0].DeployChunkData, rec.DeployChunkData) {
 			t.Errorf("DeployChunkData = %q, want %q", got[0].DeployChunkData, rec.DeployChunkData)
 		}
-		rebuilt, err := EncodeBundle(got)
+		rebuilt, err := EncodeBundle(got, Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("re-EncodeBundle: %v", err)
 		}
@@ -188,7 +188,7 @@ func TestBundleKind3DeployChunkData(t *testing.T) {
 			ExecutionResult:  []byte("result-0"),
 			DeployChunkData:  []byte("chunk-bytes"),
 		}
-		if _, err := EncodeBundle([]BundleInputRecord{rec}); !errors.Is(err, ErrInvalidKind) {
+		if _, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig); !errors.Is(err, ErrInvalidKind) {
 			t.Fatalf("got %v, want ErrInvalidKind", err)
 		}
 	})
@@ -199,11 +199,11 @@ func TestBundleKind3DeployChunkData(t *testing.T) {
 			InputData:        []byte{},
 			ExecutionResult:  []byte("result-0"),
 		}
-		b, err := EncodeBundle([]BundleInputRecord{rec})
+		b, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("EncodeBundle: %v", err)
 		}
-		if _, err := DecodeBundle(b); err != nil {
+		if _, err := DecodeBundle(b, Phase1RuntimeConfig); err != nil {
 			t.Fatalf("DecodeBundle: %v", err)
 		}
 	})
@@ -214,18 +214,18 @@ func TestBundleKind3DeployChunkData(t *testing.T) {
 			InputData:        []byte{4, 0xAA, 0xBB},
 			ExecutionResult:  []byte("result-0"),
 		}
-		b, err := EncodeBundle([]BundleInputRecord{rec})
+		b, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("EncodeBundle: %v", err)
 		}
-		got, err := DecodeBundle(b)
+		got, err := DecodeBundle(b, Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("DecodeBundle: %v", err)
 		}
 		if len(got) != 1 || got[0].DeployChunkData != nil {
 			t.Fatalf("got %+v, want a single record with nil DeployChunkData", got)
 		}
-		rebuilt, err := EncodeBundle(got)
+		rebuilt, err := EncodeBundle(got, Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("re-EncodeBundle: %v", err)
 		}
@@ -247,11 +247,11 @@ func TestBundleWitnessValuePresentEmptyAndAbsent(t *testing.T) {
 		Witnesses:        []WitnessEntry{present},
 		ExecutionResult:  []byte("result-0"),
 	}
-	b, err := EncodeBundle([]BundleInputRecord{rec})
+	b, err := EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("EncodeBundle: %v", err)
 	}
-	got, err := DecodeBundle(b)
+	got, err := DecodeBundle(b, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -266,15 +266,45 @@ func TestBundleWitnessValuePresentEmptyAndAbsent(t *testing.T) {
 		Witnesses:        []WitnessEntry{absent},
 		ExecutionResult:  []byte("result-0"),
 	}
-	b, err = EncodeBundle([]BundleInputRecord{rec})
+	b, err = EncodeBundle([]BundleInputRecord{rec}, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("EncodeBundle: %v", err)
 	}
-	got, err = DecodeBundle(b)
+	got, err = DecodeBundle(b, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
 	if got[0].Witnesses[0].Value != nil {
 		t.Fatalf("absent: got %+v, want nil", got[0].Witnesses[0].Value)
+	}
+}
+
+func TestDecodeBundleBoundedFields(t *testing.T) {
+	cfg := Phase1RuntimeConfig
+	rec := BundleInputRecord{GlobalInputIndex: 1, InputData: make([]byte, 40), ExecutionResult: make([]byte, 50)}
+	b, err := EncodeBundle([]BundleInputRecord{rec}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeBundleBounded(b, cfg, 40, 50); err != nil {
+		t.Fatalf("fields at their bounds: %v", err)
+	}
+	if _, err := DecodeBundleBounded(b, cfg, 39, 50); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("inputData one over its bound = %v, want ErrLimitExceeded", err)
+	}
+	if _, err := DecodeBundleBounded(b, cfg, 40, 49); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("executionResult one over its bound = %v, want ErrLimitExceeded", err)
+	}
+
+	// A length prefix far above the bound is rejected as over the bound,
+	// not as running past the buffer, so nothing that size is allocated.
+	hostile := make([]byte, 8, 12)
+	hostile[7] = 1
+	hostile = append(hostile, 0x40, 0, 0, 0)
+	if _, err := DecodeBundleBounded(hostile, cfg, 100, 100); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("inputData length 2^30 = %v, want ErrLimitExceeded", err)
+	}
+	if _, err := DecodeBundle(hostile, cfg); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("unbounded DecodeBundle = %v, want ErrOverflow", err)
 	}
 }

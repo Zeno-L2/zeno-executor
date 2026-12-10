@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -205,8 +206,8 @@ func LoadConfig(path string) (Config, error) {
 // be set.
 func checkSimulation(cfg Config) error {
 	sim := cfg.Simulation
-	if sim.MaxGas > constants.MaxInputGas {
-		return fmt.Errorf("%w: simulation.maxGas %d is outside [1, %d]", ErrConfig, sim.MaxGas, constants.MaxInputGas)
+	if sim.MaxGas != 0 && !constants.IsInputGasInBounds(sim.MaxGas) {
+		return fmt.Errorf("%w: simulation.maxGas %d is outside [1, %d]", ErrConfig, sim.MaxGas, uint64(math.MaxInt64-1))
 	}
 	if sim.TimeoutMs > maxSimTimeoutMs {
 		return fmt.Errorf("%w: simulation.timeoutMs %d is outside [1, %d]", ErrConfig, sim.TimeoutMs, maxSimTimeoutMs)

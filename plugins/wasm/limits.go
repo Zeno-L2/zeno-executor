@@ -7,18 +7,10 @@ import "github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/module"
 // own bounds, enforced by the validator, the instrumentation ceiling,
 // and the effects pipeline.
 const (
-	// MaxExecutionResult bounds the final assembled ExecutionResult.
-	MaxExecutionResult = 32 << 10
 	// MaxResultBlob bounds the ContractEffects blob a contract returns, checked before the
 	// blob is decoded. It keeps the decode, and the per-entry SMT key derivation that follows
 	// it, proportional to a consensus constant rather than to the contract's declared memory.
 	MaxResultBlob = 64 << 10
-	// MaxInputGas is the ceiling on a CallL2 or Deposit plasma_limit, and so on the gas budget
-	// one input can authorize. Settlement rejects a larger plasma_limit at send validation, so
-	// a budget above this is one no admitted input carries. At the reference-hardware gas
-	// prices one input of this size runs about 0.7 s and a worst-case batch about 43 s, inside
-	// the 60 s batch budget.
-	MaxInputGas = 100_000_000
 	// MaxCodeSize bounds a pre-instrumentation assembled module.
 	MaxCodeSize = 256 << 10
 	// MaxChunkCount bounds a chunked deployment's declared chunk_count.

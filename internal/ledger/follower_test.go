@@ -282,7 +282,7 @@ func TestNextDeterminismAndOrdering(t *testing.T) {
 	}
 
 	run := func() []Input {
-		f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: build(), Assignments: &fakeAssignments{fn: assign}})
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: build(), Assignments: &fakeAssignments{fn: assign}})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -343,7 +343,7 @@ func TestNextPerDomainJumps(t *testing.T) {
 	moms := chain(1, 1, func(h uint64) []*nom.AccountBlock { return blocks })
 	source := &fakeSource{frontier: 2, moms: moms}
 
-	f, err := New(Config{DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source, base: 5}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source, base: 5}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -378,7 +378,7 @@ func TestNextConfirmationFrontier(t *testing.T) {
 	t.Run("well-behaved source", func(t *testing.T) {
 		moms := chain(1, 10, oneBlock)
 		source := &fakeSource{frontier: 10, moms: moms}
-		f, err := New(Config{DomainID: 1, ConfirmationDepth: 3, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 3, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -396,7 +396,7 @@ func TestNextConfirmationFrontier(t *testing.T) {
 	t.Run("source folds unconfirmed momentum into window", func(t *testing.T) {
 		moms := chain(1, 10, oneBlock)
 		source := &fakeSource{frontier: 10, moms: moms, perCallCap: 8}
-		f, err := New(Config{DomainID: 1, ConfirmationDepth: 3, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 3, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -438,7 +438,7 @@ func TestNextRejectedBlockAndReorg(t *testing.T) {
 		return !(b.Address == testAddr(1) && b.Height == 1)
 	}}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -475,7 +475,7 @@ func TestNextSparseDomains(t *testing.T) {
 	moms := chain(1, 3, blocksFor)
 	source := &fakeSource{frontier: 4, moms: moms}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -498,7 +498,7 @@ func TestNextDrainThenError(t *testing.T) {
 	}
 	source := &fakeSource{frontier: 3, moms: moms}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -550,7 +550,7 @@ func TestNextShortRead(t *testing.T) {
 	moms := chain(1, 5, oneBlock)
 	source := &fakeSource{frontier: 6, moms: moms, perCallCap: 2}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -594,7 +594,7 @@ func TestNextValidationErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			source := &fakeSource{frontier: 5, moms: tc.moms}
-			f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+			f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -612,7 +612,7 @@ func TestNextEmptyMomentum(t *testing.T) {
 	}
 	source := &fakeSource{frontier: 3, moms: moms}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -626,7 +626,7 @@ func TestNextEmptyMomentum(t *testing.T) {
 }
 
 func TestNewValidation(t *testing.T) {
-	valid := Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: &fakeSource{}, Assignments: &fakeAssignments{}}
+	valid := Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: &fakeSource{}, Assignments: &fakeAssignments{}}
 
 	cases := []struct {
 		name string
@@ -654,7 +654,7 @@ func TestNextShrinkingFrontier(t *testing.T) {
 	moms := chain(1, 5, oneBlock)
 	source := &fakeSource{frontier: 6, moms: moms}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -696,7 +696,7 @@ func TestNextAssignmentFaultLatches(t *testing.T) {
 		}, nil
 	}}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -725,7 +725,7 @@ func TestNextTransientReadError(t *testing.T) {
 		moms := chain(1, 3, oneBlock)
 		source := &fakeSource{frontier: 4, moms: moms, readErr: sentinel}
 
-		f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -749,7 +749,7 @@ func TestNextTransientReadError(t *testing.T) {
 		moms := chain(1, 3, oneBlock)
 		source := &fakeSource{frontier: 4, moms: moms, frontierErr: sentinel}
 
-		f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -773,7 +773,7 @@ func TestNextConfirmationDepthUnderflowGuard(t *testing.T) {
 	moms := chain(1, 3, oneBlock)
 	source := &fakeSource{frontier: 2, moms: moms}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 5, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 5, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -786,7 +786,7 @@ func TestNextConfirmationDepthUnderflowGuard(t *testing.T) {
 
 func TestNextEmptyRefillDoesNotHang(t *testing.T) {
 	source := &fakeSource{frontier: 10, moms: nil}
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -820,7 +820,7 @@ func TestNextDuplicateAccountBlockHeader(t *testing.T) {
 	moms := []*nom.DetailedMomentum{newMomentum(1, types.Hash{}, []*nom.AccountBlock{dup1, other, dup2})}
 	source := &fakeSource{frontier: 2, moms: moms}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -851,7 +851,7 @@ func TestNextContentAccountBlockMismatch(t *testing.T) {
 	}
 	source := &fakeSource{frontier: 2, moms: []*nom.DetailedMomentum{dm}}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -873,7 +873,7 @@ func TestNextNilContentEntry(t *testing.T) {
 	dm.Momentum.Content = append(dm.Momentum.Content, nil)
 	source := &fakeSource{frontier: 2, moms: []*nom.DetailedMomentum{dm}}
 
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -904,7 +904,7 @@ func TestCheckpointBoundaryAndResume(t *testing.T) {
 	// The frontier confirms momentum 1 only, so the follower's buffer holds exactly its inputs.
 	source := &fakeSource{frontier: 2, moms: moms}
 
-	f, err := New(Config{DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -941,7 +941,8 @@ func TestCheckpointBoundaryAndResume(t *testing.T) {
 
 	resumedSource := &fakeSource{frontier: 10, moms: moms}
 	resumed, err := New(Config{
-		DomainID: 0, ConfirmationDepth: 1, StartHeight: cp.Height + 1, StartOrdinal: cp.NextOrdinal,
+		RuntimeConfig: codec.Phase1RuntimeConfig,
+		DomainID:      0, ConfirmationDepth: 1, StartHeight: cp.Height + 1, StartOrdinal: cp.NextOrdinal,
 		Source: resumedSource, Assignments: &fakeAssignments{src: resumedSource},
 	})
 	if err != nil {
@@ -970,7 +971,7 @@ func TestRecentMomentaWindow(t *testing.T) {
 		return nil
 	})
 	source := &fakeSource{frontier: 13, moms: moms}
-	f, err := New(Config{DomainID: 0, ConfirmationDepth: 3, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 0, ConfirmationDepth: 3, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1027,14 +1028,14 @@ func TestErrSourceRead(t *testing.T) {
 
 	t.Run("frontier read failure", func(t *testing.T) {
 		source := &fakeSource{frontier: 10, moms: moms, frontierErr: errors.New("boom")}
-		f, _ := New(Config{DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+		f, _ := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 		if _, _, err := f.Next(); !errors.Is(err, ErrSourceRead) {
 			t.Fatalf("frontier failure: err = %v, want ErrSourceRead", err)
 		}
 	})
 	t.Run("momenta read failure", func(t *testing.T) {
 		source := &fakeSource{frontier: 10, moms: moms, readErr: errors.New("boom")}
-		f, _ := New(Config{DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+		f, _ := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 		if _, _, err := f.Next(); !errors.Is(err, ErrSourceRead) {
 			t.Fatalf("momenta failure: err = %v, want ErrSourceRead", err)
 		}
@@ -1048,7 +1049,7 @@ func TestErrSourceRead(t *testing.T) {
 		assignments := &fakeAssignments{fn: func(height uint64, _ types.Hash, next uint64) ([]AssignmentEntry, error) {
 			return []AssignmentEntry{{Ordinal: next, SourceAccountBlockHash: testHash(0x77), SendMomentumHeight: height}}, nil
 		}}
-		f, _ := New(Config{DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+		f, _ := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
 		_, _, err := f.Next()
 		if err == nil || errors.Is(err, ErrSourceRead) {
 			t.Fatalf("latched failure: err = %v, want a non-ErrSourceRead error", err)
@@ -1056,7 +1057,7 @@ func TestErrSourceRead(t *testing.T) {
 	})
 	t.Run("assignment read failure", func(t *testing.T) {
 		source := &fakeSource{frontier: 10, moms: moms}
-		f, _ := New(Config{DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source,
+		f, _ := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source,
 			Assignments: &fakeAssignments{src: source, err: errors.New("down")}})
 		if _, _, err := f.Next(); !errors.Is(err, ErrSourceRead) || errors.Is(err, ErrAssignmentFault) {
 			t.Fatalf("assignment failure: err = %v, want ErrSourceRead and not ErrAssignmentFault", err)
@@ -1067,7 +1068,7 @@ func TestErrSourceRead(t *testing.T) {
 	})
 	t.Run("reorg is not a source read error", func(t *testing.T) {
 		source := &fakeSource{frontier: 2, moms: moms}
-		f, _ := New(Config{DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+		f, _ := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 0, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 		drain(t, f)
 		source.frontier = 3
 		source.moms = chain(1, 3, func(h uint64) []*nom.AccountBlock { return nil })
@@ -1095,6 +1096,7 @@ func twoBlocksPerMomentum(h uint64) []*nom.AccountBlock {
 func newBoundedFollower(t *testing.T, source *fakeSource, bound int, depth uint64) *Follower {
 	t.Helper()
 	f, err := New(Config{
+		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          1,
 		ConfirmationDepth: depth,
 		StartHeight:       1,
@@ -1374,7 +1376,7 @@ func TestAssignmentAcceptedAndRejected(t *testing.T) {
 			{Ordinal: 1, GlobalInputIndex: 14, SourceAccountBlockHash: testHash(3), SendMomentumHeight: 2},
 		}, nil
 	}}
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1385,7 +1387,7 @@ func TestAssignmentAcceptedAndRejected(t *testing.T) {
 		idx  uint64
 		hash types.Hash
 	}{{11, testHash(1)}, {14, testHash(3)}} {
-		in, err := DecodeAssignedInput(1, moms[1], e.idx, e.hash)
+		in, err := DecodeAssignedInput(1, moms[1], e.idx, e.hash, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("DecodeAssignedInput: %v", err)
 		}
@@ -1414,7 +1416,7 @@ func TestAssignmentOnlyForSettlementMomenta(t *testing.T) {
 	})
 	source := &fakeSource{frontier: 6, moms: moms}
 	assignments := &fakeAssignments{src: source}
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1449,7 +1451,7 @@ func TestAssignmentSendsAcrossHeights(t *testing.T) {
 			{Ordinal: 3, GlobalInputIndex: 9, SourceAccountBlockHash: testHash(0x0D), SendMomentumHeight: 5},
 		}, nil
 	}}
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 4, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 4, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1489,7 +1491,7 @@ func TestAssignmentFetchedHashMustMatchFollowed(t *testing.T) {
 		}
 		return []AssignmentEntry{{Ordinal: next, GlobalInputIndex: 1, SourceAccountBlockHash: testHash(0x0B), SendMomentumHeight: 1}}, nil
 	}}
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 3, StartHeight: 1, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 3, StartHeight: 1, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1584,7 +1586,7 @@ func TestAssignmentFaults(t *testing.T) {
 			if start == 0 {
 				start = 1
 			}
-			f, err := New(Config{DomainID: 1, ConfirmationDepth: 8, StartHeight: start, Source: source, Assignments: assignments})
+			f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 8, StartHeight: start, Source: source, Assignments: assignments})
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -1658,7 +1660,7 @@ func TestAssignmentReadFailures(t *testing.T) {
 				}
 				return entries(2), nil
 			}}
-			f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 5, Source: source, Assignments: assignments})
+			f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 5, Source: source, Assignments: assignments})
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -1701,7 +1703,7 @@ func TestAssignmentReadFailureWithBufferedInputs(t *testing.T) {
 		}
 		return []AssignmentEntry{{Ordinal: next, GlobalInputIndex: height - 1, SourceAccountBlockHash: testHash(byte(height)), SendMomentumHeight: height}}, nil
 	}}
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1742,7 +1744,7 @@ func TestAssignmentFirstOrdinalMismatch(t *testing.T) {
 					{Ordinal: tc.first + 1, GlobalInputIndex: 1, SourceAccountBlockHash: testHash(2), SendMomentumHeight: 1},
 				}, nil
 			}}
-			f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, StartOrdinal: 5, Source: source, Assignments: assignments})
+			f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, StartOrdinal: 5, Source: source, Assignments: assignments})
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -1817,7 +1819,7 @@ func capChain() (*fakeSource, *fakeAssignments) {
 func TestCapsBoundToConfirmingMomentum(t *testing.T) {
 	source, assignments := capChain()
 	caps := &fakeCaps{}
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments, Caps: caps})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments, Caps: caps})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1853,7 +1855,7 @@ func TestCapsBoundToConfirmingMomentum(t *testing.T) {
 
 func TestCapsNilSource(t *testing.T) {
 	source, assignments := capChain()
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1947,7 +1949,7 @@ func checkEmitted(t *testing.T, got []Input, wantSenders []byte, wantHeights []u
 
 func TestWalkOlderThanWindow(t *testing.T) {
 	source, assignments := walkChain(8)
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1972,7 +1974,7 @@ func TestWalkOlderThanWindow(t *testing.T) {
 
 func TestWalkAllocatesOnce(t *testing.T) {
 	source, assignments := walkChain(8)
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1993,7 +1995,7 @@ func TestWalkAllocatesOnce(t *testing.T) {
 
 func TestWalkBrokenLink(t *testing.T) {
 	source, assignments := walkChain(8)
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -2033,7 +2035,7 @@ func TestWalkTopMismatch(t *testing.T) {
 		}
 		return []AssignmentEntry{{Ordinal: next, GlobalInputIndex: 1, SourceAccountBlockHash: testHash(0x0A), SendMomentumHeight: 1}}, nil
 	}}
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 3, MaxBufferedInputs: 1, Source: source, Assignments: assignments})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 3, MaxBufferedInputs: 1, Source: source, Assignments: assignments})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -2071,7 +2073,7 @@ func TestWalkAcrossCalls(t *testing.T) {
 	t.Run("short reads", func(t *testing.T) {
 		source, assignments := walkChain(8)
 		source.perCallCap = 2
-		f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -2085,7 +2087,7 @@ func TestWalkAcrossCalls(t *testing.T) {
 		source, assignments := walkChain(8)
 		source.perCallCap = 2
 		source.moms[3].Momentum.PreviousHash = testHash(0xEE)
-		f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -2096,7 +2098,7 @@ func TestWalkAcrossCalls(t *testing.T) {
 
 	t.Run("range longer than rpcMaxCountSize", func(t *testing.T) {
 		source, assignments := walkChain(1100)
-		f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1099, Source: source, Assignments: assignments})
+		f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1099, Source: source, Assignments: assignments})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -2142,7 +2144,7 @@ func TestWalkServesWholeRead(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			source, assignments := readChain(tc.first, tc.firstH, tc.second, tc.secondH)
-			f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, MaxBufferedInputs: tc.maxBuffered, Source: source, Assignments: assignments})
+			f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, MaxBufferedInputs: tc.maxBuffered, Source: source, Assignments: assignments})
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -2159,7 +2161,7 @@ func TestWalkServesWholeRead(t *testing.T) {
 
 func TestSendMomentumNoLinkedHash(t *testing.T) {
 	source := &fakeSource{}
-	f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
+	f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 1, Source: source, Assignments: &fakeAssignments{src: source}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -2213,7 +2215,7 @@ func TestWalkEdgeChecks(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			source, assignments := tc.build()
-			f, err := New(Config{DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
+			f, err := New(Config{RuntimeConfig: codec.Phase1RuntimeConfig, DomainID: 1, ConfirmationDepth: 1, StartHeight: 7, Source: source, Assignments: assignments})
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}

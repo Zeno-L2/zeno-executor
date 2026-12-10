@@ -178,6 +178,34 @@ func TestPolicyNextInconsistentHalts(t *testing.T) {
 	}
 }
 
+// TestPolicyNextRefusedIsConfigError: a refused domain is CONFIG_ERROR
+// whatever else the end carries, and leaves Failures unchanged.
+func TestPolicyNextRefusedIsConfigError(t *testing.T) {
+	p := Policy{}
+	for _, failures := range []int{0, p.WithDefaults().CrashLoopLimit - 1} {
+		end := RunEnd{Refused: true, Exit: workerproc.Exit{Code: 1}, Progressed: true, Ran: time.Hour}
+		action, wait, next := p.Next(Backoff{Failures: failures, Delay: time.Second}, end)
+		if action != ActionConfigError || wait != 0 || next.Failures != failures {
+			t.Fatalf("failures=%d: action=%v wait=%v next=%+v, want ActionConfigError/0 with Failures unchanged", failures, action, wait, next)
+		}
+	}
+}
+
+// TestPolicyNextUnavailableRestarts: an unavailable domain record
+// restarts like exit 75, with the clamped delay and the doubled next
+// delay, and never counts toward the crash loop.
+func TestPolicyNextUnavailableRestarts(t *testing.T) {
+	p := Policy{}
+	d := p.WithDefaults()
+	for _, failures := range []int{0, d.CrashLoopLimit - 1} {
+		end := RunEnd{Unavailable: true}
+		action, wait, next := p.Next(Backoff{Failures: failures}, end)
+		if action != ActionRestart || wait != d.BackoffMin || next.Failures != failures || next.Delay != 2*d.BackoffMin {
+			t.Fatalf("failures=%d: action=%v wait=%v next=%+v, want ActionRestart/%v with Failures unchanged and Delay %v", failures, action, wait, next, d.BackoffMin, 2*d.BackoffMin)
+		}
+	}
+}
+
 // TestPolicyNextExit75NeverCounts sends 100 consecutive exit-75 ends from each of two starting
 // failure counts. Every one restarts, the wait grows and caps, and Failures never changes:
 // exit 75 (ipc.ExitTempFail) is never a counted failure.

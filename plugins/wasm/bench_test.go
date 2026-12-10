@@ -51,7 +51,7 @@ func benchFrame(b *testing.B) []byte {
 // newBenchEngine returns an Engine closed in b.Cleanup.
 func newBenchEngine(b *testing.B) *engine.Engine {
 	b.Helper()
-	eng, err := engine.New()
+	eng, err := engine.New(codec.MaxReturnData)
 	if err != nil {
 		b.Fatalf("engine.New: %v", err)
 	}
@@ -249,7 +249,7 @@ func BenchmarkResultBlobAtBound(b *testing.B) {
 	frame := benchFrame(b)
 	l := (1 << 16) - len(frame)
 
-	base, err := (codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: 42, ClaimedDeposit: u256(1)}).Encode()
+	base, err := (codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: 42, ClaimedDeposit: u256(1)}).Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		b.Fatalf("Encode: %v", err)
 	}
@@ -277,7 +277,7 @@ func BenchmarkResultBlobAtBound(b *testing.B) {
 		StateDiff:        entries,
 		ReturnData:       make([]byte, rem),
 		ClaimedDeposit:   u256(1),
-	}).Encode()
+	}).Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		b.Fatalf("Encode: %v", err)
 	}
@@ -302,7 +302,7 @@ func BenchmarkResultBlobAtBound(b *testing.B) {
 		b.Fatalf("warm-up Run: ResultBlob differs from the encoded blob")
 	}
 
-	s := settlement{ContractID: repeatedHash(0x33), CodeHash: m.hash, GlobalInputIndex: 42, GasBudget: callPlasmaLimit}
+	s := settlement{ContractID: repeatedHash(0x33), CodeHash: m.hash, GlobalInputIndex: 42, GasBudget: callPlasmaLimit, RuntimeConfig: codec.Phase1RuntimeConfig}
 	warmEff, err := s.settle(out)
 	if err != nil {
 		b.Fatalf("warm-up settle: %v", err)
@@ -336,7 +336,7 @@ func BenchmarkResultBlobAtTrueBound(b *testing.B) {
 	frame := benchFrame(b)
 	l := MaxResultBlob
 
-	base, err := (codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: 42, ClaimedDeposit: u256(1)}).Encode()
+	base, err := (codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: 42, ClaimedDeposit: u256(1)}).Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		b.Fatalf("Encode: %v", err)
 	}
@@ -364,7 +364,7 @@ func BenchmarkResultBlobAtTrueBound(b *testing.B) {
 		StateDiff:        entries,
 		ReturnData:       make([]byte, rem),
 		ClaimedDeposit:   u256(1),
-	}).Encode()
+	}).Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		b.Fatalf("Encode: %v", err)
 	}
@@ -390,7 +390,7 @@ func BenchmarkResultBlobAtTrueBound(b *testing.B) {
 		b.Fatalf("warm-up Run: ResultBlob differs from the encoded blob")
 	}
 
-	s := settlement{ContractID: repeatedHash(0x33), CodeHash: m.hash, GlobalInputIndex: 42, GasBudget: callPlasmaLimit}
+	s := settlement{ContractID: repeatedHash(0x33), CodeHash: m.hash, GlobalInputIndex: 42, GasBudget: callPlasmaLimit, RuntimeConfig: codec.Phase1RuntimeConfig}
 	warmEff, err := s.settle(out)
 	if err != nil {
 		b.Fatalf("warm-up settle: %v", err)
@@ -599,7 +599,7 @@ func BenchmarkInstantiateAtCaps(b *testing.B) {
 // MaxInstrumentedCodeSize module already resident in the engine's compiled-module cache, i.e.
 // the reload path a warm page cache serves.
 func BenchmarkCodeStoreReloadAtBound(b *testing.B) {
-	p, err := New(Config{NetworkName: "testnet", CodeStorePath: b.TempDir()})
+	p, err := New(Config{NetworkName: "testnet", CodeStorePath: b.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		b.Fatalf("New: %v", err)
 	}
@@ -720,7 +720,7 @@ func BenchmarkLocalsZeroing(b *testing.B) {
 	for _, c := range children {
 		m := instrumentFor(b, countedLoopModule(c.calls, c.iters, c.types, c.callees))
 
-		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, MaxInputGas)
+		out, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, codec.Phase1RuntimeConfig.MaxInputGas)
 		if err != nil {
 			b.Fatalf("%s: warm-up Run: %v", c.name, err)
 		}
@@ -732,7 +732,7 @@ func BenchmarkLocalsZeroing(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, MaxInputGas); err != nil {
+				if _, err := eng.Run(engine.HostContext{State: &mapState{}}, m.hash, m.inst, frame, codec.Phase1RuntimeConfig.MaxInputGas); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -783,7 +783,7 @@ func BenchmarkLocalsLoopAtBudget(b *testing.B) {
 	}{
 		{"budget-100k", 100_000},
 		{"plasmaLimit", callPlasmaLimit},
-		{"MaxInputGas", MaxInputGas},
+		{"MaxInputGas", codec.Phase1RuntimeConfig.MaxInputGas},
 	} {
 		b.Run(c.name, func(b *testing.B) {
 			b.ResetTimer()
@@ -867,7 +867,7 @@ func BenchmarkControlTransferLoopAtBudget(b *testing.B) {
 			budget uint64
 		}{
 			{"plasmaLimit", callPlasmaLimit},
-			{"MaxInputGas", MaxInputGas},
+			{"MaxInputGas", codec.Phase1RuntimeConfig.MaxInputGas},
 		} {
 			b.Run(s.name+"/"+c.name, func(b *testing.B) {
 				b.ResetTimer()

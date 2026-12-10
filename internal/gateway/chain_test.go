@@ -393,8 +393,6 @@ func TestChainTamper(t *testing.T) {
 		{"5 post-state root", "check 3", entry(func(be *definition.BatchEntry) { be.PostStateRoot = wrong })},
 		{"6 first input seq", "firstInputSeq", entry(func(be *definition.BatchEntry) { be.FirstInputSeq = 5 })},
 		{"7 last input seq", "lastInputSeq", entry(func(be *definition.BatchEntry) { be.LastInputSeq = 5 })},
-		{"8 input root", "inputRoot", entry(func(be *definition.BatchEntry) { be.InputRoot = wrong })},
-		{"9 event root", "is not the bundle's event root", entry(func(be *definition.BatchEntry) { be.EventRoot = wrong })},
 		{"10 outbox root", "is not the bundle's outbox root", entry(func(be *definition.BatchEntry) { be.OutboxRoot = wrong })},
 		{"11 outbox count", "outboxCount", sidecarEdit(func(r []codec.Receipt) { r[0].OutboxCount = 0 })},
 		{"14 event count", "eventCount", sidecarEdit(func(r []codec.Receipt) { r[0].EventCount++ })},
@@ -434,9 +432,9 @@ func TestChainTamper(t *testing.T) {
 		requireTags(t, doPoll(t, r), 4, 1, -1, StatusOK)
 
 		s.accept(cs[2], 100)
-		s.edit(2, func(be *definition.BatchEntry) { be.InputRoot = wrong })
+		s.edit(2, func(be *definition.BatchEntry) { be.OutboxRoot = wrong })
 		doPoll(t, r)
-		requireFrozenAt1(t, r, cs, "inputRoot")
+		requireFrozenAt1(t, r, cs, "is not the bundle's outbox root")
 		if r.log.count("retracted") == 0 {
 			t.Fatalf("no retraction logged:\n%s", r.log.dump())
 		}
@@ -945,32 +943,32 @@ func TestCheckBatchHeldCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, err := codec.DecodeBundle(bundle)
+	records, err := codec.DecodeBundle(bundle, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var want int64
 	for _, rec := range records {
-		er, err := codec.DecodeExecutionResult(rec.ExecutionResult)
+		er, err := codec.DecodeExecutionResult(rec.ExecutionResult, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
 		want += int64(len(rec.InputData) + len(rec.ExecutionResult) + len(er.StateDiff)*heldEntryCost)
 	}
 
-	ck, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, math.MaxInt64)
+	ck, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, math.MaxInt64, codec.Phase1RuntimeConfig)
 	if err != nil || ck.held != want {
 		t.Fatalf("held = %d, %v; want %d", ck.held, err, want)
 	}
-	if _, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, want); err != nil {
+	if _, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, want, codec.Phase1RuntimeConfig); err != nil {
 		t.Fatalf("limit equal to the cost: %v", err)
 	}
-	if _, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, want-1); !errors.Is(err, errOverBudget) {
+	if _, err := checkBatch(base, commitmentExpect(cs[2]), bundle, sidecar, want-1, codec.Phase1RuntimeConfig); !errors.Is(err, errOverBudget) {
 		t.Fatalf("limit below the cost: %v, want errOverBudget", err)
 	}
 	flipped := bytes.Clone(bundle)
 	flipped[len(flipped)-1] ^= 0xFF
-	_, err = checkBatch(base, commitmentExpect(cs[2]), flipped, sidecar, 0)
+	_, err = checkBatch(base, commitmentExpect(cs[2]), flipped, sidecar, 0, codec.Phase1RuntimeConfig)
 	if err == nil || errors.Is(err, errOverBudget) || !strings.Contains(err.Error(), "check 1") {
 		t.Fatalf("tampered bundle at limit 0: %v, want the check 1 failure", err)
 	}
@@ -1099,7 +1097,7 @@ func TestChainCachesDomainRecord(t *testing.T) {
 	setRecord := func(s *fakeSettlement, h types.Hash) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.record = &definition.DomainRecord{StfSpecHash: h}
+		s.record = &definition.DomainRecord{StfSpecHash: h, RuntimeConfig: codec.Phase1RuntimeConfig.Encode()}
 	}
 
 	t.Run("refresh interval", func(t *testing.T) {
@@ -1191,4 +1189,96 @@ func TestFailPendingRereadsTheRecord(t *testing.T) {
 	if h.Status != StatusInconsistent || h.InconsistentAt == nil || *h.InconsistentAt != 1 {
 		t.Fatalf("head = %s at %v, want INCONSISTENT at 1\n%s", h.Status, h.InconsistentAt, r.log.dump())
 	}
+}
+
+func TestChainPinsRuntimeConfig(t *testing.T) {
+	dir, cs := buildA(t)
+	changed := codec.Phase1RuntimeConfig
+	changed.MaxCallPayload--
+	setup := func(t *testing.T, pinned bool) (*rig, *fakeSettlement, *clock, *Server) {
+		s := newFakeSettlement()
+		s.height = 10
+		s.accept(cs[0], 20)
+		r := newIndexedChain(t, dir, s)
+		clk := &clock{t: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+		r.c.now = clk.now
+		if !pinned {
+			r.c.pinned = nil
+		}
+		srv, _, _ := newTestServer(t, nil, r.c)
+		return r, s, clk, srv
+	}
+	requireNoRecord := func(t *testing.T, srv *Server) {
+		t.Helper()
+		e := rpcErr(t, srv, "zeno_getEvents", `[{"domainId":1}]`)
+		if e.Code != codeNotAvailable || !strings.Contains(e.Message, "holds no usable domain record") {
+			t.Fatalf("zeno_getEvents error = %d %q, want -32002 holds no usable domain record", e.Code, e.Message)
+		}
+	}
+
+	t.Run("pins on the first record read", func(t *testing.T) {
+		r, s, _, srv := setup(t, false)
+		s.record = nil
+		requireTags(t, doPoll(t, r), -1, -1, -1, StatusSyncing)
+		if r.log.count("accepted") != 0 || r.c.latestNext() != 0 {
+			t.Fatalf("a batch was checked while unpinned:\n%s", r.log.dump())
+		}
+		requireNoRecord(t, srv)
+		s.mu.Lock()
+		s.record = &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: codec.Phase1RuntimeConfig.Encode()}
+		s.mu.Unlock()
+		doPoll(t, r)
+		if cfg, ok := r.c.runtimeConfig(); !ok || cfg != codec.Phase1RuntimeConfig {
+			t.Fatalf("runtimeConfig = %+v, %v, want the Phase 1 config", cfg, ok)
+		}
+		if r.c.latestNext() != 1 {
+			t.Fatalf("latestNext = %d, want the accepted batch", r.c.latestNext())
+		}
+	})
+
+	t.Run("a changed record ends the advance", func(t *testing.T) {
+		r, s, clk, _ := setup(t, true)
+		requireTags(t, doPoll(t, r), 4, 0, -1, StatusOK)
+		before := r.c.domainRecord()
+		s.mu.Lock()
+		s.record = &definition.DomainRecord{StfSpecHash: types.Hash{0xA9}, RuntimeConfig: changed.Encode()}
+		s.mu.Unlock()
+		clk.t = clk.t.Add(recordInterval)
+		doPoll(t, r)
+		if r.c.Head().Status != StatusInconsistent || r.log.count("across a runtimeConfig change") != 1 {
+			t.Fatalf("status %s, want INCONSISTENT across a runtimeConfig change:\n%s", r.c.Head().Status, r.log.dump())
+		}
+		if r.c.domainRecord() != before {
+			t.Fatal("the record cache took the changed record")
+		}
+	})
+
+	t.Run("a changed record saves no snapshot", func(t *testing.T) {
+		r, s, _, _ := setup(t, true)
+		doPoll(t, r)
+		s.mu.Lock()
+		s.record = &definition.DomainRecord{StfSpecHash: types.Hash{0xA9}, RuntimeConfig: changed.Encode()}
+		s.mu.Unlock()
+		s.height = 30
+		acceptFinal(s, cs, 4)
+		doPoll(t, r)
+		if infos, err := state.ListSnapshots(r.snaps); err != nil && !errors.Is(err, fs.ErrNotExist) || len(infos) != 0 {
+			t.Fatalf("snapshots = %v, %v, want none", infos, err)
+		}
+		if r.c.Head().Status != StatusInconsistent || r.log.count("across a runtimeConfig change") != 1 {
+			t.Fatalf("status %s, want INCONSISTENT across a runtimeConfig change:\n%s", r.c.Head().Status, r.log.dump())
+		}
+	})
+
+	t.Run("a first record that does not decode", func(t *testing.T) {
+		r, s, _, srv := setup(t, false)
+		s.mu.Lock()
+		s.record = &definition.DomainRecord{StfSpecHash: fixtureSTF, RuntimeConfig: make([]byte, 39)}
+		s.mu.Unlock()
+		doPoll(t, r)
+		if r.c.Head().Status != StatusInconsistent || r.log.count("runtimeConfig is refused") != 1 {
+			t.Fatalf("status %s, want INCONSISTENT with a refusal:\n%s", r.c.Head().Status, r.log.dump())
+		}
+		requireNoRecord(t, srv)
+	})
 }

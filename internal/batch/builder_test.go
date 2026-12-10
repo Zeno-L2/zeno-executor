@@ -33,7 +33,7 @@ func TestBuilderAbsentReadWitness(t *testing.T) {
 		t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
 	}
 
-	decoded, err := codec.DecodeBundle(got.Bundle)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestBuilderWitnessValuePresentPresentEmptyAbsent(t *testing.T) {
 		t.Fatalf("len(Receipts) = %d, want 2", len(got.Receipts))
 	}
 
-	decoded, err := codec.DecodeBundle(got.Bundle)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}

@@ -119,6 +119,7 @@ func testConfig(t *testing.T, depth uint64) Config {
 		t.Fatalf("NewBundleStore: %v", err)
 	}
 	return Config{
+		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		Layout:            l,
 		DomainID:          1,
 		ExecutorID:        "exec-1",
@@ -722,11 +723,11 @@ func TestPruneAbove(t *testing.T) {
 // returns its DAHash.
 func bundleFor(t *testing.T, cfg Config, index uint64, postRoot types.Hash) types.Hash {
 	t.Helper()
-	res, err := codec.ExecutionResult{Version: codec.ExecutionResultVersion, GlobalInputIndex: index, PostStateRoot: postRoot}.Encode()
+	res, err := codec.ExecutionResult{Version: codec.ExecutionResultVersion, GlobalInputIndex: index, PostStateRoot: postRoot}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("encode result: %v", err)
 	}
-	bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: index, ExecutionResult: res}})
+	bundle, err := codec.EncodeBundle([]codec.BundleInputRecord{{GlobalInputIndex: index, ExecutionResult: res}}, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("encode bundle: %v", err)
 	}

@@ -161,14 +161,14 @@ func admitCandidate(totals *batchTotals, rec *applied, isFirst bool) (bool, erro
 }
 
 // assembleReceipt builds one input's receipt from its applied record.
-func assembleReceipt(rec applied, batchID uint64) (codec.Receipt, error) {
-	sdHash, err := codec.StateDiffHash(toDerivedStateDiff(rec.eff.StateDiff))
+func assembleReceipt(rec applied, batchID uint64, cfg codec.RuntimeConfig) (codec.Receipt, error) {
+	sdHash, err := codec.StateDiffHash(toDerivedStateDiff(rec.eff.StateDiff), cfg)
 	if err != nil {
 		return codec.Receipt{}, fmt.Errorf("batch: state diff hash: %w", err)
 	}
 	retHash := codec.ReturnHash(rec.eff.ReturnData)
 
-	eventElems, err := encodeAll(rec.eff.Events, func(e codec.Event) ([]byte, error) { return e.Encode() })
+	eventElems, err := encodeAll(rec.eff.Events, func(e codec.Event) ([]byte, error) { return e.Encode(cfg) })
 	if err != nil {
 		return codec.Receipt{}, fmt.Errorf("batch: encode event: %w", err)
 	}
@@ -230,7 +230,7 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 	for i := range records {
 		rec := records[i]
 
-		receipt, err := assembleReceipt(rec, d.batchID)
+		receipt, err := assembleReceipt(rec, d.batchID, d.cfg.RuntimeConfig)
 		if err != nil {
 			return Batch{}, err
 		}
@@ -244,7 +244,7 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 		}
 		receiptElems[i] = encReceipt
 
-		eventElems, err := encodeAll(rec.eff.Events, func(e codec.Event) ([]byte, error) { return e.Encode() })
+		eventElems, err := encodeAll(rec.eff.Events, func(e codec.Event) ([]byte, error) { return e.Encode(d.cfg.RuntimeConfig) })
 		if err != nil {
 			return Batch{}, fmt.Errorf("batch: encode event: %w", err)
 		}
@@ -276,7 +276,7 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 		return Batch{}, err
 	}
 
-	bundle, err := codec.EncodeBundle(bundleRecords)
+	bundle, err := codec.EncodeBundle(bundleRecords, d.cfg.RuntimeConfig)
 	if err != nil {
 		return Batch{}, fmt.Errorf("batch: encode bundle: %w", err)
 	}
@@ -341,11 +341,11 @@ func (d *Driver) verifyBundleRoundTrip(daHash types.Hash, bundle []byte) error {
 	if err != nil {
 		return fmt.Errorf("batch: bundle store get: %w", err)
 	}
-	decoded, err := codec.DecodeBundle(stored)
+	decoded, err := codec.DecodeBundle(stored, d.cfg.RuntimeConfig)
 	if err != nil {
 		return fmt.Errorf("%w: decode: %v", ErrDAHashMismatch, err)
 	}
-	reencoded, err := codec.EncodeBundle(decoded)
+	reencoded, err := codec.EncodeBundle(decoded, d.cfg.RuntimeConfig)
 	if err != nil {
 		return fmt.Errorf("%w: re-encode: %v", ErrDAHashMismatch, err)
 	}

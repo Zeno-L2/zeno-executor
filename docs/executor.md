@@ -34,7 +34,7 @@ go build -o <dir>/ ./cmd/...
 
 The key is the 32-byte ed25519 seed as 64 hex characters, with no `0x` prefix; surrounding whitespace is trimmed. For a go-zenon wallet account it is `KeyPair.Private.Seed()`, not a mnemonic or a BIP-39 seed. A seed whose address is not `executorAddress` fails boot with exit status 78.
 
-No worker ever receives the key, its source kind, or its path or variable name: a worker's channel `Config` frame carries only its `domainId`, the executor address, its `stfSpecHash`, `confirmationDepth`, `networkName`, `storagePath` and `maxPendingBatches`.
+No worker ever receives the key, its source kind, or its path or variable name: a worker's channel `Config` frame carries only its `domainId`, the executor address, its `stfSpecHash`, `confirmationDepth`, `networkName`, `storagePath`, `maxPendingBatches` and the domain's runtimeConfig, which the supervisor proves at the confirmed height before each start.
 
 ## Isolation
 
@@ -42,7 +42,7 @@ On Linux running as root, each worker gets its own uid (`10000 + domainId`) and 
 
 ## Exit statuses
 
-A worker's exit status, from `internal/ipc/exit.go`, drives the supervisor's restart decision:
+A worker's exit status, from `internal/ipc/exit.go`, drives the supervisor's restart decision. Before each start the supervisor proves the domain record at the confirmed height. The last three rows are outcomes of that read; no worker starts in any of them.
 
 | Status | Meaning | Supervisor's action |
 |---|---|---|
@@ -53,6 +53,9 @@ A worker's exit status, from `internal/ipc/exit.go`, drives the supervisor's res
 | 75 (`ipc.ExitTempFail`) | source unavailable, or the domain lock is already held | Restarted with backoff; not counted toward the crash loop. |
 | 78 (`ipc.ExitConfig`) | the worker rejected its configuration | CONFIG_ERROR; never restarted. |
 | killed by a signal | a liveness timeout, a malformed frame, a withdrawal store write failure, an OOM kill, or (during shutdown) the supervisor's own SIGTERM/SIGKILL | Same bucket as 0/1/2, except during the supervisor's own shutdown, when the worker simply stops. |
+| no worker started | the start read failed, or the domain is not registered at the confirmed height | Restarted with backoff; not counted toward the crash loop. |
+| no worker started | the start read's proof does not verify | HALTED; never restarted. |
+| no worker started | the domain's runtimeConfig fails Settlement's bounds, or its max_outbox_per_execution is above 32, which this build does not serve | CONFIG_ERROR; never restarted. |
 
 A worker that reports a batch whose commitment differs from the one the supervisor already holds for that batchId, without retracting it first, is a consistency fault for that domain: it is killed and HALTED, never restarted, and its last exit reads "consistency fault". Other domains continue.
 

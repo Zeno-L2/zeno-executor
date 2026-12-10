@@ -3,6 +3,7 @@ package wasm
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/crypto"
@@ -440,37 +441,73 @@ func (f successFixture) input(kind string) Input {
 	return Input{Ctx: ctx, Args: codec.CallL2Args{TargetContract: f.contractID, PlasmaLimit: 10_000_000, DepositAsset: codec.AssetID{}, DepositAmount: depositAmount, Payload: []byte("payload")}}
 }
 
-// Settlement rejects a plasma_limit above MaxInputGas at send validation, so an admitted input
-// never carries one. Seeing one means this node's view differs from the network's, which is a
-// halt: Apply returns an error rather than a committed status.
+// Settlement rejects a plasma_limit above the domain's max_input_gas at the receive, so an
+// admitted input never carries one. Seeing one means this node's view differs from the
+// network's, which is a halt: Apply returns an error rather than a committed status. The
+// bound is the plugin's RuntimeConfig, so a lowered bound halts an input the Phase 1 bound
+// admits and a raised bound admits one it halts.
 func TestApplyPlasmaLimitAboveMaxInputGasHalts(t *testing.T) {
+	phase1 := codec.Phase1RuntimeConfig
+	lowered := phase1
+	lowered.MaxInputGas = 10_000_000 - 1
+	raised := phase1
+	raised.MaxInputGas = phase1.MaxInputGas + 1
+
+	rows := []struct {
+		name      string
+		cfg       codec.RuntimeConfig
+		plasma    uint64 // 0 keeps the fixture's plasma_limit
+		wantError bool
+	}{
+		{"above the bound", phase1, phase1.MaxInputGas + 1, true},
+		{"lowered bound", lowered, 0, true},
+		{"raised bound", raised, raised.MaxInputGas, false},
+	}
 	for _, kind := range []string{"CallL2", "Deposit"} {
-		t.Run(kind, func(t *testing.T) {
-			f := buildSuccessFixture(t)
-			p := newTestPlugin(t)
-			if err := p.store.put(entryAssembledModule, f.preCodeHash[:], f.raw); err != nil {
-				t.Fatalf("store.put assembled: %v", err)
-			}
-			if err := p.store.put(entryInstrumentedModule, f.codeHash[:], f.instrumented); err != nil {
-				t.Fatalf("store.put instrumented: %v", err)
-			}
+		for _, row := range rows {
+			t.Run(kind+"/"+row.name, func(t *testing.T) {
+				f := buildSuccessFixture(t)
+				p, err := New(Config{NetworkName: "testnet", CodeStorePath: t.TempDir(), RuntimeConfig: row.cfg})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				t.Cleanup(func() { _ = p.Close() })
+				if err := p.store.put(entryAssembledModule, f.preCodeHash[:], f.raw); err != nil {
+					t.Fatalf("store.put assembled: %v", err)
+				}
+				if err := p.store.put(entryInstrumentedModule, f.codeHash[:], f.instrumented); err != nil {
+					t.Fatalf("store.put instrumented: %v", err)
+				}
 
-			in := f.input(kind)
-			switch args := in.Args.(type) {
-			case codec.CallL2Args:
-				args.PlasmaLimit = MaxInputGas + 1
-				in.Args = args
-			case codec.DepositArgs:
-				args.PlasmaLimit = MaxInputGas + 1
-				in.Args = args
-			default:
-				t.Fatalf("unexpected args type %T", in.Args)
-			}
+				in := f.input(kind)
+				if row.plasma != 0 {
+					switch args := in.Args.(type) {
+					case codec.CallL2Args:
+						args.PlasmaLimit = row.plasma
+						in.Args = args
+					case codec.DepositArgs:
+						args.PlasmaLimit = row.plasma
+						in.Args = args
+					default:
+						t.Fatalf("unexpected args type %T", in.Args)
+					}
+				}
 
-			if _, err := p.Apply(f.state(), in); err == nil {
-				t.Fatal("Apply returned no error, want a halt")
-			}
-		})
+				eff, err := p.Apply(f.state(), in)
+				if row.wantError {
+					if err == nil || !strings.Contains(err.Error(), "max_input_gas") {
+						t.Fatalf("Apply error = %v, want a halt naming max_input_gas", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Apply: %v", err)
+				}
+				if eff.Status != codec.StatusSuccess {
+					t.Fatalf("Status = %v, want StatusSuccess", eff.Status)
+				}
+			})
+		}
 	}
 }
 
@@ -503,7 +540,7 @@ func TestApplySuccessEndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatalf("engine.Run: %v", err)
 			}
-			decodedForCharge, err := codec.DecodeContractEffects(wantOut.ResultBlob)
+			decodedForCharge, err := codec.DecodeContractEffects(wantOut.ResultBlob, codec.Phase1RuntimeConfig)
 			if err != nil {
 				t.Fatalf("DecodeContractEffects: %v", err)
 			}

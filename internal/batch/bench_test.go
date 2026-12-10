@@ -9,6 +9,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/trie"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 )
 
@@ -127,7 +128,7 @@ func BenchmarkWithdrawals(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := Withdrawals(bundle, root); err != nil {
+		if _, err := Withdrawals(bundle, root, codec.Phase1RuntimeConfig); err != nil {
 			b.Fatal(err)
 		}
 	}

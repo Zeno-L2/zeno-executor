@@ -129,14 +129,14 @@ func addressParam(raw json.RawMessage, name string) (types.Address, error) {
 	return a, nil
 }
 
-// topicsParam decodes raw as an array of at most MaxTopicsPerEvent
+// topicsParam decodes raw as an array of at most max
 // entries, each a hash or null; a nil entry matches any topic.
-func topicsParam(raw json.RawMessage) ([]*types.Hash, error) {
-	bad := &rpcError{codeInvalidParams, fmt.Sprintf("invalid params: topics must be an array of at most %d entries, each 64 hex characters or null", codec.MaxTopicsPerEvent)}
+func topicsParam(raw json.RawMessage, max int) ([]*types.Hash, error) {
+	bad := &rpcError{codeInvalidParams, fmt.Sprintf("invalid params: topics must be an array of at most %d entries, each 64 hex characters or null", max)}
 	if !startsWith(raw, '[') {
 		return nil, bad
 	}
-	elems, over, err := splitArray(raw, codec.MaxTopicsPerEvent)
+	elems, over, err := splitArray(raw, max)
 	if err != nil || over {
 		return nil, bad
 	}
@@ -493,7 +493,10 @@ func (s *Server) getInputs(params []json.RawMessage, b *budget) (any, error) {
 	default:
 		prefix = []byte(pfxInput)
 	}
+	// readerOf is nil until the record is read, and the record is stored
+	// only once the config is pinned.
 	rd := s.readerOf(l.c)
+	cfg, _ := l.c.runtimeConfig()
 	return listPage(v, b, l, r, prefix, lo, hi, inputCursor, func(suffix, value []byte) (any, error) {
 		g, err := suffixIndex(prefix, suffix, inputCursor)
 		if err != nil {
@@ -526,7 +529,7 @@ func (s *Server) getInputs(params []json.RawMessage, b *budget) (any, error) {
 			Sender:           in.Sender,
 			InputKind:        in.InputData[0],
 			Receipt:          receiptSummary{rc.Status.String(), rc.ContractID, rc.GasUsed, rc.AbortCode},
-			Input:            describe(rd, in.InputData),
+			Input:            describe(rd, cfg, in.InputData),
 		}, nil
 	})
 }
@@ -541,6 +544,10 @@ func (s *Server) getEvents(params []json.RawMessage, b *budget) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg, err := l.c.limits()
+	if err != nil {
+		return nil, err
+	}
 	var contract *types.Hash
 	if given(f.ContractID) {
 		h, err := hashParam(f.ContractID, "contractId")
@@ -551,7 +558,7 @@ func (s *Server) getEvents(params []json.RawMessage, b *budget) (any, error) {
 	}
 	var topics []*types.Hash
 	if given(f.Topics) {
-		if topics, err = topicsParam(f.Topics); err != nil {
+		if topics, err = topicsParam(f.Topics, int(cfg.MaxTopicsPerEvent)); err != nil {
 			return nil, err
 		}
 	}
@@ -585,7 +592,7 @@ func (s *Server) getEvents(params []json.RawMessage, b *budget) (any, error) {
 			}
 			b.scanBytes -= len(enc)
 		}
-		ev, err := eventOf(enc)
+		ev, err := eventOf(enc, cfg)
 		if err != nil {
 			return nil, damaged(key, err)
 		}

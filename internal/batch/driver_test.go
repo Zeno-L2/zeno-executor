@@ -150,14 +150,15 @@ func openTestStore(t *testing.T) *state.Store {
 func testConfig(t *testing.T, dom domain.Domain, inputs InputSource, bundles BundleStore) Config {
 	t.Helper()
 	return Config{
-		DomainID:     7,
-		ExecutorID:   types.Address{9},
-		Domain:       dom,
-		Store:        openTestStore(t),
-		Inputs:       inputs,
-		Bundles:      bundles,
-		Receipts:     newFakeReceiptStore(),
-		FirstBatchID: 100,
+		RuntimeConfig: codec.Phase1RuntimeConfig,
+		DomainID:      7,
+		ExecutorID:    types.Address{9},
+		Domain:        dom,
+		Store:         openTestStore(t),
+		Inputs:        inputs,
+		Bundles:       bundles,
+		Receipts:      newFakeReceiptStore(),
+		FirstBatchID:  100,
 	}
 }
 
@@ -195,7 +196,7 @@ func callPayload(t *testing.T, src, target types.Hash, asset codec.AssetID, amou
 		SourceAccountBlockHash: src,
 		Args:                   codec.CallL2Args{TargetContract: target, PlasmaLimit: 0, DepositAsset: asset, DepositAmount: amount},
 	}
-	b, err := in.Encode()
+	b, err := in.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("encode input: %v", err)
 	}
@@ -836,14 +837,14 @@ func TestDriverReceiptFields(t *testing.T) {
 			t.Fatalf("AbortCode = %d, want 7", rec.AbortCode)
 		}
 
-		decoded, err := codec.DecodeBundle(got.Bundle)
+		decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("DecodeBundle: %v", err)
 		}
 		if len(decoded) != 1 {
 			t.Fatalf("len(decoded) = %d, want 1", len(decoded))
 		}
-		er, err := codec.DecodeExecutionResult(decoded[0].ExecutionResult)
+		er, err := codec.DecodeExecutionResult(decoded[0].ExecutionResult, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("DecodeExecutionResult: %v", err)
 		}
@@ -918,7 +919,7 @@ func TestDriverReceiptFields(t *testing.T) {
 			t.Fatalf("NextBatch: ok=%v err=%v", ok, err)
 		}
 		rec := got.Receipts[0]
-		wantSD, err := codec.StateDiffHash([]codec.StateDiffEntry{{Key: diff[0].Path, Value: diff[0].Value}})
+		wantSD, err := codec.StateDiffHash([]codec.StateDiffEntry{{Key: diff[0].Path, Value: diff[0].Value}}, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("StateDiffHash: %v", err)
 		}
@@ -933,7 +934,7 @@ func TestDriverReceiptFields(t *testing.T) {
 		// diff[0].Path is written but never read (the fake's step has
 		// no reads), so its witness must still carry a pre-state proof
 		// for it.
-		decoded, err := codec.DecodeBundle(got.Bundle)
+		decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("DecodeBundle: %v", err)
 		}
@@ -1039,7 +1040,7 @@ func TestDriverUnknownKind(t *testing.T) {
 		t.Fatalf("InputRoot = %x, want %x", got.Commitment.InputRoot, wantRoot)
 	}
 
-	decoded, err := codec.DecodeBundle(got.Bundle)
+	decoded, err := codec.DecodeBundle(got.Bundle, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("DecodeBundle: %v", err)
 	}

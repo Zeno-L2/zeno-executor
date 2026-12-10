@@ -198,6 +198,7 @@ func (noAnchor) FinalizedAnchor(uint32) (recovery.Anchor, bool, error) {
 func validConfig(t *testing.T, src testSource) Config {
 	t.Helper()
 	return Config{
+		RuntimeConfig:     codec.Phase1RuntimeConfig,
 		DomainID:          1,
 		ExecutorID:        types.Address{0x42}.String(),
 		StoragePath:       t.TempDir(),
@@ -264,6 +265,7 @@ func TestConfigValidation(t *testing.T) {
 		"executor id not address":  func(c *Config) { c.ExecutorID = "not-an-address" },
 		"empty storage path":       func(c *Config) { c.StoragePath = "" },
 		"zero stf spec hash":       func(c *Config) { c.STFSpecHash = types.Hash{} },
+		"zero runtime config":      func(c *Config) { c.RuntimeConfig = codec.RuntimeConfig{} },
 		"zero confirmation depth":  func(c *Config) { c.ConfirmationDepth = 0 },
 		"depth above the maximum":  func(c *Config) { c.ConfirmationDepth = recovery.MaxConfirmationDepth + 1 },
 		"nil momentum source":      func(c *Config) { c.Momenta = nil },
@@ -348,7 +350,8 @@ func TestRunCommitsAndRecovers(t *testing.T) {
 
 	// A fresh boot lands on the cursor's root.
 	rdy, err := recovery.Boot(recovery.Config{
-		Layout: layout, DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID,
+		RuntimeConfig: codec.Phase1RuntimeConfig,
+		Layout:        layout, DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID,
 		STFSpecHash: cfg.STFSpecHash, ConfirmationDepth: cfg.ConfirmationDepth, Domain: scriptDomain{},
 		Momenta: src, Anchors: noAnchor{}, Bundles: bundles, Retry: cfg.Retry,
 	})
@@ -708,7 +711,7 @@ func derivedInputs(t *testing.T, cfg Config) []uint64 {
 		if err != nil {
 			t.Fatalf("bundle of record %d: %v", r.BatchID, err)
 		}
-		inputs, err := codec.DecodeBundle(raw)
+		inputs, err := codec.DecodeBundle(raw, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("decode bundle of record %d: %v", r.BatchID, err)
 		}
@@ -764,13 +767,13 @@ func rootAtIndex(t *testing.T, cfg Config, seq uint64) types.Hash {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := codec.DecodeBundle(raw)
+		inputs, err := codec.DecodeBundle(raw, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, in := range inputs {
 			if in.GlobalInputIndex == seq {
-				res, err := codec.DecodeExecutionResult(in.ExecutionResult)
+				res, err := codec.DecodeExecutionResult(in.ExecutionResult, codec.Phase1RuntimeConfig)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1601,7 +1604,8 @@ func TestCommitBoundaryClosesAtAMomentumBoundary(t *testing.T) {
 	t.Cleanup(func() { commitInputInterval = old })
 
 	f, err := ledger.New(ledger.Config{
-		DomainID: 1, ConfirmationDepth: 2, StartHeight: 1,
+		RuntimeConfig: codec.Phase1RuntimeConfig,
+		DomainID:      1, ConfirmationDepth: 2, StartHeight: 1,
 		Source: streamSource{perRead: 1}, Assignments: streamSource{perRead: 1},
 	})
 	if err != nil {

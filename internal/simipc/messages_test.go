@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/constants"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 )
@@ -18,11 +19,12 @@ func u256(b byte) codec.U256 { return codec.U256{31: b} }
 
 func gatewayMessages() []Message {
 	return []Message{
-		Config{DomainID: 7, MemoryLimit: 0, NetworkName: "testnet"},
-		Config{DomainID: 7, MemoryLimit: MinMemoryLimit, NetworkName: "testnet"},
-		Config{DomainID: 7, MemoryLimit: MaxMemoryLimit, NetworkName: "testnet"},
+		Config{DomainID: 7, MemoryLimit: 0, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig},
+		Config{DomainID: 7, MemoryLimit: MinMemoryLimit, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig},
+		Config{DomainID: 7, MemoryLimit: MaxMemoryLimit, NetworkName: "testnet", RuntimeConfig: codec.Phase1RuntimeConfig},
 		Simulate{GlobalInputIndex: 5, MomentumHeight: 11, MomentumTime: 22, MomentumHash: types.Hash{4, 5, 6}, L1Sender: types.Address{1, 2, 3}, InputData: []byte{0, 1, 2}},
 		Simulate{InputData: bytes.Repeat([]byte{9}, MaxInputData)},
+		Value{Present: true, Value: make([]byte, constants.MaxRuntimeValueCeiling)},
 		Value{Present: true, Value: []byte{1, 2}},
 		Value{Present: true, Value: []byte{}},
 		Value{Present: false},
@@ -41,6 +43,7 @@ func simulatorMessages() []Message {
 		CapRequest{Assets: []codec.AssetID{{1}, {2}}},
 		Result{Status: codec.StatusRuntimeFault, GasUsed: 99, ContractID: types.Hash{1}, CodeHash: types.Hash{2}, AbortCode: -7, ExecutionResult: []byte{1, 2, 3}},
 		Result{Status: codec.StatusSuccess, ExecutionResult: bytes.Repeat([]byte{1}, 32<<10)},
+		Result{Status: codec.StatusSuccess, ExecutionResult: bytes.Repeat([]byte{1}, int(constants.MaxRuntimeValueCeiling))},
 		Failed{Message: "no"},
 		Failed{Message: ""},
 	}
@@ -114,7 +117,7 @@ func TestSimulateWireLayout(t *testing.T) {
 func TestDecodeRejects(t *testing.T) {
 	name := []byte("net")
 	cfg := func(limit uint64, nameLen uint16, n []byte) []byte {
-		return cat(be32(1), be64(limit), be16(nameLen), n)
+		return cat(be32(1), be64(limit), be16(nameLen), n, codec.Phase1RuntimeConfig.Encode())
 	}
 	sim := func(dataLen uint32, data []byte) []byte {
 		return cat(be64(1), be64(2), be64(3), make([]byte, 32), make([]byte, 20), be32(dataLen), data)
@@ -134,6 +137,12 @@ func TestDecodeRejects(t *testing.T) {
 		{"config name empty", true, TypeConfig, cfg(0, 0, nil)},
 		{"config name too long", true, TypeConfig, cfg(0, MaxNetworkName+1, bytes.Repeat([]byte("a"), MaxNetworkName+1))},
 		{"config without memory limit", true, TypeConfig, cat(be32(1), be16(3), name)},
+		{"config runtimeConfig out of bounds", true, TypeConfig, cat(be32(1), be64(0), be16(3), name, func() []byte {
+			c := codec.Phase1RuntimeConfig
+			c.MaxCallPayload = 0
+			return c.Encode()
+		}())},
+		{"config runtimeConfig short", true, TypeConfig, cat(be32(1), be64(0), be16(3), name, codec.Phase1RuntimeConfig.Encode()[:39])},
 		{"config trailing", true, TypeConfig, append(cfg(0, 3, name), 0)},
 		{"config short name", true, TypeConfig, cfg(0, 4, name)},
 		{"simulate data empty", true, TypeSimulate, sim(0, nil)},
@@ -142,7 +151,7 @@ func TestDecodeRejects(t *testing.T) {
 		{"simulate short", true, TypeSimulate, sim(2, []byte{1})},
 		{"value present 2", true, TypeValue, cat([]byte{2}, be32(0))},
 		{"value absent with bytes", true, TypeValue, cat([]byte{0}, be32(1), []byte{1})},
-		{"value too long", true, TypeValue, cat([]byte{1}, be32(codec.MaxStateValueSize+1))},
+		{"value too long", true, TypeValue, cat([]byte{1}, be32(constants.MaxRuntimeValueCeiling+1))},
 		{"value trailing", true, TypeValue, cat([]byte{1}, be32(0), []byte{0})},
 		{"value short", true, TypeValue, []byte{1, 0}},
 		{"code found 2", true, TypeCode, cat([]byte{2}, be32(0))},
@@ -165,7 +174,7 @@ func TestDecodeRejects(t *testing.T) {
 		{"cap request trailing", false, TypeCapRequest, cat(be16(1), make([]byte, 33))},
 		{"result status", false, TypeResult, res(byte(codec.StatusStorageQuotaExceeded)+1, 1, []byte{1})},
 		{"result empty", false, TypeResult, res(0, 0, nil)},
-		{"result too long", false, TypeResult, res(0, 32<<10+1, nil)},
+		{"result too long", false, TypeResult, res(0, constants.MaxRuntimeValueCeiling+1, nil)},
 		{"result trailing", false, TypeResult, append(res(0, 1, []byte{1}), 0)},
 		{"result short", false, TypeResult, res(0, 2, []byte{1})},
 		{"failed too long", false, TypeFailed, cat(be16(MaxFailedMessage+1), make([]byte, MaxFailedMessage+1))},
@@ -231,7 +240,7 @@ func TestWrongDirection(t *testing.T) {
 	if _, err := ReadFromGateway(bytes.NewReader(frame(TypeReady, nil))); !errors.Is(err, ErrMalformed) {
 		t.Errorf("gateway reader, 0xC1: %v", err)
 	}
-	if _, err := ReadFromSimulator(bytes.NewReader(frame(TypeConfig, cat(be32(1), be64(0), be16(1), []byte("a"))))); !errors.Is(err, ErrMalformed) {
+	if _, err := ReadFromSimulator(bytes.NewReader(frame(TypeConfig, cat(be32(1), be64(0), be16(1), []byte("a"), codec.Phase1RuntimeConfig.Encode())))); !errors.Is(err, ErrMalformed) {
 		t.Errorf("simulator reader, 0x41: %v", err)
 	}
 	if _, err := ReadFromGateway(bytes.NewReader(frame(0x40, nil))); !errors.Is(err, ErrMalformed) {
@@ -241,14 +250,14 @@ func TestWrongDirection(t *testing.T) {
 
 func TestWriteRefuses(t *testing.T) {
 	refused := []Message{
-		Config{NetworkName: "a", MemoryLimit: MinMemoryLimit - 1},
-		Config{NetworkName: "a", MemoryLimit: MaxMemoryLimit + 1},
+		Config{NetworkName: "a", MemoryLimit: MinMemoryLimit - 1, RuntimeConfig: codec.Phase1RuntimeConfig},
+		Config{NetworkName: "a", MemoryLimit: MaxMemoryLimit + 1, RuntimeConfig: codec.Phase1RuntimeConfig},
 		Config{},
-		Config{NetworkName: strings.Repeat("a", MaxNetworkName+1)},
+		Config{NetworkName: strings.Repeat("a", MaxNetworkName+1), RuntimeConfig: codec.Phase1RuntimeConfig},
 		Simulate{},
 		Simulate{InputData: make([]byte, MaxInputData+1)},
 		Value{Present: false, Value: []byte{1}},
-		Value{Present: true, Value: make([]byte, codec.MaxStateValueSize+1)},
+		Value{Present: true, Value: make([]byte, constants.MaxRuntimeValueCeiling+1)},
 		Code{Found: true},
 		Code{Found: false, Module: []byte{1}},
 		Code{Found: true, Module: make([]byte, 256<<10+1)},
@@ -258,7 +267,7 @@ func TestWriteRefuses(t *testing.T) {
 		CapRequest{Assets: make([]codec.AssetID, codec.MaxAssetsPerBatch+1)},
 		Result{Status: codec.StatusStorageQuotaExceeded + 1, ExecutionResult: []byte{1}},
 		Result{},
-		Result{ExecutionResult: make([]byte, 32<<10+1)},
+		Result{ExecutionResult: make([]byte, constants.MaxRuntimeValueCeiling+1)},
 	}
 	for _, m := range refused {
 		var buf bytes.Buffer

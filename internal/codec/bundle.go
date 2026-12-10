@@ -2,6 +2,7 @@ package codec
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 
 	"github.com/zenon-network/go-zenon/common/trie"
@@ -31,7 +32,7 @@ type BundleInputRecord struct {
 	DeployChunkData []byte
 }
 
-func encodeBundleInputRecordBody(w *writer, rec BundleInputRecord) error {
+func encodeBundleInputRecordBody(w *writer, rec BundleInputRecord, cfg RuntimeConfig) error {
 	for i := 1; i < len(rec.Witnesses); i++ {
 		switch bytes.Compare(rec.Witnesses[i].DerivedKey[:], rec.Witnesses[i-1].DerivedKey[:]) {
 		case 0:
@@ -46,7 +47,7 @@ func encodeBundleInputRecordBody(w *writer, rec BundleInputRecord) error {
 	w.u32(uint32(len(rec.Witnesses)))
 	for _, we := range rec.Witnesses {
 		w.path(we.DerivedKey)
-		if err := writeStateValue(w, we.Value); err != nil {
+		if err := writeStateValue(w, we.Value, cfg); err != nil {
 			return err
 		}
 		w.bytes(we.Proof)
@@ -67,14 +68,36 @@ func encodeBundleInputRecordBody(w *writer, rec BundleInputRecord) error {
 // value length(4) + proof length(4).
 const minWitnessEntryEncodedSize = 32 + 4 + 4
 
-func decodeBundleInputRecordBody(r *reader) (BundleInputRecord, error) {
+// bundleBounds are the length bounds a bundle decode applies to a
+// record's inputData and executionResult before it allocates them.
+type bundleBounds struct {
+	inputData       uint32
+	executionResult uint32
+}
+
+// unboundedBundle applies no bound to either field.
+var unboundedBundle = bundleBounds{inputData: ^uint32(0), executionResult: ^uint32(0)}
+
+// boundedBytes reads a length-prefixed byte string like r.bytes, and
+// rejects a length above max before it allocates. The error names what
+// the field is and bound, the limit it exceeds.
+func (r *reader) boundedBytes(max uint32, what, bound string) ([]byte, error) {
+	if max != ^uint32(0) && r.remaining() >= 4 {
+		if l := binary.BigEndian.Uint32(r.buf[r.pos:]); l > max {
+			return nil, fmt.Errorf("%s is %d bytes, longer than %s (%d bytes): %w", what, l, bound, max, ErrLimitExceeded)
+		}
+	}
+	return r.bytes(max)
+}
+
+func decodeBundleInputRecordBody(r *reader, cfg RuntimeConfig, bounds bundleBounds) (BundleInputRecord, error) {
 	var rec BundleInputRecord
 	var err error
 
 	if rec.GlobalInputIndex, err = r.u64(); err != nil {
 		return rec, err
 	}
-	if rec.InputData, err = r.bytes(^uint32(0)); err != nil {
+	if rec.InputData, err = r.boundedBytes(bounds.inputData, "input data", "the longest canonical input"); err != nil {
 		return rec, err
 	}
 
@@ -88,7 +111,7 @@ func decodeBundleInputRecordBody(r *reader) (BundleInputRecord, error) {
 		if err != nil {
 			return rec, err
 		}
-		value, err := readStateValue(r)
+		value, err := readStateValue(r, cfg)
 		if err != nil {
 			return rec, err
 		}
@@ -108,7 +131,7 @@ func decodeBundleInputRecordBody(r *reader) (BundleInputRecord, error) {
 	}
 	rec.Witnesses = witnesses
 
-	if rec.ExecutionResult, err = r.bytes(^uint32(0)); err != nil {
+	if rec.ExecutionResult, err = r.boundedBytes(bounds.executionResult, "execution result", "max_execution_result"); err != nil {
 		return rec, err
 	}
 
@@ -124,7 +147,7 @@ func decodeBundleInputRecordBody(r *reader) (BundleInputRecord, error) {
 // concatenation, with no separators and no outer framing, of each
 // record's encoding in the given slice order. Records MUST be strictly
 // ascending by GlobalInputIndex with no duplicates.
-func EncodeBundle(records []BundleInputRecord) ([]byte, error) {
+func EncodeBundle(records []BundleInputRecord, cfg RuntimeConfig) ([]byte, error) {
 	for i := 1; i < len(records); i++ {
 		if records[i].GlobalInputIndex == records[i-1].GlobalInputIndex {
 			return nil, fmt.Errorf("codec: encode bundle: %w", ErrDuplicateKey)
@@ -136,7 +159,7 @@ func EncodeBundle(records []BundleInputRecord) ([]byte, error) {
 
 	w := &writer{}
 	for _, rec := range records {
-		if err := encodeBundleInputRecordBody(w, rec); err != nil {
+		if err := encodeBundleInputRecordBody(w, rec, cfg); err != nil {
 			return nil, fmt.Errorf("codec: encode bundle: %w", err)
 		}
 	}
@@ -145,12 +168,24 @@ func EncodeBundle(records []BundleInputRecord) ([]byte, error) {
 
 // DecodeBundle decodes a canonical DA bundle. It reads self-delimiting records until the
 // buffer is exhausted; a partial trailing record is ErrTruncated.
-func DecodeBundle(b []byte) ([]BundleInputRecord, error) {
+func DecodeBundle(b []byte, cfg RuntimeConfig) ([]BundleInputRecord, error) {
+	return decodeBundle(b, cfg, unboundedBundle)
+}
+
+// DecodeBundleBounded is DecodeBundle, and it also rejects a record whose
+// inputData is longer than maxInputData bytes or whose executionResult is
+// longer than maxExecutionResult bytes with ErrLimitExceeded, before it
+// allocates either.
+func DecodeBundleBounded(b []byte, cfg RuntimeConfig, maxInputData, maxExecutionResult uint32) ([]BundleInputRecord, error) {
+	return decodeBundle(b, cfg, bundleBounds{inputData: maxInputData, executionResult: maxExecutionResult})
+}
+
+func decodeBundle(b []byte, cfg RuntimeConfig, bounds bundleBounds) ([]BundleInputRecord, error) {
 	r := newReader(b)
 	var records []BundleInputRecord
 
 	for r.remaining() > 0 {
-		rec, err := decodeBundleInputRecordBody(r)
+		rec, err := decodeBundleInputRecordBody(r, cfg, bounds)
 		if err != nil {
 			return nil, fmt.Errorf("codec: decode bundle: %w", err)
 		}

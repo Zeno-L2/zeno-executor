@@ -7,7 +7,9 @@
 // Session rules:
 //
 //  1. The gateway writes Config first. The simulator answers Ready
-//     once, then waits.
+//     once, then waits. Config carries the domain's runtimeConfig; the
+//     frame bounds are the ceilings every runtimeConfig sits under, and
+//     each end applies its session's own bound.
 //  2. Per simulation the gateway writes one Simulate. The simulator
 //     sends zero or more requests, each answered by exactly one reply
 //     before its next frame, and ends with exactly one Result or
@@ -42,16 +44,24 @@ import (
 )
 
 const (
-	MaxGatewayFrame   = 1 << 20  // length cap on frames the simulator reads
-	MaxSimulatorFrame = 64 << 10 // length cap on frames the gateway reads
+	// MaxGatewayFrame and MaxSimulatorFrame fit the largest Value and
+	// Result any domain's runtimeConfig allows: a payload of
+	// constants.MaxRuntimeValueCeiling bytes and its header.
+	MaxGatewayFrame   = 1<<20 + 1<<10 // length cap on frames the simulator reads
+	MaxSimulatorFrame = 1<<20 + 1<<10 // length cap on frames the gateway reads
 
-	// MaxInputData is the longest canonical CallL2 input: kind 1,
-	// source block hash 32, target contract 32, plasma limit 8, deposit
-	// asset 32, deposit amount 32, payload length 4, then a full
-	// payload.
-	MaxInputData     = 1 + 32 + 32 + 8 + 32 + 32 + 4 + codec.MaxCallPayload
+	// MaxInputData is the longest canonical CallL2 input any domain
+	// admits: kind 1, source block hash 32, target contract 32, plasma
+	// limit 8, deposit asset 32, deposit amount 32, payload length 4,
+	// then a payload of constants.MaxOnChainCommitmentSize bytes, the
+	// most max_call_payload can be.
+	MaxInputData     = 1 + 32 + 32 + 8 + 32 + 32 + 4 + constants.MaxOnChainCommitmentSize
 	MaxFailedMessage = 1024
 	MaxNetworkName   = 256
+
+	// MaxModuleSize is the longest module a Code frame carries: the
+	// WASM runtime's code size cap.
+	MaxModuleSize = 256 << 10
 
 	// MaxStateReads is the ReadRequests the gateway answers with a
 	// Value in one simulation.
@@ -93,6 +103,8 @@ type Config struct {
 	DomainID    uint32
 	MemoryLimit uint64 // bytes; 0 means DefaultMemoryLimit
 	NetworkName string
+
+	RuntimeConfig codec.RuntimeConfig // the domain's runtimeConfig, as the gateway pinned it
 }
 
 // Simulate asks for one simulation.
@@ -233,6 +245,7 @@ func encode(m Message) ([]byte, error) {
 			return nil, malformed("network name of %d bytes", len(v.NetworkName))
 		}
 		b = append(b, v.NetworkName...)
+		b = append(b, v.RuntimeConfig.Encode()...)
 	case Simulate:
 		b = binary.BigEndian.AppendUint64(b, v.GlobalInputIndex)
 		b = binary.BigEndian.AppendUint64(b, v.MomentumHeight)
@@ -409,6 +422,14 @@ func decode(t Type, payload []byte) (Message, error) {
 			r.fail("network name length %d is outside 1 to %d", n, MaxNetworkName)
 		}
 		c.NetworkName = string(r.take(int(n)))
+		raw := r.take(40)
+		if r.err == nil {
+			var err error
+			c.RuntimeConfig, err = codec.DecodeRuntimeConfig(raw)
+			if err != nil {
+				r.fail("runtimeConfig: %v", err)
+			}
+		}
 		m = c
 	case TypeSimulate:
 		var s Simulate
@@ -426,7 +447,7 @@ func decode(t Type, payload []byte) (Message, error) {
 	case TypeValue:
 		var v Value
 		v.Present = r.flag("present")
-		v.Value = r.blob(codec.MaxStateValueSize)
+		v.Value = r.blob(constants.MaxRuntimeValueCeiling)
 		if r.err == nil && !v.Present && len(v.Value) > 0 {
 			r.fail("absent value with %d bytes", len(v.Value))
 		}
@@ -437,7 +458,7 @@ func decode(t Type, payload []byte) (Message, error) {
 	case TypeCode:
 		var c Code
 		c.Found = r.flag("found")
-		c.Module = r.blob(constants.MaxCodeSize)
+		c.Module = r.blob(MaxModuleSize)
 		if r.err == nil && !c.Found && len(c.Module) > 0 {
 			r.fail("module not found with %d bytes", len(c.Module))
 		}
@@ -488,7 +509,7 @@ func decode(t Type, payload []byte) (Message, error) {
 		copy(res.ContractID[:], r.take(len(res.ContractID)))
 		copy(res.CodeHash[:], r.take(len(res.CodeHash)))
 		res.AbortCode = int32(r.u32())
-		res.ExecutionResult = r.blob(constants.MaxExecutionResult)
+		res.ExecutionResult = r.blob(constants.MaxRuntimeValueCeiling)
 		if r.err == nil && len(res.ExecutionResult) == 0 {
 			r.fail("empty execution result")
 		}

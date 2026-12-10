@@ -226,7 +226,7 @@ func buildWasmChain(t *testing.T) *wasmChain {
 	w.modA, w.modB = loadModule(t, "EXEC-DEPLOY-1"), loadModule(t, "EXEC-UPGRADE-1")
 	w.codeA, w.codeB = wasm.CodeHash(w.modA), wasm.CodeHash(w.modB)
 
-	plugin, err := wasm.New(wasm.Config{NetworkName: "test", CodeStorePath: t.TempDir()})
+	plugin, err := wasm.New(wasm.Config{NetworkName: "test", CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("wasm.New: %v", err)
 	}
@@ -237,7 +237,7 @@ func buildWasmChain(t *testing.T) *wasmChain {
 	var g uint64
 	add := func(b int, sender types.Address, args codec.InputArgs, chunk []byte) uint64 {
 		g++
-		data, err := codec.Input{SourceAccountBlockHash: hashOfIndex(g), Args: args}.Encode()
+		data, err := codec.Input{SourceAccountBlockHash: hashOfIndex(g), Args: args}.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -495,7 +495,7 @@ func TestViewsWasm(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx := func(b *budget) *readContext {
-			return &readContext{v: v, b: b, version: ver, hi: bv.LastInputSeq, seen: map[trie.Path]bool{}}
+			return &readContext{v: v, b: b, version: ver, hi: bv.LastInputSeq, cfg: codec.Phase1RuntimeConfig, seen: map[trie.Path]bool{}}
 		}
 		isScanErr := func(err error) bool {
 			re, ok := err.(*rpcError)
@@ -544,7 +544,7 @@ func TestViewsWasm(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return &readContext{v: v, b: &budget{scan: 100, scanBytes: 1 << 20}, version: ver, hi: bv.LastInputSeq, seen: map[trie.Path]bool{}}
+			return &readContext{v: v, b: &budget{scan: 100, scanBytes: 1 << 20}, version: ver, hi: bv.LastInputSeq, cfg: codec.Phase1RuntimeConfig, seen: map[trie.Path]bool{}}
 		}
 		visited := func(batch uint64) []uint64 {
 			var gs []uint64

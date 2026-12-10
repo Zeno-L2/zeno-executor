@@ -103,6 +103,7 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 		ExecutorID:        cfg.ExecutorAddress.String(),
 		StoragePath:       cfg.StoragePath,
 		STFSpecHash:       cfg.STFSpecHash,
+		RuntimeConfig:     cfg.RuntimeConfig,
 		ConfirmationDepth: cfg.ConfirmationDepth,
 		MaxPendingBatches: cfg.MaxPendingBatches,
 		Momenta:           client,

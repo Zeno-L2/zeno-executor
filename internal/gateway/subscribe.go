@@ -63,8 +63,11 @@ type eventsSubFilter struct {
 
 const eventsSubMembers = "domainId, contractId, topics"
 
-// maxBatchEvents is the most events one batch can hold.
-const maxBatchEvents = codec.MaxBatchInputs * codec.MaxEventsPerExecution
+// batchEventsCap is the most events one batch of a domain under cfg can
+// hold.
+func batchEventsCap(cfg codec.RuntimeConfig) int {
+	return codec.MaxBatchInputs * int(cfg.MaxEventsPerExecution)
+}
 
 // receiptNote is the result of a receipt notification.
 type receiptNote struct {
@@ -127,6 +130,10 @@ func (s *Server) subscribe(params []json.RawMessage, b *budget) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		cfg, err := c.limits()
+		if err != nil {
+			return nil, err
+		}
 		sub.kind, sub.domainID = subEvents, c.cfg.DomainID
 		if given(f.ContractID) {
 			h, err := hashParam(f.ContractID, "contractId")
@@ -136,7 +143,7 @@ func (s *Server) subscribe(params []json.RawMessage, b *budget) (any, error) {
 			sub.contract = &h
 		}
 		if given(f.Topics) {
-			if sub.topics, err = topicsParam(f.Topics); err != nil {
+			if sub.topics, err = topicsParam(f.Topics, int(cfg.MaxTopicsPerEvent)); err != nil {
 				return nil, err
 			}
 		}
@@ -275,7 +282,7 @@ func (s *Server) batchChanged(c *Chain, ev batchEvent) {
 
 	counts := make([]int, len(evs))
 	if len(evs) > 0 && (ev.kind == evPending || ev.kind == evLatest) {
-		if c.cfg.Index == nil {
+		if c.index() == nil {
 			evs = nil
 		} else if err := s.countEvents(c, ev, evs, counts); err != nil {
 			s.logInternal("zeno_subscription", err)
@@ -348,12 +355,16 @@ func eventsConcerns(sub *subscription, k batchEventKind) bool {
 // countEvents sets counts[i] to the number of the batch ev names whose
 // events match subs[i]'s filter.
 func (s *Server) countEvents(c *Chain, ev batchEvent, subs []*subscription, counts []int) error {
-	v, err := c.cfg.Index.view()
+	cfg, err := c.limits()
+	if err != nil {
+		return err
+	}
+	v, err := c.indexView()
 	if err != nil {
 		return err
 	}
 	defer v.Release()
-	events, err := batchEvents(v, ev.want)
+	events, err := batchEvents(v, ev.want, cfg)
 	if err != nil {
 		return err
 	}
@@ -368,10 +379,10 @@ func (s *Server) countEvents(c *Chain, ev batchEvent, subs []*subscription, coun
 }
 
 // batchEvents returns the events of the batch want names from v.
-func batchEvents(v *indexView, want expect) ([]eventJSON, error) {
+func batchEvents(v *indexView, want expect, cfg codec.RuntimeConfig) ([]eventJSON, error) {
 	var out []eventJSON
-	stop, _, err := v.scanDesc([]byte(pfxEvent), want.firstInputSeq, want.lastInputSeq, nil, maxBatchEvents+1, func(suffix, value []byte) (bool, error) {
-		e, err := eventOf(value)
+	stop, _, err := v.scanDesc([]byte(pfxEvent), want.firstInputSeq, want.lastInputSeq, nil, batchEventsCap(cfg)+1, func(suffix, value []byte) (bool, error) {
+		e, err := eventOf(value, cfg)
 		if err != nil {
 			return false, damaged(ikey(pfxEvent, suffix), err)
 		}

@@ -58,7 +58,7 @@ const simInputObjectMsg = "invalid params: input must be an object with members 
 
 // simInputOf decodes zeno_simulate's input object into the L1 sender,
 // the canonical input encoding and its plasmaLimit.
-func simInputOf(raw json.RawMessage) (sender types.Address, data []byte, plasmaLimit uint64, err error) {
+func simInputOf(raw json.RawMessage, cfg codec.RuntimeConfig) (sender types.Address, data []byte, plasmaLimit uint64, err error) {
 	if !startsWith(raw, '{') || !exactMembers(raw, "kind, sender, targetContract, payload, deposit, plasmaLimit") {
 		return sender, nil, 0, &rpcError{codeInvalidParams, simInputObjectMsg}
 	}
@@ -102,7 +102,7 @@ func simInputOf(raw json.RawMessage) (sender types.Address, data []byte, plasmaL
 		if kind == "Deposit" {
 			return sender, nil, 0, &rpcError{codeInvalidParams, "invalid params: input.payload is for CallL2 only"}
 		}
-		if payload, err = bytesParam(m["payload"], "input.payload", codec.MaxCallPayload); err != nil {
+		if payload, err = bytesParam(m["payload"], "input.payload", int(cfg.MaxCallPayload)); err != nil {
 			return sender, nil, 0, err
 		}
 	}
@@ -128,7 +128,7 @@ func simInputOf(raw json.RawMessage) (sender types.Address, data []byte, plasmaL
 	if kind == "Deposit" {
 		args = codec.DepositArgs{TargetContract: target, PlasmaLimit: plasmaLimit, DepositAsset: asset, DepositAmount: amount}
 	}
-	data, encErr := codec.Input{Args: args}.Encode()
+	data, encErr := codec.Input{Args: args}.Encode(cfg)
 	if encErr != nil {
 		return sender, nil, 0, &rpcError{codeInvalidParams, fmt.Sprintf("invalid params: input does not encode: %v", encErr)}
 	}
@@ -179,12 +179,19 @@ func (s *Server) simulate(params []json.RawMessage, b *budget) (any, error) {
 	if p == nil {
 		return nil, &rpcError{codeSimulation, "simulation is disabled"}
 	}
-	sender, data, plasmaLimit, err := simInputOf(params[1])
+	cfg, err := c.limits()
+	if err != nil {
+		return nil, err
+	}
+	sender, data, plasmaLimit, err := simInputOf(params[1], cfg)
 	if err != nil {
 		return nil, err
 	}
 	if plasmaLimit > s.sim.MaxGas {
 		return nil, &rpcError{codeSimulation, fmt.Sprintf("plasmaLimit %d exceeds simulation.maxGas %d", plasmaLimit, s.sim.MaxGas)}
+	}
+	if plasmaLimit > cfg.MaxInputGas {
+		return nil, &rpcError{codeSimulation, fmt.Sprintf("plasmaLimit %d exceeds the domain's max_input_gas %d", plasmaLimit, cfg.MaxInputGas)}
 	}
 	t, err := tagAt(params, 2)
 	if err != nil {
@@ -223,6 +230,7 @@ func (s *Server) simulate(params []json.RawMessage, b *budget) (any, error) {
 			b:       &budget{scan: s.scanKeys, scanBytes: s.scanBytes, proofs: maxBodyProofPaths, ctx: b.ctx},
 			version: r.version,
 			hi:      bv.LastInputSeq,
+			cfg:     cfg,
 			seen:    map[trie.Path]bool{},
 		},
 		view: view,

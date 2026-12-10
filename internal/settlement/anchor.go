@@ -45,6 +45,32 @@ func (a AnchorSource) Settled(domainID uint32) (Settled, error) {
 	return settled(v, h, domainID)
 }
 
+// DomainAt is a domain's record read at the confirmed height.
+type DomainAt struct {
+	Height uint64                   // the confirmed height read
+	Record *definition.DomainRecord // nil when the domain is not registered at Height
+}
+
+// Domain returns the domain's record at the confirmed height.
+func (a AnchorSource) Domain(domainID uint32) (DomainAt, error) {
+	h, err := a.r.ConfirmedHeight(a.depth)
+	if err != nil {
+		return DomainAt{}, err
+	}
+	v, err := a.r.At(h)
+	if err != nil {
+		return DomainAt{}, err
+	}
+	rec, ok, err := v.DomainRecord(domainID)
+	if err != nil {
+		return DomainAt{}, err
+	}
+	if !ok {
+		return DomainAt{Height: h}, nil
+	}
+	return DomainAt{Height: h, Record: rec}, nil
+}
+
 // NextBatchID returns the domain's nextBatchId at the confirmed height, reading only the cursor.
 func (a AnchorSource) NextBatchID(domainID uint32) (uint64, error) {
 	h, err := a.r.ConfirmedHeight(a.depth)
@@ -315,13 +341,8 @@ func tip(v batchReader, height uint64, domainID uint32) (Tip, error) {
 	return t, nil
 }
 
-// settled walks the domain's batches in order and returns the last one finalized at height,
-// stopping at the first that is not, with the cursor's nextBatchId.
-//
-// Settlement sweeps only finalized batches, in batch order, at heights up to the swept height,
-// and a batch finalized at one height stays finalized at every later one. So every batch below
-// RecordsSweptThrough is finalized at height, and the walk starts there to read only the
-// unswept tail.
+// settled walks the domain's batches in order from batch 0 and returns the last one finalized at
+// height, stopping at the first that is not, with the cursor's nextBatchId.
 func settled(v batchReader, height uint64, domainID uint32) (Settled, error) {
 	cur, err := v.InputSequenceCursor(domainID)
 	if err != nil {
@@ -331,9 +352,8 @@ func settled(v batchReader, height uint64, domainID uint32) (Settled, error) {
 		return Settled{}, nil
 	}
 
-	start := cur.RecordsSweptThrough
 	var last *definition.BatchEntry
-	for b := start; b < cur.NextBatchId; b++ {
+	for b := uint64(0); b < cur.NextBatchId; b++ {
 		e, ok, err := v.BatchEntry(domainID, b)
 		if err != nil {
 			return Settled{}, err
@@ -348,17 +368,7 @@ func settled(v batchReader, height uint64, domainID uint32) (Settled, error) {
 	}
 
 	if last == nil {
-		if start == 0 {
-			return Settled{NextBatchID: cur.NextBatchId}, nil
-		}
-		e, ok, err := v.BatchEntry(domainID, start-1)
-		if err != nil {
-			return Settled{}, err
-		}
-		if !ok {
-			return Settled{}, halted(height, "domain %d batch %d is below recordsSweptThrough %d but has no entry", domainID, start-1, start)
-		}
-		last = e
+		return Settled{NextBatchID: cur.NextBatchId}, nil
 	}
 	return Settled{
 		Anchor:      recovery.Anchor{PostStateRoot: last.PostStateRoot, LastInputSeq: last.LastInputSeq},
@@ -410,7 +420,7 @@ func acceptedEntries(v batchReader, height uint64, domainID uint32, from uint64,
 	return out, nil
 }
 
-// EntryMatches returns nil when e equals c on the protocol version, the input range, the six
+// EntryMatches returns nil when e equals c on the protocol version, the input range, the four
 // roots, the data-availability hash and mode, the asset flow summary and the proof data, else an
 // error naming the first differing field. It ignores the fields Settlement assigns on
 // acceptance. The error is not wrapped in recovery.ErrHalted.
@@ -430,9 +440,7 @@ func EntryMatches(e *definition.BatchEntry, c codec.BatchCommitment) error {
 	}{
 		{"preStateRoot", e.PreStateRoot, c.PreStateRoot},
 		{"postStateRoot", e.PostStateRoot, c.PostStateRoot},
-		{"inputRoot", e.InputRoot, c.InputRoot},
 		{"receiptRoot", e.ReceiptRoot, c.ReceiptRoot},
-		{"eventRoot", e.EventRoot, c.EventRoot},
 		{"outboxRoot", e.OutboxRoot, c.OutboxRoot},
 		{"daHash", e.DaHash, c.DAHash},
 	}

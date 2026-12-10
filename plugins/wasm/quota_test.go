@@ -19,7 +19,7 @@ func quotaPath(local string) domain.Path { return derive(quotaTestCID, []byte(lo
 
 // quotaSettlement is a settlement over state, targeting quotaTestCID.
 func quotaSettlement(st domain.StateAccess) settlement {
-	return settlement{ContractID: quotaTestCID, State: st}
+	return settlement{ContractID: quotaTestCID, State: st, RuntimeConfig: codec.Phase1RuntimeConfig}
 }
 
 // quotaMapState seeds a mapState with leaves plus a quota leaf. quotaLeaf nil seeds none.

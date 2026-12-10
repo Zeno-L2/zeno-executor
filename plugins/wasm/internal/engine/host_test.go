@@ -708,6 +708,59 @@ func TestAbortResolution(t *testing.T) {
 	}
 }
 
+// TestAbortBoundIsTheEngines proves env.abort's data_len bound is the max_return_data the
+// Engine was built with.
+func TestAbortBoundIsTheEngines(t *testing.T) {
+	contractID := testContractID()
+	pattern := make([]byte, codec.MaxReturnData+1)
+	for i := range pattern {
+		pattern[i] = byte(i)
+	}
+	// The 4,097-byte data segment alone exceeds testLimits.MaxCodeSize.
+	limits := testLimits
+	limits.MaxCodeSize = 8192
+
+	cases := []struct {
+		name          string
+		maxReturnData uint32
+		dataLen       int32
+		wantKind      OutcomeKind
+		wantData      []byte
+	}{
+		{"at the bound", 40, 40, Aborted, pattern[:40]},
+		{"one above the bound", 40, 41, AbortTooLarge, nil},
+		{"above the Phase 1 bound, at the Engine's", codec.MaxReturnData + 1, codec.MaxReturnData + 1, Aborted, pattern},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			spec := &dataSeg{offset: 1024, bytes: pattern}
+			wasm := buildModule([]string{"abort"}, spec, []byte{0x00}, abortBody(7, 1024, c.dataLen), 1)
+			if err := module.Validate(wasm, limits); err != nil {
+				t.Fatalf("Validate = %v, want nil", err)
+			}
+			instrumented, err := module.Instrument(wasm, limits)
+			if err != nil {
+				t.Fatalf("Instrument = %v, want nil", err)
+			}
+			e, err := New(c.maxReturnData)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			t.Cleanup(func() { _ = e.Close() })
+			out, err := e.Run(HostContext{State: newTestState(t, nil), ContractID: contractID}, codeHashOf(instrumented), instrumented, nil, 1_000_000)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if out.Kind != c.wantKind {
+				t.Fatalf("Kind = %v, want %v", out.Kind, c.wantKind)
+			}
+			if !bytes.Equal(out.RevertData, c.wantData) {
+				t.Fatalf("RevertData = %d bytes, want %d bytes", len(out.RevertData), len(c.wantData))
+			}
+		})
+	}
+}
+
 func TestAbortWithoutGasIsOutOfGas(t *testing.T) {
 	contractID := testContractID()
 	instrumented, codeHash := buildAndInstrument(t, buildModule([]string{"abort"}, nil, []byte{0x00}, abortBody(7, 0, 0), 1))

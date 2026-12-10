@@ -19,9 +19,8 @@ import (
 // counter before the momentum, because only the supervisor holds the momentum's proven state:
 // the counter below nextOrdinal, a served ordinal whose send Settlement did not receive in this
 // momentum, and ordinal nextOrdinal-1 received in this momentum. An absent ordinal
-// nextOrdinal-1 passes: sweeping deletes only finalized batches' ordinals, and a batch
-// finalizes at least WithdrawalDelayMin >= MomentumsPerEpoch momenta after it is submitted, so
-// a swept ordinal was admitted before this momentum.
+// nextOrdinal-1 passes: Settlement deletes an input's record when it accepts the batch that
+// consumes it.
 func (r *Reader) Assignment(domainID uint32, height uint64, hash types.Hash, nextOrdinal uint64) ([]ledger.AssignmentEntry, error) {
 	ms, err := r.c.DetailedMomentumsByHeight(height, 1)
 	if err != nil {

@@ -71,11 +71,12 @@ func (p *Plugin) applyCall(state domain.StateAccess, ctx domain.InputContext, ar
 		return domain.Effects{}, fmt.Errorf("wasm: apply call: pre code hash leaf has width %d, want %d", len(preCodeHashLeaf), len(types.Hash{}))
 	}
 
-	// Settlement rejects a plasma_limit above MaxInputGas at send validation, so an admitted
-	// input never carries one. A larger budget here means this node's view differs from the
-	// network's, which is a halt rather than a committed status.
-	if args.PlasmaLimit > MaxInputGas {
-		return domain.Effects{}, fmt.Errorf("wasm: apply call: plasma_limit %d exceeds MaxInputGas %d", args.PlasmaLimit, uint64(MaxInputGas))
+	// Settlement rejects a plasma_limit above the domain's max_input_gas
+	// at the receive, so an admitted input never carries one. A larger
+	// budget here means this node's view differs from the network's,
+	// which is a halt rather than a committed status.
+	if args.PlasmaLimit > p.cfg.RuntimeConfig.MaxInputGas {
+		return domain.Effects{}, fmt.Errorf("wasm: apply call: plasma_limit %d exceeds the domain's max_input_gas %d", args.PlasmaLimit, p.cfg.RuntimeConfig.MaxInputGas)
 	}
 	gasBudget := args.PlasmaLimit
 	s := settlement{
@@ -87,6 +88,7 @@ func (p *Plugin) applyCall(state domain.StateAccess, ctx domain.InputContext, ar
 		GasBudget:        gasBudget,
 		State:            state,
 		Caps:             ctx.Caps,
+		RuntimeConfig:    p.cfg.RuntimeConfig,
 	}
 
 	// no code hash ⇒ no deployed target, full refund, gas_used = 0.

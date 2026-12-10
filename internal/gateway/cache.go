@@ -8,10 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 )
 
@@ -34,11 +37,38 @@ func cachePathsFor(storagePath string, domainID uint32) cachePaths {
 	}
 }
 
+// bootRecord reads the domain record at the confirmed height; nil when
+// it is not visible there. Each read fails after timeout or when ctx
+// ends.
+func bootRecord(ctx context.Context, s Settlement, domainID uint32, timeout time.Duration) (*definition.DomainRecord, error) {
+	h, err := withDeadline(ctx, timeout, s.ConfirmedHeight)
+	if err != nil {
+		return nil, fmt.Errorf("gateway: domain %d: settlement: %w", domainID, err)
+	}
+	view, err := withDeadline(ctx, timeout, func() (SettlementView, error) { return s.At(h) })
+	if err != nil {
+		return nil, fmt.Errorf("gateway: domain %d: settlement: %w", domainID, err)
+	}
+	tv := timedView{ctx: ctx, timeout: timeout, view: view}
+	rec, ok, err := tv.DomainRecord(domainID)
+	if err != nil {
+		return nil, fmt.Errorf("gateway: domain %d: settlement: %w", domainID, err)
+	}
+	if !ok {
+		return nil, nil
+	}
+	return rec, nil
+}
+
 // OpenChain boots one domain's engine. It opens the gateway's
 // finalized state from its newest snapshot, checked against
 // Settlement, or from genesis, opens and reconciles the domain's
 // index, and discards the domain's cache when the snapshot or the
 // index cannot be trusted. Its Settlement reads end when ctx does.
+// When the read of the domain record fails, it returns a chain whose
+// first Poll finishes the boot, once the read succeeds, if a snapshot
+// exists, and otherwise a chain unpinned at genesis whose first Poll
+// that reads the record pins it. Neither deletes the cache.
 func OpenChain(ctx context.Context, storagePath string, d DomainConfig, s Settlement, senders SenderSource, logf func(format string, args ...any)) (*Chain, error) {
 	switch d.Source {
 	case "LOCAL":
@@ -49,20 +79,89 @@ func OpenChain(ctx context.Context, storagePath string, d DomainConfig, s Settle
 	default:
 		return nil, fmt.Errorf("gateway: domain %d: source %q is not LOCAL or REMOTE", d.DomainID, d.Source)
 	}
-	final, start, err := openFinal(ctx, storagePath, d.DomainID, s, readTimeout, logf)
-	if err != nil {
-		return nil, err
-	}
 	var src Source
 	if d.Source == "REMOTE" {
 		rs, err := NewRemoteSource(storagePath, d.DomainID, d.Upstreams, logf)
 		if err != nil {
-			_ = final.Close()
 			return nil, err
 		}
 		src = rs
 	} else {
 		src = NewLocalSource(d.ExecutorStoragePath, d.DomainID)
+	}
+	rec, err := bootRecord(ctx, s, d.DomainID, readTimeout)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		logf("gateway: domain %d: the domain record could not be read at boot; each poll retries it", d.DomainID)
+		if hasSnapshotFile(cachePathsFor(storagePath, d.DomainID).snapshots) {
+			// The snapshot cannot be checked against an unread tag and
+			// the cache stays as it is: Poll retries the read and then
+			// opens the cache.
+			return deferredChain(storagePath, d, s, src, senders, logf), nil
+		}
+		// With no snapshot the domain starts unpinned at genesis, and the
+		// first Poll that reads the record pins it.
+		rec = nil
+	}
+	return openChainWith(ctx, storagePath, d, s, src, senders, rec, logf)
+}
+
+// hasSnapshotFile reports whether dir holds a snapshot file name. It
+// opens no file.
+func hasSnapshotFile(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), snapshotExt) {
+			return true
+		}
+	}
+	return false
+}
+
+// deferredChain returns a chain that holds no cache and serves nothing
+// until its first Poll reads the domain record and finishes the boot.
+func deferredChain(storagePath string, d DomainConfig, s Settlement, src Source, senders SenderSource, logf func(format string, args ...any)) *Chain {
+	c := NewChain(ChainConfig{
+		DomainID:   d.DomainID,
+		Source:     src,
+		Settlement: s,
+		Final:      state.OpenEmpty(),
+		Snapshots:  cachePathsFor(storagePath, d.DomainID).snapshots,
+		Logf:       logf,
+	})
+	c.boot = func(ctx context.Context) error {
+		rec, err := bootRecord(ctx, s, d.DomainID, readTimeout)
+		if err != nil {
+			return err
+		}
+		nc, err := openChainWith(ctx, storagePath, d, s, src, senders, rec, logf)
+		if err != nil {
+			return err
+		}
+		_ = c.cfg.Final.Close()
+		c.cfg.Final, c.cfg.Start, c.cfg.RuntimeConfig = nc.cfg.Final, nc.cfg.Start, nc.cfg.RuntimeConfig
+		c.mu.Lock()
+		c.cfg.Index = nc.cfg.Index
+		c.finalized, c.finalVersion, c.pinned = nc.finalized, nc.finalVersion, nc.pinned
+		c.status, c.inconsistentAt = nc.status, nc.inconsistentAt
+		c.mu.Unlock()
+		c.boot = nil
+		return nil
+	}
+	return c
+}
+
+// openChainWith finishes OpenChain's boot over rec, the record read at
+// boot; nil when it was not visible.
+func openChainWith(ctx context.Context, storagePath string, d DomainConfig, s Settlement, src Source, senders SenderSource, rec *definition.DomainRecord, logf func(format string, args ...any)) (*Chain, error) {
+	final, start, err := openFinal(ctx, storagePath, d.DomainID, s, rec, readTimeout, logf)
+	if err != nil {
+		return nil, err
 	}
 	var bad *uint64
 	idx, err := openIndex(storagePath, d.DomainID, senders)
@@ -74,7 +173,7 @@ func OpenChain(ctx context.Context, storagePath string, d DomainConfig, s Settle
 			_ = idx.Close()
 		}
 		_ = final.Close()
-		final, start, idx, err = rebuildCache(ctx, storagePath, d.DomainID, s, senders, err.Error(), logf)
+		final, start, idx, err = rebuildCache(ctx, storagePath, d.DomainID, s, rec, senders, err.Error(), logf)
 		bad = nil
 	}
 	if err != nil {
@@ -91,15 +190,25 @@ func OpenChain(ctx context.Context, storagePath string, d DomainConfig, s Settle
 	} else {
 		logf("gateway: domain %d: booted at genesis", d.DomainID)
 	}
+	var pin *codec.RuntimeConfig
+	if rec != nil {
+		if cfg, err := codec.DecodeRuntimeConfig(rec.RuntimeConfig); err != nil {
+			logf("gateway: domain %d: the domain's runtimeConfig is refused: %v; the domain is INCONSISTENT once polled", d.DomainID, err)
+		} else {
+			pin = &cfg
+			logf("gateway: domain %d: serving under runtimeConfig %x", d.DomainID, rec.RuntimeConfig)
+		}
+	}
 	c := NewChain(ChainConfig{
-		DomainID:   d.DomainID,
-		Source:     src,
-		Settlement: s,
-		Final:      final,
-		Start:      start,
-		Snapshots:  cachePathsFor(storagePath, d.DomainID).snapshots,
-		Index:      idx,
-		Logf:       logf,
+		DomainID:      d.DomainID,
+		Source:        src,
+		Settlement:    s,
+		Final:         final,
+		Start:         start,
+		Snapshots:     cachePathsFor(storagePath, d.DomainID).snapshots,
+		Index:         idx,
+		RuntimeConfig: pin,
+		Logf:          logf,
 	})
 	if bad != nil {
 		c.markInconsistent(*bad, errors.New("the accepted Settlement entry differs from the batch the gateway indexed"))
@@ -110,7 +219,7 @@ func OpenChain(ctx context.Context, storagePath string, d DomainConfig, s Settle
 // rebuildCache discards the domain's cache for reason and opens an
 // empty finalized state and index. A second index damage is an error,
 // never another rebuild.
-func rebuildCache(ctx context.Context, storagePath string, domainID uint32, s Settlement, senders SenderSource, reason string, logf func(format string, args ...any)) (*state.Store, *BatchHead, *Index, error) {
+func rebuildCache(ctx context.Context, storagePath string, domainID uint32, s Settlement, rec *definition.DomainRecord, senders SenderSource, reason string, logf func(format string, args ...any)) (*state.Store, *BatchHead, *Index, error) {
 	logf("gateway: domain %d: discarding the gateway cache (%s); rebuilding from batch 0", domainID, reason)
 	if err := guardCache(filepath.Join(storagePath, strconv.FormatUint(uint64(domainID), 10))); err != nil {
 		return nil, nil, nil, fmt.Errorf("gateway: domain %d: %w", domainID, err)
@@ -118,7 +227,7 @@ func rebuildCache(ctx context.Context, storagePath string, domainID uint32, s Se
 	if err := discardCache(storagePath, domainID); err != nil {
 		return nil, nil, nil, err
 	}
-	final, start, err := openFinal(ctx, storagePath, domainID, s, readTimeout, logf)
+	final, start, err := openFinal(ctx, storagePath, domainID, s, rec, readTimeout, logf)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -147,8 +256,10 @@ func (c *Chain) Close() error {
 
 // openFinal opens the finalized state for domainID and returns the
 // batch it holds, nil at genesis. Each Settlement read it makes
-// fails after timeout or when ctx ends.
-func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settlement, timeout time.Duration, logf func(format string, args ...any)) (*state.Store, *BatchHead, error) {
+// fails after timeout or when ctx ends. rec is the record OpenChain
+// read, nil when it was not visible or the read failed; a snapshot is
+// then discarded, because it has no tag to check against.
+func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settlement, rec *definition.DomainRecord, timeout time.Duration, logf func(format string, args ...any)) (*state.Store, *BatchHead, error) {
 	p := cachePathsFor(storagePath, domainID)
 	cacheRoot := filepath.Dir(p.snapshots)
 	mkdirs := func() error {
@@ -197,6 +308,9 @@ func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settl
 	}
 	id := binary.BigEndian.Uint64(info.Header.Meta)
 
+	if rec == nil {
+		return discard("the domain record is not visible at boot")
+	}
 	h, err := withDeadline(ctx, timeout, s.ConfirmedHeight)
 	if err != nil {
 		return nil, nil, fmt.Errorf("gateway: domain %d: settlement: %w", domainID, err)
@@ -212,13 +326,6 @@ func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settl
 	}
 	if !ok {
 		return discard(fmt.Sprintf("batch %d's entry is not visible at height %d", id, h))
-	}
-	rec, ok, err := tv.DomainRecord(domainID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("gateway: domain %d: settlement: %w", domainID, err)
-	}
-	if !ok {
-		return discard(fmt.Sprintf("the domain record is not visible at height %d", h))
 	}
 
 	if err := guardCache(cacheRoot); err != nil {

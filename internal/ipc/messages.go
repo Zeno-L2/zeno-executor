@@ -60,6 +60,7 @@ const (
 	MaxSourceErrorLen  = 4096 // the supervisor truncates a source error's text to this
 	maxNetworkNameLen  = 256
 	maxStoragePathLen  = 4096
+	runtimeConfigLen   = 40 // a version-1 RuntimeConfig's encoded size
 
 	// MaxHandOffWithdrawals bounds the Withdrawal frames of one batch's
 	// hand-off: MaxBatchInputs inputs, each with at most
@@ -85,6 +86,7 @@ type WorkerConfig struct {
 	NetworkName       string
 	StoragePath       string
 	MaxPendingBatches uint64
+	RuntimeConfig     codec.RuntimeConfig
 }
 
 func (WorkerConfig) Type() Type { return TypeConfig }
@@ -484,6 +486,7 @@ func encodeConfig(c WorkerConfig) ([]byte, error) {
 	w.str16(c.NetworkName)
 	w.str16(c.StoragePath)
 	w.u64(c.MaxPendingBatches)
+	w.raw(c.RuntimeConfig.Encode())
 	return w.buf, nil
 }
 
@@ -518,9 +521,18 @@ func decodeConfig(p []byte) (Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	raw, err := r.fixed(runtimeConfigLen)
+	if err != nil {
+		return nil, err
+	}
+	rc, err := codec.DecodeRuntimeConfig(raw)
+	if err != nil {
+		return nil, err
+	}
 	if err := r.end(); err != nil {
 		return nil, err
 	}
+	c.RuntimeConfig = rc
 	c.DomainID = domainID
 	copy(c.ExecutorAddress[:], addr)
 	copy(c.STFSpecHash[:], hash)
@@ -1037,7 +1049,7 @@ func encodeAccepted(m Accepted) ([]byte, error) {
 		w.u16(e.ProtocolVersion)
 		w.u64(e.FirstInputSeq)
 		w.u64(e.LastInputSeq)
-		for _, h := range []types.Hash{e.PreStateRoot, e.PostStateRoot, e.InputRoot, e.ReceiptRoot, e.EventRoot, e.OutboxRoot, e.DaHash} {
+		for _, h := range []types.Hash{e.PreStateRoot, e.PostStateRoot, e.ReceiptRoot, e.OutboxRoot, e.DaHash} {
 			w.raw(h[:])
 		}
 		w.u8(e.DaMode)
@@ -1077,7 +1089,7 @@ func decodeAccepted(p []byte) (Message, error) {
 		if e.LastInputSeq, err = r.u64(); err != nil {
 			return nil, err
 		}
-		for _, h := range []*types.Hash{&e.PreStateRoot, &e.PostStateRoot, &e.InputRoot, &e.ReceiptRoot, &e.EventRoot, &e.OutboxRoot, &e.DaHash} {
+		for _, h := range []*types.Hash{&e.PreStateRoot, &e.PostStateRoot, &e.ReceiptRoot, &e.OutboxRoot, &e.DaHash} {
 			b, err := r.fixed(len(h))
 			if err != nil {
 				return nil, err

@@ -30,9 +30,7 @@ func entryOf(c codec.BatchCommitment) *definition.BatchEntry {
 		LastInputSeq:     c.LastInputSeq,
 		PreStateRoot:     c.PreStateRoot,
 		PostStateRoot:    c.PostStateRoot,
-		InputRoot:        c.InputRoot,
 		ReceiptRoot:      c.ReceiptRoot,
-		EventRoot:        c.EventRoot,
 		OutboxRoot:       c.OutboxRoot,
 		DaHash:           c.DAHash,
 		DaMode:           c.DAMode,
@@ -382,7 +380,8 @@ func TestCommitBoundaryAlignSuppressesFires(t *testing.T) {
 
 	next := func(align bool) string {
 		f, err := ledger.New(ledger.Config{
-			DomainID: 1, ConfirmationDepth: 2, StartHeight: 1,
+			RuntimeConfig: codec.Phase1RuntimeConfig,
+			DomainID:      1, ConfirmationDepth: 2, StartHeight: 1,
 			Source: streamSource{perRead: 1}, Assignments: streamSource{perRead: 1},
 		})
 		if err != nil {

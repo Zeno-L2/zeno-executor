@@ -106,6 +106,11 @@ func TestZnndSenders(t *testing.T) {
 		b.Data = packSettlement(t, definition.SettlementSubmitBatchMethodName, []byte("c"))
 		refused(t, b, 1, "does not call a Settlement input method")
 	})
+	t.Run("chunked input finalize", func(t *testing.T) {
+		b := userSend(t)
+		b.Data = packSettlement(t, definition.SettlementChunkedInputFinalizeMethodName, uint32(1), types.Hash{0x08})
+		refused(t, b, 1, "does not call a Settlement input method")
+	})
 	t.Run("undecodable arguments", func(t *testing.T) {
 		b := userSend(t)
 		b.Data = append(append([]byte(nil), b.Data[:4]...), 1, 2, 3)

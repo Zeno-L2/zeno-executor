@@ -30,11 +30,11 @@ var codecFamilies = []roundTripper{
 		return true, enc, err
 	}},
 	{"event", func(b []byte) (bool, []byte, error) {
-		v, err := DecodeEvent(b)
+		v, err := DecodeEvent(b, Phase1RuntimeConfig)
 		if err != nil {
 			return false, nil, nil
 		}
-		enc, err := v.Encode()
+		enc, err := v.Encode(Phase1RuntimeConfig)
 		return true, enc, err
 	}},
 	{"outbox", func(b []byte) (bool, []byte, error) {
@@ -46,27 +46,27 @@ var codecFamilies = []roundTripper{
 		return true, enc, err
 	}},
 	{"contract_effects", func(b []byte) (bool, []byte, error) {
-		v, err := DecodeContractEffects(b)
+		v, err := DecodeContractEffects(b, Phase1RuntimeConfig)
 		if err != nil {
 			return false, nil, nil
 		}
-		enc, err := v.Encode()
+		enc, err := v.Encode(Phase1RuntimeConfig)
 		return true, enc, err
 	}},
 	{"execution_result", func(b []byte) (bool, []byte, error) {
-		v, err := DecodeExecutionResult(b)
+		v, err := DecodeExecutionResult(b, Phase1RuntimeConfig)
 		if err != nil {
 			return false, nil, nil
 		}
-		enc, err := v.Encode()
+		enc, err := v.Encode(Phase1RuntimeConfig)
 		return true, enc, err
 	}},
 	{"input", func(b []byte) (bool, []byte, error) {
-		v, err := DecodeInput(b)
+		v, err := DecodeInput(b, Phase1RuntimeConfig)
 		if err != nil {
 			return false, nil, nil
 		}
-		enc, err := v.Encode()
+		enc, err := v.Encode(Phase1RuntimeConfig)
 		return true, enc, err
 	}},
 	{"asset_flow_summary", func(b []byte) (bool, []byte, error) {
@@ -94,11 +94,11 @@ var codecFamilies = []roundTripper{
 		return true, enc, err
 	}},
 	{"bundle", func(b []byte) (bool, []byte, error) {
-		records, err := DecodeBundle(b)
+		records, err := DecodeBundle(b, Phase1RuntimeConfig)
 		if err != nil {
 			return false, nil, nil
 		}
-		enc, err := EncodeBundle(records)
+		enc, err := EncodeBundle(records, Phase1RuntimeConfig)
 		return true, enc, err
 	}},
 	{"receipt_sidecar", func(b []byte) (bool, []byte, error) {
@@ -126,7 +126,7 @@ func sampleEncodings(t testing.TB) map[string][]byte {
 	out["frame"] = b
 
 	event := sampleEvent(0, 0)
-	b, err = event.Encode()
+	b, err = event.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,21 +140,21 @@ func sampleEncodings(t testing.TB) map[string][]byte {
 	out["outbox"] = b
 
 	ce := sampleContractEffects(0)
-	b, err = ce.Encode()
+	b, err = ce.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out["contract_effects"] = b
 
 	er := sampleExecutionResult(0)
-	b, err = er.Encode()
+	b, err = er.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out["execution_result"] = b
 
 	in := sampleInputs()[0]
-	b, err = in.Encode()
+	b, err = in.Encode(Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func sampleEncodings(t testing.TB) map[string][]byte {
 	out["batch_commitment"] = b
 
 	bundleRecords := sampleBundleRecords(t)
-	b, err = EncodeBundle(bundleRecords)
+	b, err = EncodeBundle(bundleRecords, Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,14 +222,14 @@ func FuzzCanonicalDecode(f *testing.F) {
 		addSeed("outbox", b)
 	}
 	for _, in := range sampleInputs() {
-		if b, err := in.Encode(); err == nil {
+		if b, err := in.Encode(Phase1RuntimeConfig); err == nil {
 			addSeed("input", b)
 		}
 	}
-	if b, err := sampleExecutionResult(5).Encode(); err == nil {
+	if b, err := sampleExecutionResult(5).Encode(Phase1RuntimeConfig); err == nil {
 		addSeed("execution_result", b)
 	}
-	if b, err := sampleEvent(3, 1).Encode(); err == nil {
+	if b, err := sampleEvent(3, 1).Encode(Phase1RuntimeConfig); err == nil {
 		addSeed("event", b)
 	}
 

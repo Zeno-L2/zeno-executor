@@ -13,33 +13,35 @@ const (
 	ReceiptVersion         uint16 = 1
 	OutboxVersion          uint16 = 1
 	DAModeVersion          uint16 = 1
+	RuntimeConfigVersion   uint16 = 1
 )
 
-// Limits enforced by the codec. The codec enforces no other size or
-// range check.
+// Limits enforced by the codec. Beyond these, the codec enforces only
+// the RuntimeConfig its encoders and decoders take.
 const (
-	MaxStateKeySize       = 32
+	MaxStateKeySize      = 32
+	MaxBatchInputs       = 64
+	MaxOutboxPayloadSize = 8 << 10
+	MaxAssetsPerBatch    = 16
+	// MaxMerkleProofDepth bounds the step count of a MerkleProof.
+	MaxMerkleProofDepth = 32
+)
+
+// The Phase 1 runtimeConfig bounds, which Phase1RuntimeConfig carries.
+// No encoder or decoder in this package reads them; each enforces the
+// RuntimeConfig it takes. Code that reads one directly enforces the
+// Phase 1 bound whatever its domain's runtimeConfig.
+const (
 	MaxStateValueSize     = 16 << 10
-	MaxBatchInputs        = 64
 	MaxEventsPerExecution = 64
 	MaxEventDataSize      = 1 << 10
 	MaxTopicsPerEvent     = 4
 	MaxOutboxPerExecution = 32
-	// MaxOutboxPerResult is the ExecutionResult outbox bound: the
-	// contract's own MaxOutboxPerExecution messages plus one slot for
-	// the runtime-emitted deposit refund, which sits outside the
-	// contract's own cap.
-	MaxOutboxPerResult   = MaxOutboxPerExecution + 1
-	MaxOutboxPayloadSize = 8 << 10
-	MaxAssetsPerBatch    = 16
-	MaxCallPayload       = 8 << 10
-	// MaxReturnData bounds an ExecutionResult's ReturnData, which on
-	// REVERT is the revert data. It does not bound a ContractEffects
-	// blob's ReturnData: an oversized one must decode, so that
-	// plugins/wasm's step 7 rejects it as RESULT_TOO_LARGE.
-	MaxReturnData = 4 << 10
-	// MaxMerkleProofDepth bounds the step count of a MerkleProof.
-	MaxMerkleProofDepth = 32
+	// MaxOutboxPerResult is MaxOutboxPerExecution plus the deposit
+	// refund's slot.
+	MaxOutboxPerResult = MaxOutboxPerExecution + 1
+	MaxCallPayload     = 8 << 10
+	MaxReturnData      = 4 << 10
 )
 
 // OutboxMessage kind ordinals.

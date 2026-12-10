@@ -199,8 +199,8 @@ const minOutboxEncodedSize = 32 + 8 + 4 + 1 + 32 + 4
 
 // writeOutboxList encodes a List<OutboxMessage> and enforces the index
 // rules shared by ContractEffects and ExecutionResult: count ≤ max
-// (the caller's bound: MaxOutboxPerExecution for a ContractEffects,
-// MaxOutboxPerResult for an ExecutionResult), ascending OutboxIndex
+// (the caller's bound: cfg.MaxOutboxPerExecution for a ContractEffects,
+// cfg.maxOutboxPerResult() for an ExecutionResult), ascending OutboxIndex
 // from 0 with no gaps, and InputIndex == globalInputIndex.
 func writeOutboxList(w *writer, messages []OutboxMessage, globalInputIndex uint64, max int) error {
 	if len(messages) > max {

@@ -185,11 +185,11 @@ func checkPerVector(t *testing.T, vec vectorJSON) {
 		t.Fatalf("B1: sha3(canonical_input_hex) = %s, want receipt.input_hash %s", gotInputHash, vec.Receipt.InputHash)
 	}
 	if vec.InputKind <= 7 {
-		decodedInput, err := codec.DecodeInput(canonical)
+		decodedInput, err := codec.DecodeInput(canonical, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("B1: DecodeInput: %v", err)
 		}
-		reEncoded, err := decodedInput.Encode()
+		reEncoded, err := decodedInput.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("B1: Encode: %v", err)
 		}
@@ -325,7 +325,7 @@ func checkExecutionResultBlob(t *testing.T, vec vectorJSON, prePaths []trie.Path
 	t.Helper()
 
 	blob := mustHex(t, vec.ExecutionResultBlobHex)
-	er, err := codec.DecodeExecutionResult(blob)
+	er, err := codec.DecodeExecutionResult(blob, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("B4: DecodeExecutionResult: %v", err)
 	}
@@ -348,7 +348,7 @@ func checkExecutionResultBlob(t *testing.T, vec vectorJSON, prePaths []trie.Path
 
 	eventElements := make([][]byte, len(er.Events))
 	for i, e := range er.Events {
-		b, err := e.Encode()
+		b, err := e.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("B4: Event.Encode: %v", err)
 		}
@@ -445,7 +445,7 @@ func blobDetail(t *testing.T, blobHex string) string {
 	if blobHex == "" {
 		return "no blob was returned"
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, blobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, blobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		return fmt.Sprintf("the returned blob does not decode (%v)", err)
 	}
@@ -467,7 +467,7 @@ func checkNonSuccess(t *testing.T, vec vectorJSON) {
 
 	if vec.ExecutionResultBlobHex != "" {
 		blob := mustHex(t, vec.ExecutionResultBlobHex)
-		er, err := codec.DecodeExecutionResult(blob)
+		er, err := codec.DecodeExecutionResult(blob, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("B5: DecodeExecutionResult: %v", err)
 		}
@@ -659,13 +659,13 @@ func checkCallEffects(t *testing.T, vec vectorJSON) {
 	}
 
 	blob := mustHex(t, vec.ContractEffectsBlobHex)
-	eff, err := codec.DecodeContractEffects(blob)
+	eff, err := codec.DecodeContractEffects(blob, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("C4: DecodeContractEffects: %v", err)
 	}
 
 	erBlob := mustHex(t, vec.ExecutionResultBlobHex)
-	er, err := codec.DecodeExecutionResult(erBlob)
+	er, err := codec.DecodeExecutionResult(erBlob, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("C4: DecodeExecutionResult: %v", err)
 	}
@@ -768,7 +768,7 @@ func quotaLeaf(t *testing.T, vec vectorJSON) (quotaKey string, purchased, used u
 // pre-state leaf counts as 0.
 func blobQuotaDelta(t *testing.T, vec vectorJSON) int64 {
 	t.Helper()
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("quota delta: DecodeContractEffects: %v", err)
 	}
@@ -795,7 +795,7 @@ func checkCallQuota(t *testing.T, vec vectorJSON) {
 	quotaKey, purchased, used := quotaLeaf(t, vec)
 	delta := blobQuotaDelta(t, vec)
 
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("C6: DecodeExecutionResult: %v", err)
 	}
@@ -818,7 +818,7 @@ func checkCallQuota(t *testing.T, vec vectorJSON) {
 		if !witnessed[quotaKey] {
 			t.Fatalf("C6: STORAGE_QUOTA_EXCEEDED: witness_keys is missing the quota key %s", quotaKey)
 		}
-		eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+		eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("C6: DecodeContractEffects: %v", err)
 		}
@@ -866,7 +866,7 @@ func checkCallRefund(t *testing.T, vec vectorJSON) {
 	}
 
 	erBlob := mustHex(t, vec.ExecutionResultBlobHex)
-	er, err := codec.DecodeExecutionResult(erBlob)
+	er, err := codec.DecodeExecutionResult(erBlob, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("C5: DecodeExecutionResult: %v", err)
 	}
@@ -926,11 +926,11 @@ func checkCallSuccessRefund(t *testing.T, vec vectorJSON) {
 		return
 	}
 
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("C5s: DecodeContractEffects: %v", err)
 	}
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("C5s: DecodeExecutionResult: %v", err)
 	}
@@ -1117,7 +1117,7 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 		}
 
 		erBlob := mustHex(t, vec.ExecutionResultBlobHex)
-		er, err := codec.DecodeExecutionResult(erBlob)
+		er, err := codec.DecodeExecutionResult(erBlob, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("deploy: kind 4: DecodeExecutionResult: %v", err)
 		}
@@ -1200,7 +1200,7 @@ func checkDeploy(t *testing.T, file vectorFile, vec vectorJSON) {
 			}
 
 			erBlob := mustHex(t, vec.ExecutionResultBlobHex)
-			er, err := codec.DecodeExecutionResult(erBlob)
+			er, err := codec.DecodeExecutionResult(erBlob, codec.Phase1RuntimeConfig)
 			if err != nil {
 				t.Fatalf("deploy: kind 5 SUCCESS: DecodeExecutionResult: %v", err)
 			}
@@ -1339,7 +1339,7 @@ func checkDeployNoEffect(t *testing.T, vec vectorJSON) {
 	if vec.ExecutionResultBlobHex == "" {
 		t.Fatalf("deploy: kind %d: execution_result_blob_hex is absent", vec.InputKind)
 	}
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("deploy: kind %d: DecodeExecutionResult: %v", vec.InputKind, err)
 	}
@@ -1428,7 +1428,7 @@ func checkOwnership(t *testing.T, vec vectorJSON) {
 		}
 
 		erBlob := mustHex(t, vec.ExecutionResultBlobHex)
-		er, err := codec.DecodeExecutionResult(erBlob)
+		er, err := codec.DecodeExecutionResult(erBlob, codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("ownership: SUCCESS: DecodeExecutionResult: %v", err)
 		}
@@ -1528,7 +1528,7 @@ func checkBuyStorage(t *testing.T, vec vectorJSON) {
 		if vec.Receipt.CodeHash != codeHashHex {
 			t.Fatalf("buy_storage: SUCCESS: receipt.code_hash = %s, want pre_state's 0x0001 leaf %s", vec.Receipt.CodeHash, codeHashHex)
 		}
-		er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+		er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("buy_storage: SUCCESS: DecodeExecutionResult: %v", err)
 		}
@@ -1731,7 +1731,7 @@ func checkN2DiscardNotVacuous(t *testing.T, vec vectorJSON) {
 		t.Fatalf("N2: contract_effects_blob_hex is absent")
 	}
 	blob := mustHex(t, vec.ContractEffectsBlobHex)
-	eff, err := codec.DecodeContractEffects(blob)
+	eff, err := codec.DecodeContractEffects(blob, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("N2: DecodeContractEffects: %v", err)
 	}
@@ -1805,7 +1805,7 @@ func checkPathGas(t *testing.T, vec vectorJSON, pages uint32, hostGas uint64, pa
 	if vec.ContractEffectsBlobHex == "" {
 		t.Fatalf("checkPathGas: contract_effects_blob_hex is absent")
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("checkPathGas: DecodeContractEffects: %v", err)
 	}
@@ -1832,7 +1832,7 @@ func checkPathGas(t *testing.T, vec vectorJSON, pages uint32, hostGas uint64, pa
 // the ordering is the runtime's, not the contract's.
 func checkEXEC006DescendingLocalKeys(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("INV-1: DecodeContractEffects: %v", err)
 	}
@@ -1847,7 +1847,7 @@ func checkEXEC006DescendingLocalKeys(t *testing.T, vec vectorJSON) {
 		}
 	}
 
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("INV-1: DecodeExecutionResult: %v", err)
 	}
@@ -1916,7 +1916,7 @@ func checkEXECDEP3ClaimExceedsDeposit(t *testing.T, vec vectorJSON) {
 	if vec.ContractEffectsBlobHex == "" {
 		t.Fatalf("INV-4: contract_effects_blob_hex is absent")
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("INV-4: DecodeContractEffects: %v", err)
 	}
@@ -1943,7 +1943,7 @@ func checkEXECDEP4ZeroDepositNonZeroClaim(t *testing.T, vec vectorJSON) {
 	if vec.ContractEffectsBlobHex == "" {
 		t.Fatalf("INV-5: contract_effects_blob_hex is absent")
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("INV-5: DecodeContractEffects: %v", err)
 	}
@@ -1959,7 +1959,7 @@ func checkCVOUTBOX1UndecodableBlob(t *testing.T, vec vectorJSON) {
 	if vec.ContractEffectsBlobHex == "" {
 		t.Fatalf("INV-6: contract_effects_blob_hex is absent")
 	}
-	_, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	_, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if !errors.Is(err, codec.ErrNonEmptyWithdrawalPayload) {
 		t.Fatalf("INV-6: DecodeContractEffects err = %v, want errors.Is(..., ErrNonEmptyWithdrawalPayload)", err)
 	}
@@ -1973,10 +1973,10 @@ func checkCVROOTS1RootsBlob(t *testing.T, vec vectorJSON) {
 		t.Fatalf("INV-7: contract_effects_blob_hex is absent")
 	}
 	raw := mustHex(t, vec.ContractEffectsBlobHex)
-	if _, err := codec.DecodeExecutionResult(raw); err != nil {
+	if _, err := codec.DecodeExecutionResult(raw, codec.Phase1RuntimeConfig); err != nil {
 		t.Fatalf("INV-7: DecodeExecutionResult: %v, want success", err)
 	}
-	if _, err := codec.DecodeContractEffects(raw); err == nil {
+	if _, err := codec.DecodeContractEffects(raw, codec.Phase1RuntimeConfig); err == nil {
 		t.Fatalf("INV-7: DecodeContractEffects succeeded, want failure")
 	}
 }
@@ -1985,7 +1985,7 @@ func checkCVROOTS1RootsBlob(t *testing.T, vec vectorJSON) {
 // equal.
 func checkCVDUPKEY1DuplicateLocalKeys(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("INV-8: DecodeContractEffects: %v", err)
 	}
@@ -2004,7 +2004,7 @@ func checkCVDUPKEY1DuplicateLocalKeys(t *testing.T, vec vectorJSON) {
 // non-empty ReturnData, so the discard is not vacuous.
 func checkCVUNAUTH1ReservedKeyDiscardNotVacuous(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("INV-9: DecodeContractEffects: %v", err)
 	}
@@ -2038,7 +2038,7 @@ func checkCVUNAUTH1ReservedKeyDiscardNotVacuous(t *testing.T, vec vectorJSON) {
 // codec.MaxReturnData.
 func checkCVRTLRETURN1ReturnDataOversized(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("INV-10: DecodeContractEffects: %v", err)
 	}
@@ -2053,7 +2053,7 @@ func checkCVRTLRETURN1ReturnDataOversized(t *testing.T, vec vectorJSON) {
 // non-zero (so a refund exists to push it over).
 func checkCVRTLRESULT1ResultTooLargeFromRefund(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("INV-11: DecodeContractEffects: %v", err)
 	}
@@ -2068,8 +2068,8 @@ func checkCVRTLRESULT1ResultTooLargeFromRefund(t *testing.T, vec vectorJSON) {
 	for _, e := range eff.StateDiff {
 		contractOnly += 36 + len(e.Value)
 	}
-	if contractOnly > MaxExecutionResult {
-		t.Fatalf("INV-11: contract-only ExecutionResult length %d > MaxExecutionResult %d, want <=", contractOnly, MaxExecutionResult)
+	if contractOnly > int(codec.Phase1RuntimeConfig.MaxExecutionResult) {
+		t.Fatalf("INV-11: contract-only ExecutionResult length %d > MaxExecutionResult %d, want <=", contractOnly, int(codec.Phase1RuntimeConfig.MaxExecutionResult))
 	}
 	if vec.Input == nil || vec.Input.DepositAmount == "" || vec.Input.DepositAmount == zeroHashHex {
 		t.Fatalf("INV-11: input.deposit_amount is zero, want non-zero (a refund must exist)")
@@ -2121,7 +2121,7 @@ func checkCVOOG4(t *testing.T, vec vectorJSON) {
 	if vec.ContractEffectsBlobHex == "" {
 		t.Fatalf("INV-15: contract_effects_blob_hex is absent, want present")
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("INV-15: DecodeContractEffects: %v", err)
 	}
@@ -2166,7 +2166,7 @@ func checkCVASSETSBase(t *testing.T, vec vectorJSON) []codec.AssetID {
 	if vec.ContractEffectsBlobHex == "" {
 		t.Fatalf("CV-ASSETS: contract_effects_blob_hex is absent")
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-ASSETS: DecodeContractEffects: %v", err)
 	}
@@ -2252,7 +2252,7 @@ func checkCVASSETS2(t *testing.T, vec vectorJSON) {
 // non-empty yet nets to a zero quota delta, so step 6a reads no quota leaf.
 func checkCVQUOTA4ZeroDelta(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-QUOTA-4: DecodeContractEffects: %v", err)
 	}
@@ -2268,7 +2268,7 @@ func checkCVQUOTA4ZeroDelta(t *testing.T, vec vectorJSON) {
 // carries the reserved local key 0x0005.
 func checkCVQUOTA5ReservedQuotaKey(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-QUOTA-5: DecodeContractEffects: %v", err)
 	}
@@ -2293,7 +2293,7 @@ func capOf(t *testing.T, vec vectorJSON, asset string) *big.Int {
 // withdrawalsOf returns the L1Withdrawal messages of vec's ContractEffects blob, in order.
 func withdrawalsOf(t *testing.T, vec vectorJSON) []codec.L1Withdrawal {
 	t.Helper()
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("%s: DecodeContractEffects: %v", vec.ID, err)
 	}
@@ -2625,7 +2625,7 @@ func checkCVCAP7(t *testing.T, vec vectorJSON) {
 	if !over {
 		t.Fatalf("CV-CAP-7: no asset is over its cap")
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-CAP-7: DecodeContractEffects: %v", err)
 	}
@@ -2864,15 +2864,15 @@ func checkOneDefect(t *testing.T, vec vectorJSON, wantErr error, repair func(blo
 		t.Fatalf("%s: gas_used %d, want the metered gas %d", vec.ID, vec.GasUsed, want)
 	}
 	blob := mustHex(t, vec.ContractEffectsBlobHex)
-	if _, err := codec.DecodeContractEffects(blob); !errors.Is(err, wantErr) {
+	if _, err := codec.DecodeContractEffects(blob, codec.Phase1RuntimeConfig); !errors.Is(err, wantErr) {
 		t.Fatalf("%s: DecodeContractEffects error = %v, want errors.Is(..., %v)", vec.ID, err, wantErr)
 	}
 	repaired := repair(append([]byte(nil), blob...))
-	eff, err := codec.DecodeContractEffects(repaired)
+	eff, err := codec.DecodeContractEffects(repaired, codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("%s: DecodeContractEffects of the repaired blob: %v", vec.ID, err)
 	}
-	again, err := eff.Encode()
+	again, err := eff.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("%s: Encode of the repaired blob: %v", vec.ID, err)
 	}
@@ -2978,10 +2978,10 @@ func checkCVORDER5(t *testing.T, vec vectorJSON) {
 		t.Fatalf("CV-ORDER-5: status %s, want RUNTIME_FAULT", vec.Status)
 	}
 	blob := mustHex(t, vec.ContractEffectsBlobHex)
-	if _, err := codec.DecodeContractEffects(blob); !errors.Is(err, codec.ErrTrailingBytes) {
+	if _, err := codec.DecodeContractEffects(blob, codec.Phase1RuntimeConfig); !errors.Is(err, codec.ErrTrailingBytes) {
 		t.Fatalf("CV-ORDER-5: DecodeContractEffects error = %v, want ErrTrailingBytes", err)
 	}
-	eff, err := codec.DecodeContractEffects(blob[:len(blob)-1])
+	eff, err := codec.DecodeContractEffects(blob[:len(blob)-1], codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-ORDER-5: DecodeContractEffects without the trailing byte: %v", err)
 	}
@@ -3267,7 +3267,7 @@ func checkCVLIMIT4(t *testing.T, vec vectorJSON) {
 	t.Helper()
 	checkOneDefect(t, vec, codec.ErrLimitExceeded, func(b []byte) []byte {
 		n := len(b)
-		extra, err := codec.DecodeEvent(b[n-92 : n-40])
+		extra, err := codec.DecodeEvent(b[n-92:n-40], codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("CV-LIMIT-4: the 65th event does not decode: %v", err)
 		}
@@ -3278,6 +3278,16 @@ func checkCVLIMIT4(t *testing.T, vec vectorJSON) {
 		binary.BigEndian.PutUint32(out[14:18], 64)
 		return out
 	})
+
+	cfg := codec.Phase1RuntimeConfig
+	cfg.MaxEventsPerExecution = codec.MaxEventsPerExecution + 1
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), cfg)
+	if err != nil {
+		t.Fatalf("CV-LIMIT-4: DecodeContractEffects under max_events_per_execution %d: %v", cfg.MaxEventsPerExecution, err)
+	}
+	if len(eff.Events) != codec.MaxEventsPerExecution+1 {
+		t.Fatalf("CV-LIMIT-4: %d events under max_events_per_execution %d, want %d", len(eff.Events), cfg.MaxEventsPerExecution, codec.MaxEventsPerExecution+1)
+	}
 }
 
 // checkCVLIMIT5 pins the 64 events that are accepted.
@@ -3286,6 +3296,15 @@ func checkCVLIMIT5(t *testing.T, vec vectorJSON) {
 	eff := checkConditions(t, vec, "SUCCESS", noConditions())
 	if len(eff.Events) != codec.MaxEventsPerExecution {
 		t.Fatalf("CV-LIMIT-5: %d events, want %d", len(eff.Events), codec.MaxEventsPerExecution)
+	}
+
+	cfg := codec.Phase1RuntimeConfig
+	cfg.MaxEventsPerExecution = codec.MaxEventsPerExecution - 1
+	if _, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), cfg); !errors.Is(err, codec.ErrLimitExceeded) {
+		t.Fatalf("CV-LIMIT-5: DecodeContractEffects under max_events_per_execution %d: %v, want ErrLimitExceeded", cfg.MaxEventsPerExecution, err)
+	}
+	if _, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), cfg); !errors.Is(err, codec.ErrLimitExceeded) {
+		t.Fatalf("CV-LIMIT-5: DecodeExecutionResult under max_events_per_execution %d: %v, want ErrLimitExceeded", cfg.MaxEventsPerExecution, err)
 	}
 }
 
@@ -3498,7 +3517,7 @@ func checkCVDECODE19(t *testing.T, vec vectorJSON) {
 // the one entry (key, value), a nil value meaning the EMPTY sentinel.
 func checkStateDiffResult(t *testing.T, vec vectorJSON, key string, value []byte) {
 	t.Helper()
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("%s: DecodeExecutionResult: %v", vec.ID, err)
 	}
@@ -3660,7 +3679,7 @@ func checkEXECDEP6(t *testing.T, vec vectorJSON) {
 	if claim.Sign() <= 0 || claim.Cmp(deposit) >= 0 {
 		t.Fatalf("EXEC-DEP-6: claim %s, want 0 < claim < deposit %s", claim, deposit)
 	}
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("EXEC-DEP-6: DecodeExecutionResult: %v", err)
 	}
@@ -3692,14 +3711,14 @@ func checkCVFRAME1(t *testing.T, vec vectorJSON) {
 	if vec.Status != "SUCCESS" {
 		t.Fatalf("CV-FRAME-1: status %s, want SUCCESS", vec.Status)
 	}
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-FRAME-1: DecodeExecutionResult: %v", err)
 	}
 	if want := mustHex(t, vec.MomentumHash); !bytes.Equal(er.ReturnData, want) {
 		t.Fatalf("CV-FRAME-1: ReturnData %x, want the momentum hash %x", er.ReturnData, want)
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-FRAME-1: DecodeContractEffects: %v", err)
 	}
@@ -3819,7 +3838,7 @@ func checkRevertData(t *testing.T, vec vectorJSON, n int) {
 	if vec.ExecutionResultBlobHex == "" {
 		t.Fatalf("%s: execution_result_blob_hex is absent", vec.ID)
 	}
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("%s: DecodeExecutionResult: %v", vec.ID, err)
 	}
@@ -4010,7 +4029,7 @@ func checkConditions(t *testing.T, vec vectorJSON, status string, want blobCondi
 	if vec.Status != status {
 		t.Fatalf("%s: status %s, want %s", vec.ID, vec.Status, status)
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("%s: DecodeContractEffects: %v", vec.ID, err)
 	}
@@ -4999,7 +5018,7 @@ func checkCVFRAME2(t *testing.T, vec vectorJSON) {
 	if len(frame) != 258 {
 		t.Fatalf("CV-FRAME-2: input frame has %d bytes, want 258", len(frame))
 	}
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-FRAME-2: DecodeExecutionResult: %v", err)
 	}
@@ -5079,7 +5098,7 @@ func checkCVREAD5(t *testing.T, vec vectorJSON) {
 func checkCVREAD6(t *testing.T, vec vectorJSON) {
 	requireStatus(t, vec, "SUCCESS")
 	v := requireValue8(t, vec)
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-READ-6: DecodeExecutionResult: %v", err)
 	}
@@ -5104,7 +5123,7 @@ func checkCVREAD7(t *testing.T, vec vectorJSON) {
 
 func checkCVEVENTS1(t *testing.T, vec vectorJSON) {
 	requireStatus(t, vec, "SUCCESS")
-	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex))
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("CV-EVENTS-1: DecodeExecutionResult: %v", err)
 	}
@@ -5117,7 +5136,7 @@ func checkCVEVENTS1(t *testing.T, vec vectorJSON) {
 		if e.EventIndex != uint32(i) {
 			t.Fatalf("CV-EVENTS-1: event %d has event_index %d", i, e.EventIndex)
 		}
-		b, err := e.Encode()
+		b, err := e.Encode(codec.Phase1RuntimeConfig)
 		if err != nil {
 			t.Fatalf("CV-EVENTS-1: Encode event %d: %v", i, err)
 		}
@@ -5150,7 +5169,7 @@ func checkEXECDEP12(t *testing.T, vec vectorJSON) {
 	if vec.Input == nil || new(big.Int).SetBytes(mustHex(t, vec.Input.DepositAmount)).Cmp(big.NewInt(1000)) != 0 {
 		t.Fatalf("EXEC-DEP-12: input.deposit_amount is not 1000")
 	}
-	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex))
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("EXEC-DEP-12: DecodeContractEffects: %v", err)
 	}

@@ -52,6 +52,9 @@ type Config struct {
 	Bundles      BundleStore
 	Receipts     ReceiptStore
 	FirstBatchID uint64
+	// RuntimeConfig is the domain's runtimeConfig, under which every
+	// encoding of a batch is built.
+	RuntimeConfig codec.RuntimeConfig
 }
 
 // Batch is one built, self-verified batch. The commitment carries DAHash and the roots; Bundle
@@ -137,6 +140,9 @@ func New(cfg Config) (*Driver, error) {
 	}
 	if cfg.Receipts == nil {
 		return nil, errors.New("batch: Config.Receipts is nil")
+	}
+	if cfg.RuntimeConfig == (codec.RuntimeConfig{}) {
+		return nil, errors.New("batch: Config.RuntimeConfig is zero")
 	}
 	return &Driver{cfg: cfg, batchID: cfg.FirstBatchID}, nil
 }
@@ -412,14 +418,14 @@ func (d *Driver) computeRecord(in ledger.Input) (applied, error) {
 	}
 	rec.preStateRoot = pre
 
-	inputData, err := codec.CanonicalInput(in.Payload)
+	inputData, err := codec.CanonicalInput(in.Payload, d.cfg.RuntimeConfig)
 	if err != nil {
 		return applied{}, fmt.Errorf("batch: canonical input: %w", err)
 	}
 	rec.inputData = inputData
 	rec.inputHash = hashOf(crypto.Hash(inputData))
 
-	ci, err := codec.DecodeInput(inputData)
+	ci, err := codec.DecodeInput(inputData, d.cfg.RuntimeConfig)
 	switch {
 	case err == nil:
 		rec.depositAsset, rec.depositAmount = depositOf(ci.Args)
@@ -533,7 +539,7 @@ func (d *Driver) finishApply(rec applied) (applied, error) {
 		ReturnData:       rec.eff.ReturnData,
 		ClaimedDeposit:   rec.eff.ClaimedDeposit,
 	}
-	encoded, err := result.Encode()
+	encoded, err := result.Encode(d.cfg.RuntimeConfig)
 	if err != nil {
 		return applied{}, fmt.Errorf("batch: encode execution result: %w", err)
 	}

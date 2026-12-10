@@ -201,7 +201,7 @@ func TestSessionCallResult(t *testing.T) {
 			Target:         codec.L1Withdrawal{RecipientL1: mustAddr(t, recipientHex), Asset: asset, Amount: u256Of(7)},
 		}},
 		ClaimedDeposit: u256Of(400),
-	}.Encode()
+	}.Encode(codec.Phase1RuntimeConfig)
 	if err != nil {
 		t.Fatalf("encode effects: %v", err)
 	}
@@ -498,12 +498,13 @@ func TestSessionBudgetedRefusesLimitAboveMaxInputGas(t *testing.T) {
 	}
 	s.budgeted, s.gasLeft = true, 300_000_000
 
-	got := call(wasm.MaxInputGas + 1)
-	if errKind(t, got) != "bad_command" || !strings.Contains(got, "MaxInputGas") {
-		t.Fatalf("call above MaxInputGas = %s, want a bad_command naming MaxInputGas", got)
+	maxInputGas := codec.Phase1RuntimeConfig.MaxInputGas
+	got := call(maxInputGas + 1)
+	if errKind(t, got) != "bad_command" || !strings.Contains(got, "max_input_gas") {
+		t.Fatalf("call above max_input_gas = %s, want a bad_command naming max_input_gas", got)
 	}
-	if got := call(wasm.MaxInputGas); strings.Contains(got, `"error"`) {
-		t.Fatalf("call at MaxInputGas = %s, want a receipt", got)
+	if got := call(maxInputGas); strings.Contains(got, `"error"`) {
+		t.Fatalf("call at max_input_gas = %s, want a receipt", got)
 	}
 }
 

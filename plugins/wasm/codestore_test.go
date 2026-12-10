@@ -354,7 +354,7 @@ func simPlugin(t *testing.T, modules map[types.Hash][]byte, calls *int) *Plugin 
 		*calls++
 		m, ok := modules[h]
 		return m, ok, nil
-	}})
+	}, RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -430,7 +430,7 @@ func TestSimulateModePlugin(t *testing.T) {
 	t.Run("fetch error", func(t *testing.T) {
 		p, err := New(Config{NetworkName: "testnet", FetchModule: func(types.Hash) ([]byte, bool, error) {
 			return nil, false, errors.New("boom")
-		}})
+		}, RuntimeConfig: codec.Phase1RuntimeConfig})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -476,7 +476,7 @@ func TestSimulateModeEviction(t *testing.T) {
 			return b.raw, true, nil
 		}
 		return nil, false, nil
-	}})
+	}, RuntimeConfig: codec.Phase1RuntimeConfig})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,8 +517,8 @@ func TestSimulateModeRefusals(t *testing.T) {
 		t.Errorf("kind 4 Apply: %v", err)
 	}
 
-	if _, err := New(Config{NetworkName: "testnet", FetchModule: noFetch, CodeStorePath: t.TempDir()}); err == nil {
-		t.Error("New accepted FetchModule with CodeStorePath")
+	if _, err := New(Config{NetworkName: "testnet", FetchModule: noFetch, CodeStorePath: t.TempDir(), RuntimeConfig: codec.Phase1RuntimeConfig}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Errorf("New with FetchModule and CodeStorePath: %v, want an error containing %q", err, "mutually exclusive")
 	}
 }
 
