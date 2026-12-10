@@ -156,7 +156,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, nil,
 		func(idx uint64) []byte {
 			eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: []codec.OutboxMessage{minimalDelivery(idx, 0)}}
-			return corruptBlob(t, eff, codec.ErrInvalidKind, func(b []byte) []byte {
+			return corruptBlob(t, eff, codec.ErrInvalidAssetID, func(b []byte) []byte {
 				b[66] = 2
 				return b
 			})
@@ -361,7 +361,7 @@ func blobVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 		codec.StatusRuntimeFault, callPlasmaLimit, nil, capsOfOne(),
 		func(idx uint64) []byte {
 			eff := codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, Outbox: []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 0)}}
-			return corruptBlob(t, eff, codec.ErrInvalidKind, func(b []byte) []byte {
+			return corruptBlob(t, eff, codec.ErrInvalidAssetID, func(b []byte) []byte {
 				b[66] = 2
 				return b
 			})

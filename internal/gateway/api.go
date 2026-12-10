@@ -454,6 +454,11 @@ func outboxJSONOf(m codec.OutboxMessage) (outboxJSON, error) {
 		asset := hexBytes(t.Asset[:])
 		amount := new(big.Int).SetBytes(t.Amount[:]).String()
 		out.Recipient, out.AssetID, out.Amount = &t.RecipientL1, &asset, &amount
+	case codec.L1Burn:
+		out.Kind = "L1_BURN"
+		asset := hexBytes(t.Asset[:])
+		amount := new(big.Int).SetBytes(t.Amount[:]).String()
+		out.AssetID, out.Amount = &asset, &amount
 	default:
 		return outboxJSON{}, fmt.Errorf("outbox message of unknown kind %d", m.Target.Kind())
 	}

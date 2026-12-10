@@ -218,6 +218,9 @@ func FuzzCanonicalDecode(f *testing.F) {
 	if b, err := sampleL1Withdrawal(0, 0).Encode(); err == nil {
 		addSeed("outbox", b)
 	}
+	if b, err := sampleL1Burn(0, 0).Encode(); err == nil {
+		addSeed("outbox", b)
+	}
 	for _, in := range sampleInputs() {
 		if b, err := in.Encode(); err == nil {
 			addSeed("input", b)

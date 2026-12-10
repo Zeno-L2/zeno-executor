@@ -35,6 +35,16 @@ type L1Withdrawal struct {
 // Kind returns KindL1Withdrawal.
 func (L1Withdrawal) Kind() uint8 { return KindL1Withdrawal }
 
+// L1Burn is the kind==2 branch: a runtime's layer-two fee burn, which
+// Settlement burns on relay. It has no destination.
+type L1Burn struct {
+	Asset  AssetID
+	Amount U256
+}
+
+// Kind returns KindL1Burn.
+func (L1Burn) Kind() uint8 { return KindL1Burn }
+
 // OutboxMessage is one asynchronous message destined for L1 or
 // another domain.
 type OutboxMessage struct {
@@ -73,11 +83,14 @@ func encodeOutboxMessageBody(w *writer, m OutboxMessage) error {
 		return ErrInvalidKind
 	}
 	kind := m.Target.Kind()
-	if kind != KindL2Delivery && kind != KindL1Withdrawal {
+	if kind != KindL2Delivery && kind != KindL1Withdrawal && kind != KindL1Burn {
 		return ErrInvalidKind
 	}
 	if kind == KindL1Withdrawal && len(m.Payload) != 0 {
 		return ErrNonEmptyWithdrawalPayload
+	}
+	if kind == KindL1Burn && len(m.Payload) != 0 {
+		return ErrNonEmptyBurnPayload
 	}
 	if len(m.Payload) > MaxOutboxPayloadSize {
 		return ErrLimitExceeded
@@ -96,6 +109,12 @@ func encodeOutboxMessageBody(w *writer, m OutboxMessage) error {
 			return err
 		}
 		w.address(target.RecipientL1)
+		w.raw(target.Asset[:])
+		w.u256(target.Amount)
+	case L1Burn:
+		if err := target.Asset.Validate(); err != nil {
+			return err
+		}
 		w.raw(target.Asset[:])
 		w.u256(target.Amount)
 	default:
@@ -145,6 +164,16 @@ func decodeOutboxMessageBody(r *reader) (OutboxMessage, error) {
 			return m, err
 		}
 		m.Target = L1Withdrawal{RecipientL1: recipient, Asset: asset, Amount: amount}
+	case KindL1Burn:
+		asset, err := r.assetID()
+		if err != nil {
+			return m, err
+		}
+		amount, err := r.u256()
+		if err != nil {
+			return m, err
+		}
+		m.Target = L1Burn{Asset: asset, Amount: amount}
 	default:
 		return m, ErrInvalidKind
 	}
@@ -155,6 +184,9 @@ func decodeOutboxMessageBody(r *reader) (OutboxMessage, error) {
 	}
 	if kind == KindL1Withdrawal && len(payload) != 0 {
 		return m, ErrNonEmptyWithdrawalPayload
+	}
+	if kind == KindL1Burn && len(payload) != 0 {
+		return m, ErrNonEmptyBurnPayload
 	}
 	m.Payload = payload
 	return m, nil

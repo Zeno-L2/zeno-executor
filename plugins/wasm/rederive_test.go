@@ -3176,7 +3176,7 @@ func checkCVDECODE6(t *testing.T, vec vectorJSON) {
 // checkCVDECODE7 pins the outbox kind byte at [66].
 func checkCVDECODE7(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	checkOneDefect(t, vec, codec.ErrInvalidKind, func(b []byte) []byte {
+	checkOneDefect(t, vec, codec.ErrInvalidAssetID, func(b []byte) []byte {
 		b[66] = 0
 		return b
 	})
@@ -3420,7 +3420,7 @@ func checkCVDECODE14(t *testing.T, vec vectorJSON) {
 // checkCVDECODE15 pins kind 2 at [66] on a withdrawal-shaped body: the repair to kind 1 decodes.
 func checkCVDECODE15(t *testing.T, vec vectorJSON) {
 	t.Helper()
-	checkOneDefect(t, vec, codec.ErrInvalidKind, func(b []byte) []byte {
+	checkOneDefect(t, vec, codec.ErrInvalidAssetID, func(b []byte) []byte {
 		if b[66] != 2 {
 			t.Fatalf("CV-DECODE-15: kind %d, want 2", b[66])
 		}

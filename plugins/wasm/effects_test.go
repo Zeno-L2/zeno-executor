@@ -502,6 +502,38 @@ func TestSettleAttribution(t *testing.T) {
 			t.Fatalf("Status = %v, want StatusRuntimeFault (2a precedes step 3)", got.Status)
 		}
 	})
+
+	burn := func(eff codec.ContractEffects) codec.ContractEffects {
+		eff.Outbox = append(eff.Outbox, codec.OutboxMessage{
+			SourceContract: s.ContractID, InputIndex: s.GlobalInputIndex, OutboxIndex: 1,
+			Target: codec.L1Burn{Asset: codec.AssetIDFromZTS(types.ZnnTokenStandard), Amount: u256(5)},
+		})
+		return eff
+	}
+
+	t.Run("OutboxBurn", func(t *testing.T) {
+		eff := burn(validEffects(s, 500))
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
+		if err != nil {
+			t.Fatalf("settle: %v", err)
+		}
+		if got.Status != codec.StatusRuntimeFault || got.GasUsed != blobMetered(t, metered, eff) {
+			t.Fatalf("Status/GasUsed = %v/%d, want RuntimeFault/%d", got.Status, got.GasUsed, blobMetered(t, metered, eff))
+		}
+		assertRefundOnlyShape(t, s, got)
+	})
+
+	t.Run("OutboxBurnPrecedesReservedKeyCheck", func(t *testing.T) {
+		eff := burn(validEffects(s, 500))
+		eff.StateDiff = []codec.LocalStateDiffEntry{{LocalKey: keyCodeHash, Value: []byte{1}}}
+		got, err := s.settle(engine.Outcome{Kind: engine.Returned, GasUsed: metered, ResultBlob: encodeEffects(t, eff)})
+		if err != nil {
+			t.Fatalf("settle: %v", err)
+		}
+		if got.Status != codec.StatusRuntimeFault {
+			t.Fatalf("Status = %v, want StatusRuntimeFault (step 2 precedes step 3)", got.Status)
+		}
+	})
 }
 
 func TestSettleDuplicateDerivedKeys(t *testing.T) {
