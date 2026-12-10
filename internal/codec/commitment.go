@@ -74,6 +74,16 @@ func (c BatchCommitment) Encode() ([]byte, error) {
 	}
 
 	w := &writer{}
+	if err := writeBatchCommitment(w, c); err != nil {
+		return nil, err
+	}
+	return w.buf, nil
+}
+
+// writeBatchCommitment writes c's fields in wire order. It checks only
+// the asset flow summary, through encodeAssetFlowSummaryBody; the
+// version, DAMode, submittedAtHeight and proofData checks are Encode's.
+func writeBatchCommitment(w *writer, c BatchCommitment) error {
 	w.u16(c.Versions.ProtocolVersion)
 	w.u16(c.Versions.OutboxVersion)
 	w.u16(c.Versions.DAModeVersion)
@@ -90,11 +100,11 @@ func (c BatchCommitment) Encode() ([]byte, error) {
 	w.address(c.ExecutorID)
 	w.u64(c.SubmittedAtHeight)
 	if err := encodeAssetFlowSummaryBody(w, c.AssetFlowSummary); err != nil {
-		return nil, fmt.Errorf("codec: encode batch commitment: %w", err)
+		return fmt.Errorf("codec: encode batch commitment: %w", err)
 	}
 	w.u256(c.FeeTotal)
 	w.bytes(c.ProofData)
-	return w.buf, nil
+	return nil
 }
 
 // DecodeBatchCommitment decodes a canonical BatchCommitment.

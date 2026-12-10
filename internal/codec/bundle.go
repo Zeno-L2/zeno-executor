@@ -26,6 +26,20 @@ const (
 	WitnessLengthAndHash WitnessForm = 2
 )
 
+// WitnessFormOf returns the form of a key's witness entry: absent when
+// the key is absent from the input's pre-state, the value when the
+// input read the key, and its length and hash otherwise.
+func WitnessFormOf(present, read bool) WitnessForm {
+	switch {
+	case !present:
+		return WitnessAbsent
+	case read:
+		return WitnessValue
+	default:
+		return WitnessLengthAndHash
+	}
+}
+
 // WitnessEntry is one SMT witness in a DA bundle record: a proof of a
 // key against the input's pre-state, with the key's value in the form
 // Form names.

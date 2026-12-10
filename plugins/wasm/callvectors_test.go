@@ -2033,6 +2033,136 @@ func callVectors(t *testing.T) []vectorSpec {
 	specs = append(specs, stackVectors(t, nextIndex)...)
 	specs = append(specs, grammarVectors(t, nextIndex)...)
 	specs = append(specs, gasPathVectors(t, nextIndex)...)
+	specs = append(specs, witnessFormVectors(t, nextIndex)...)
+
+	{
+		idx := nextIndex()
+		payload := make([]byte, codec.Phase1RuntimeConfig().MaxCallPayload+1)
+		for i := range payload {
+			payload[i] = byte(i + 1)
+		}
+		ctx, args := chunkedInput(stdCtx(idx), cid2, payload)
+		// The contract returns what it finds in its frame: the u32
+		// payload length and first 4 payload bytes (frame offset
+		// 250), then the last 16 frame bytes. The 8447-byte frame
+		// starts at offset 0 and its payload at 254, so the blob
+		// sits past the frame.
+		const (
+			chunkedBlobOffset = 16384
+			frameLenOffset    = 250
+			frameTailOffset   = 254 + 8193 - 16
+		)
+		sentinel := bytes.Repeat([]byte{0xEE}, 24)
+		blob := encodeEffects(t, codec.ContractEffects{
+			Version:          codec.ExecutionResultVersion,
+			GlobalInputIndex: idx,
+			ReturnData:       sentinel,
+		})
+		if n := bytes.Count(blob, sentinel); n != 1 {
+			t.Fatalf("CV-CHUNKED-CALL-1: the sentinel occurs %d times in the blob, want 1", n)
+		}
+		at := uint32(bytes.Index(blob, sentinel))
+		body := frameCopy(chunkedBlobOffset+at, frameLenOffset, 1)
+		body = append(body, frameCopy(chunkedBlobOffset+at+8, frameTailOffset, 2)...)
+		body = append(body, returnBlobBody(chunkedBlobOffset, len(blob))...)
+		mod := buildWasmModule(runModuleSpec(nil, 1, []byte{0x00}, body, []dataSeg{{offset: chunkedBlobOffset, bytes: blob}}))
+		specs = append(specs, vectorSpec{
+			ID:         "CV-CHUNKED-CALL-1",
+			Purpose:    "a kind-8 input to a deployed contract: the contract runs with the assembled bytes, one more than `max_call_payload` allows a `CallL2`, as its frame payload and no deposit: `SUCCESS`, and the contract returns the payload's length, its first 4 bytes and its last 16 bytes",
+			Shape:      "call",
+			BatchID:    2,
+			Ctx:        ctx,
+			Args:       args,
+			ContractID: cid2,
+			Module:     mod,
+			WantStatus: codec.StatusSuccess,
+		})
+	}
+
+	return specs
+}
+
+// witnessFormVectors returns the vectors for the length-and-hash
+// witness form, drawing their indices from nextIndex.
+func witnessFormVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	var specs []vectorSpec
+
+	keyA := []byte("keyA")
+	keyD := []byte("keyD")
+	const (
+		keyAOffset     = 1024
+		formBlobOffset = 1056
+		witnessOutPtr  = 2048
+	)
+	pathA := derive(cid2, keyA)
+	pathD := derive(cid2, keyD)
+	valueA := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	valueD := []byte{1, 2, 3, 4}
+
+	{
+		idx := nextIndex()
+		blob := encodeEffects(t, codec.ContractEffects{
+			Version:          codec.ExecutionResultVersion,
+			GlobalInputIndex: idx,
+			StateDiff:        []codec.LocalStateDiffEntry{{LocalKey: keyD, Value: []byte{4, 3, 2, 1}}},
+		})
+		body := []byte{0x41}
+		body = appendVarS64(body, keyAOffset)
+		body = append(body, 0x41)
+		body = appendVarS64(body, int64(len(keyA)))
+		body = append(body, 0x10, 0x00, 0x1A) // storage_len(A); drop
+		body = append(body, returnBlobBody(formBlobOffset, len(blob))...)
+		mod := buildWasmModule(runModuleSpec([]string{"storage_len"}, 1, []byte{0x00}, body,
+			[]dataSeg{{offset: keyAOffset, bytes: keyA}, {offset: formBlobOffset, bytes: blob}}))
+		specs = append(specs, vectorSpec{
+			ID:            "CV-WITNESS-2",
+			Purpose:       "`storage_len` of a present A and a `StateDiff` overwriting a present D that the run never reads (only the quota step takes its length), with no net growth: `SUCCESS`; A and D take the length-and-hash witness form 2, the two code-hash keys form 1, and the quota key is not in `witness_keys`",
+			Shape:         "call",
+			BatchID:       2,
+			Ctx:           stdCtx(idx),
+			Args:          codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
+			ContractID:    cid2,
+			Module:        mod,
+			ExtraPreState: seedQuota(cid2, map[domain.Path][]byte{pathA: valueA, pathD: valueD}, vectorQuota),
+			WantStatus:    codec.StatusSuccess,
+		})
+	}
+
+	{
+		idx := nextIndex()
+		blob := encodeEffects(t, codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx})
+		var body []byte
+		i32 := func(v int64) {
+			body = append(body, 0x41)
+			body = appendVarS64(body, v)
+		}
+		i32(keyAOffset)
+		i32(int64(len(keyA)))
+		i32(witnessOutPtr)
+		i32(32)
+		body = append(body, 0x10, 0x00, 0x1A) // storage_read; drop
+		body = append(body, returnBlobBody(formBlobOffset, len(blob))...)
+		mod := buildWasmModule(runModuleSpec([]string{"storage_read"}, 1, []byte{0x00}, body,
+			[]dataSeg{{offset: keyAOffset, bytes: keyA}, {offset: formBlobOffset, bytes: blob}}))
+		valueCharge := module.HostCost(module.HostStorageRead, len(valueA)) - module.HostCost(module.HostStorageRead, 0)
+		if valueCharge == 0 {
+			t.Fatalf("CV-WITNESS-OOG-2: the storage_read value charge for %d bytes is 0", len(valueA))
+		}
+		specs = append(specs, vectorSpec{
+			ID:            "CV-WITNESS-OOG-2",
+			Purpose:       "a `storage_read` of a present A whose base and witness charges are paid but whose value charge is one gas short: `OUT_OF_GAS`; A was looked up but never read, so `witness_keys` holds A in form 2 beside the two code-hash keys",
+			Shape:         "call",
+			BatchID:       2,
+			Ctx:           stdCtx(idx),
+			Args:          codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCostOf(t, mod) + module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x41, 0x41, 0x10, 0x1A, 0x42, 0x0B) + module.HostCost(module.HostStorageRead, 0) + module.WitnessKeyCost() + valueCharge - 1},
+			ContractID:    cid2,
+			Module:        mod,
+			ExtraPreState: seedQuota(cid2, map[domain.Path][]byte{pathA: valueA}, vectorQuota),
+			WantStatus:    codec.StatusOutOfGas,
+		})
+	}
 
 	return specs
 }

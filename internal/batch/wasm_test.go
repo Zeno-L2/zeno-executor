@@ -569,7 +569,8 @@ func TestDriverOwnershipLifecycleReplaysFromDA(t *testing.T) {
 // TestWitnessKeyGasMatchesDriverWitnesses runs conformance vector CV-WITNESS-1 through the
 // driver: the call's gas_used is the vector's, and its bundle record proves exactly the six keys
 // the vector's gas charged a witness cost for (the target's code-hash, pre-code-hash and quota
-// keys, and the keys A, B and C).
+// keys, and the keys A, B and C). Each proven key's witness form is the
+// vector's.
 func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "plugins", "wasm", "testdata", "execution-conformance-v1.json"))
 	if err != nil {
@@ -580,6 +581,8 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 			ID               string            `json:"id"`
 			ModuleWasmHex    string            `json:"module_wasm_hex"`
 			PreState         map[string]string `json:"pre_state"`
+			WitnessKeys      []string          `json:"witness_keys"`
+			WitnessForms     []int             `json:"witness_forms"`
 			GlobalInputIndex uint64            `json:"global_input_index"`
 			Status           string            `json:"status"`
 			GasUsed          uint64            `json:"gas_used"`
@@ -704,6 +707,20 @@ func TestWitnessKeyGasMatchesDriverWitnesses(t *testing.T) {
 	for _, w := range callRecord.Witnesses {
 		if !want[w.DerivedKey] {
 			t.Fatalf("record proves unexpected key %x", w.DerivedKey)
+		}
+	}
+
+	if len(v.WitnessForms) != len(v.WitnessKeys) {
+		t.Fatalf("vector has %d witness_forms for %d witness_keys", len(v.WitnessForms), len(v.WitnessKeys))
+	}
+	wantForm := make(map[string]int, len(v.WitnessKeys))
+	for i, k := range v.WitnessKeys {
+		wantForm[k] = v.WitnessForms[i]
+	}
+	for _, w := range callRecord.Witnesses {
+		k := hex.EncodeToString(w.DerivedKey[:])
+		if f, ok := wantForm[k]; !ok || int(w.Form) != f {
+			t.Fatalf("record's form for key %s = %d, the vector's is %d (present %v)", k, w.Form, f, ok)
 		}
 	}
 }

@@ -75,11 +75,11 @@ Eight vector shapes, distinguished by `shape`:
 
 | Shape | `input_frame_hex` | `module_wasm_hex` | `source_data_hex` | `input` | notes |
 |---|---|---|---|---|---|
-| `call` (kinds 0/1) | present | present | absent | present | full pipeline |
+| `call` (kinds 0/1/8) | present | present | present iff kind 8 | present | full pipeline; a kind-8 call runs the contract with the supplied bytes as the frame payload and no deposit |
 | `deploy` (kind 8 to `WASM_DEPLOYER`, `DEPLOY` or `UPGRADE`) | absent | present | present | present | code-store seeding, §15 identity; ReturnData = code_hash ‖ CodeHash (§11.3, §12) on a SUCCESS `DEPLOY` or `UPGRADE` only — a rejected upgrade carries no ReturnData and no state diff, and an UNAUTHORIZED one, or a VALIDATION_FAILED one against a deployed contract, carries the target's unchanged receipt.code_hash; `deployer_call` present; a `DEPLOY` reads no state |
 | `ownership` (kind 0 or 8 to `WASM_DEPLOYER`, `TRANSFER_OWNERSHIP`) | absent | absent | present iff kind 8 | present | module absent, input present; a deposit is refunded in full at `outbox_index` 0 on every status |
 | `validation_rejection` (kind 8 `DEPLOY`) | absent | present | present | present | module never runs; `VALIDATION_FAILED` with exactly one cause: the module's validation, its instrumentation, or the metadata |
-| `deployer_rejection` (kind 0 or 8 to `WASM_DEPLOYER`) | absent | present iff the call carries bytecode | present iff kind 8 | present | `VALIDATION_FAILED` before any state read with a zero `code_hash`, and a zero `contract_id` except for a `CallL2` `UPGRADE`, whose `contract_id` is the op's; a deposit is refunded in full at `outbox_index` 0; exactly one cause: a kind-8 payload that is not `total_size` bytes or does not hash to `payload_hash`, a payload that does not decode as a `DeployerCall`, or a `DEPLOY` or `UPGRADE` in a `CallL2` |
+| `deployer_rejection` (kind 0, 1 or 8 to `WASM_DEPLOYER`) | absent | present iff `deployer_call` is present and carries bytecode | present iff kind 8 | present | `VALIDATION_FAILED` before any state read with a zero `code_hash`, and a zero `contract_id` except for a `CallL2` `UPGRADE`, whose `contract_id` is the op's; a deposit is refunded in full at `outbox_index` 0; exactly one cause: a kind-8 payload that is not `total_size` bytes or does not hash to `payload_hash`, a payload that does not decode as a `DeployerCall` (including a `Deposit`, whose empty payload does not decode), or a `DEPLOY` or `UPGRADE` in a `CallL2` |
 | `buy_storage` (kind 7) | absent | absent | absent | present | frame absent, module absent, source data absent, input present; witness set is the `0x0001` and `0x0005` leaves on every outcome |
 | `undeployed_target` (kinds 0/1) | absent | absent | absent | present | the target has no `0x0001` leaf, so no module or frame exists and nothing runs; `VALIDATION_FAILED` at `gas_used` 0 with a zero `receipt.code_hash`; the full deposit is refunded; witness set is exactly the target's `0x0001` and `0x0002` leaves, both absent |
 | `unsupported_kind` (kind 9) | absent | absent | absent | absent | `canonical_input_hex` is §27.5's 33-byte prefix |
@@ -91,6 +91,10 @@ Encoding rules:
   fixed-width hex field can therefore only ever drop a field the vector has no value for.
 - `pre_state` and `witness_keys` are always marshalled, and the generator always assigns a
   non-nil map/slice, so a shape with neither renders `{}` and `[]`, never `null`.
+- The header's `runtime_config` holds the eleven `runtimeConfig` fields every vector runs under,
+  equal to the serialization suite's `phase1` entry.
+- `witness_forms[i]` is the `WitnessEntry` form (`SPEC.md` §14) of `witness_keys[i]`: 0 for a key
+  absent from `pre_state`, 1 when the input read the key's value, 2 for every other present key.
 - `input`'s numeric/string fields that can legitimately be zero or empty for a kind that carries
   them (`plasma_limit`, `total_size`, `payload_hex`, `bytes`) are pointer
   types, so `omitempty` cannot be confused with a genuinely absent field.
@@ -101,7 +105,9 @@ Encoding rules:
   not the input Settlement accepted. No vector carries such an input, since its outcome is a halt
   and not a receipt.
 - `deployer_call` renders a `WASM_DEPLOYER` call's `op`, `contract_id` and `metadata_hex`; with
-  `module_wasm_hex` as the bytecode (empty when absent) it encodes to the call's payload.
+  `module_wasm_hex` as the bytecode (empty when absent) it encodes to the call's payload. It is
+  present iff the payload is the encoding of some `DeployerCall`: it is absent for a `Deposit`'s
+  empty payload and for a payload with bytes after a call.
 - `contract_effects_blob_hex` absent means the run returned no blob or a zero-length blob.
   `CV-DECODE-9`'s module returns a zero-length blob, which renders the same as no blob; its
   status (`RUNTIME_FAULT`, because an empty blob does not decode) and its `gas_used` pin the
@@ -344,6 +350,9 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-SEG-BRTABLE-1` | a `br_table` with two labels and a default, branching to the middle block, costs its base 2 plus 1 for each label and the default, 5; the executed path costs 14 gas of opcode charges |
 | `CV-SEG-ELSE-1` | a true `if` pays the `else` its arm falls into and lands after `end` without paying it; a false `if` lands after `else` and pays its arm's `end`; the executed path costs 10 gas of opcode charges |
 | `CV-SEG-INDIRECT-1` | two `call_indirect`s, 79 each, to a `() -> ()` function declaring 3 `i64` locals each pay that function's entry charge of 6; the executed path costs 178 gas of opcode and entry charges |
+| `CV-WITNESS-2` | `storage_len` of a present A and a `StateDiff` overwriting a present D that the run never reads (only the quota step takes its length), with no net growth: `SUCCESS`; A and D take the length-and-hash witness form 2, the two code-hash keys form 1, and the quota key is not in `witness_keys` |
+| `CV-WITNESS-OOG-2` | a `storage_read` of a present A whose base and witness charges are paid but whose value charge is one gas short: `OUT_OF_GAS`; A was looked up but never read, so `witness_keys` holds A in form 2 beside the two code-hash keys |
+| `CV-CHUNKED-CALL-1` | a kind-8 input to a deployed contract: the contract runs with the assembled bytes, one more than `max_call_payload` allows a `CallL2`, as its frame payload and no deposit: `SUCCESS`, and the contract returns the payload's length, its first 4 bytes and its last 16 bytes |
 | `CV-MEM-MIN-1` | a deploy of a module declaring 65 initial pages, one above `MaxMemory`, is `VALIDATION_FAILED` |
 | `CV-STRUCT-TYPES-1` | a deploy of a module declaring `MaxTypeCount` + 1 (1,025) function types is `VALIDATION_FAILED` |
 | `CV-STRUCT-TYPEPARAMS-1` | a deploy of a module declaring an unused function type with `MaxTypeParams` + 1 (1,001) parameters is `VALIDATION_FAILED`, though the type section's total stays under `MaxTotalParams` |
@@ -399,6 +408,17 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-EXPORT-NAME-2` | the same module with a name of exactly `MaxExportNameLength` (256) bytes deploys |
 | `CV-MEM-MAX-1` | a deploy of a module declaring a memory maximum of 65,536 pages, above `MaxMemory`, succeeds: the maximum is capped, not rejected |
 | `CV-ALIGN-5` | as `CV-ALIGN-1` with memarg flags `0x42`, followed by an extra `0x00`: the alignment rule reads the flags as a plain `u32` exponent (66), and no flag bit selects a memory, so an engine that clears bit 6 and reads a memory index must still reject it |
+| `CV-DEPLOYER-GRAMMAR-1` | a chunked `DeployerCall` with op 3, which no row defines: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no state is read although the named contract is deployed |
+| `CV-DEPLOYER-GRAMMAR-2` | a chunked `DEPLOY` with a non-zero `contract_id` breaks its op's row: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no state is read |
+| `CV-DEPLOYER-GRAMMAR-3` | a `TRANSFER_OWNERSHIP` by the owner whose new owner is 19 bytes breaks its op's row: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no state is read |
+| `CV-DEPLOYER-GRAMMAR-4` | a `TRANSFER_OWNERSHIP` by the owner that carries bytecode breaks its op's row: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no state is read |
+| `CV-DEPLOYER-GRAMMAR-5` | a chunked payload that is a valid `DEPLOY` followed by one more byte does not decode: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and no contract is created; the vector has no `deployer_call` |
+| `CV-DEPLOY-SIZE-1` | a chunked input to `WASM_DEPLOYER` whose payload hashes to its `payload_hash` but whose `total_size` is one more than its length is `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, and creates no contract |
+| `CV-DEPLOY-1` | a chunked `DEPLOY` of exactly `MaxChunkData` = 15 360 bytes, one full piece with no empty piece after it: `chunks_hash` is the hash of that piece's hash, and the deploy succeeds |
+| `CV-DEPLOYER-REFUND-2` | a `TRANSFER_OWNERSHIP` by a non-owner with 7 units attached is `UNAUTHORIZED` and refunds all 7 at `outbox_index` 0 |
+| `CV-DEPLOYER-REFUND-3` | a `TRANSFER_OWNERSHIP` naming an undeployed contract with 7 units attached is `VALIDATION_FAILED` and refunds all 7 at `outbox_index` 0 |
+| `CV-DEPLOYER-REFUND-4` | a `CallL2` to `WASM_DEPLOYER` with 7 units attached whose payload does not decode (op 3) is `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, reads no state, and refunds all 7 at `outbox_index` 0 |
+| `CV-DEPLOYER-REFUND-5` | a `Deposit` of 7 to `WASM_DEPLOYER` has an empty payload, which does not decode: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, no state read, and all 7 refunded at `outbox_index` 0 |
 
 Four index slots in the deploy block hold no vector, so `global_input_index` has intentional gaps in
 the deploy block.

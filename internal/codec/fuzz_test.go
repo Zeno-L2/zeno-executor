@@ -109,6 +109,14 @@ var codecFamilies = []roundTripper{
 		enc, err := EncodeReceiptSidecar(receipts)
 		return true, enc, err
 	}},
+	{"public_outputs", func(b []byte) (bool, []byte, error) {
+		v, err := DecodePublicOutputs(b)
+		if err != nil {
+			return false, nil, nil
+		}
+		enc, err := v.Encode()
+		return true, enc, err
+	}},
 }
 
 // sampleEncodings returns one representative valid encoding per family, used both as fuzz
@@ -194,6 +202,12 @@ func sampleEncodings(t testing.TB) map[string][]byte {
 	}
 	out["receipt_sidecar"] = b
 
+	b, err = samplePublicOutputs().Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out["public_outputs"] = b
+
 	return out
 }
 
@@ -250,6 +264,8 @@ func FuzzCanonicalDecode(f *testing.F) {
 					addSeed("batch_commitment", enc)
 				case "OutboxMessage":
 					addSeed("outbox", enc)
+				case "PublicOutputs":
+					addSeed("public_outputs", enc)
 				}
 			}
 		}

@@ -14,6 +14,7 @@ const (
 	OutboxVersion          uint16 = 1
 	DAModeVersion          uint16 = 1
 	RuntimeConfigVersion   uint16 = 1
+	PublicOutputsVersion   uint16 = 1
 )
 
 // DAModeBestEffort is the only DA mode Settlement approves for a
