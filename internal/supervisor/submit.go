@@ -284,6 +284,8 @@ type submitter struct {
 	below   map[uint32]uint64    // the view height at which a domain's cursor was first seen below its mark
 	warned  map[string]time.Time // when each rate-limited line was last logged
 
+	turnWait map[uint32]uint64 // the Settlement height at which each domain last waited for its proposer turn
+
 	withdrawalTurn bool                   // the latest send was a batch send, so the next pick tries the withdrawal pass first
 	wnext          int                    // the slot the withdrawal pass starts at
 	relays         map[uint32]*relayBatch // each domain's cached relay batch
@@ -306,6 +308,7 @@ func newSubmitter(s *Supervisor) *submitter {
 		retry:     make(map[uint32]*retryState),
 		below:     make(map[uint32]uint64),
 		warned:    make(map[string]time.Time),
+		turnWait:  make(map[uint32]uint64),
 
 		relays:       make(map[uint32]*relayBatch),
 		relayRetry:   make(map[uint32]*relayRetry),
@@ -498,17 +501,60 @@ func (u *submitter) visit(ctx context.Context, i int) bool {
 		return false
 	}
 
-	g, err := s.src.Anchors.Gates(d, s.cfg.PillarName)
+	if w, ok := u.turnWait[d]; ok && w == t.Height {
+		return false
+	}
+	g, err := s.src.Anchors.Gates(d, s.cfg.PillarName, s.cfg.ExecutorAddress)
 	if err != nil {
 		u.outage(err)
+		return false
+	}
+	if why := ownerBlock(g, s.cfg.ExecutorAddress, s.cfg.PillarName); why != "" {
+		st.mu.Lock()
+		st.submitError = why
+		st.mu.Unlock()
+		u.warnf(fmt.Sprintf("owner-%d", d), "supervisor: domain %d ERROR: submitter: batch %d not sent (Settlement at height %d): %s", d, n, g.Height, why)
 		return false
 	}
 	if why := gateBlock(g, d, s.cfg.ExecutorAddress, s.cfg.PillarName); why != "" {
 		u.warnf(fmt.Sprintf("gate-%d", d), "supervisor: WARN: submitter: domain %d batch %d not sent (Settlement at height %d): %s; checking again", d, n, g.Height, why)
 		return false
 	}
+	if g.FallbackDelay != 0 && g.FallbackDelay <= s.cfg.ConfirmationDepth+2 {
+		u.warnf(fmt.Sprintf("budget-%d", d), "supervisor: domain %d WARN: confirmationDepth %d leaves no time to submit in a turn: Settlement's fallback delay is %d momenta; lower confirmationDepth well below it", d, s.cfg.ConfirmationDepth, g.FallbackDelay)
+	}
+	if why := turnBlock(g, s.cfg.PillarName); why != "" {
+		u.turnWait[d] = g.Height
+		u.warnf(fmt.Sprintf("turn-%d", d), "supervisor: domain %d batch %d waits (Settlement at height %d): %s; checking again", d, n, g.Height, why)
+		return false
+	}
+	delete(u.turnWait, d)
+	if g.Primary != s.cfg.PillarName {
+		log.Printf("supervisor: domain %d batch %d: sending in the fallback (Settlement at height %d); the primary is %q", d, n, g.Height, g.Primary)
+	}
 
 	return u.send(ctx, i, t, c, data)
+}
+
+// ownerBlock returns why this executor may send no batch for
+// pillarName: another pillar's executor-set member holds its address,
+// so Settlement would attribute its batches to that pillar. It returns
+// "" when no member or pillarName's own member holds the address.
+func ownerBlock(g settlement.Gates, executor types.Address, pillarName string) string {
+	if g.Holder == "" || g.Holder == pillarName {
+		return ""
+	}
+	return fmt.Sprintf("executor address %s is held by pillar %q's executor-set member, so Settlement would attribute this executor's batches to %q, not to the configured pillar %q; register a new executor address for pillar %q and configure the executor with it", executor, g.Holder, g.Holder, pillarName, pillarName)
+}
+
+// turnBlock returns why pillarName may not submit the domain's next
+// batch at g.Height, or "" when it is the primary or the fallback is
+// open.
+func turnBlock(g settlement.Gates, pillarName string) string {
+	if g.Primary == pillarName || g.FallbackOpen {
+		return ""
+	}
+	return fmt.Sprintf("pillar %q is not the primary (the primary is %q) and the fallback is not open", pillarName, g.Primary)
 }
 
 // gateBlock returns why g forbids a send for domainID now, or "" when it allows one.

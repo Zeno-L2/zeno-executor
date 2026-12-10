@@ -47,6 +47,11 @@ func TestClientReads(t *testing.T) {
 		t.Fatalf("FrontierHeight = %d, want %d", h, fx.ReadHeight+10)
 	}
 
+	names, err := c.ExecutorSetNames()
+	if err != nil || !reflect.DeepEqual(names, []string{fx.PillarName}) {
+		t.Fatalf("ExecutorSetNames = %v, %v; want [%s]", names, err, fx.PillarName)
+	}
+
 	first := fx.ReadHeight - 4
 	ms, err := c.DetailedMomentumsByHeight(first, 5)
 	if err != nil {
@@ -157,6 +162,24 @@ func TestClientBespokeServers(t *testing.T) {
 		if b, err := c.FrontierAccountBlock(types.Address{}); b != nil || err != nil {
 			t.Fatalf("null FrontierAccountBlock = %v, %v; want nil, nil", b, err)
 		}
+	})
+
+	t.Run("executor set names", func(t *testing.T) {
+		c := serve(t, func(id uint64) string {
+			return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"count":3,"list":[{"pillarName":"b"},{"pillarName":"a"},{"pillarName":"b"}]}}`, id)
+		})
+		names, err := c.ExecutorSetNames()
+		if err != nil || !reflect.DeepEqual(names, []string{"b", "a", "b"}) {
+			t.Fatalf("ExecutorSetNames = %v, %v; want [b a b]", names, err)
+		}
+		c = serve(t, func(id uint64) string {
+			return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"list":[%s{"pillarName":"x"}]}}`, id, strings.Repeat(`{"pillarName":"x"},`, maxExecutorSetNames))
+		})
+		_, err = c.ExecutorSetNames()
+		mustPlain(t, "oversized ExecutorSetNames", err)
+		c = serve(t, func(id uint64) string { return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":null}`, id) })
+		_, err = c.ExecutorSetNames()
+		mustPlain(t, "null ExecutorSetNames", err)
 	})
 
 	t.Run("rpc error", func(t *testing.T) {
@@ -459,8 +482,9 @@ func TestClientBodyBoundPerMethod(t *testing.T) {
 			_, err := c.DetailedMomentumsByHeight(fx.ReadHeight, 1)
 			return err
 		},
-		"Proof":     func() error { _, err := c.Proof(fx.ReadHeight, fx.Proofs[0].Key); return err },
-		"StateRoot": func() error { _, err := c.StateRoot(fx.ReadHeight); return err },
+		"ExecutorSetNames": func() error { _, err := c.ExecutorSetNames(); return err },
+		"Proof":            func() error { _, err := c.Proof(fx.ReadHeight, fx.Proofs[0].Key); return err },
+		"StateRoot":        func() error { _, err := c.StateRoot(fx.ReadHeight); return err },
 		"FrontierAccountBlock": func() error {
 			_, err := c.FrontierAccountBlock(fx.ExecutorAddress)
 			return err

@@ -76,7 +76,7 @@ func TestSubmissionOnDevnet(t *testing.T) {
 	if active, err := v.PillarActive("no-such-pillar"); err != nil || active {
 		t.Fatalf("PillarActive(no-such-pillar) is %v with error %v, want false with none", active, err)
 	}
-	g, err := settlement.NewAnchorSource(d.r, confirmationDepth).Gates(domainID, pillarName)
+	g, err := settlement.NewAnchorSource(d.r, confirmationDepth).Gates(domainID, pillarName, executorAddress)
 	if err != nil {
 		t.Fatalf("gates: %v", err)
 	}

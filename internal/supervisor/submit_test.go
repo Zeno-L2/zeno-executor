@@ -160,8 +160,9 @@ type submitHarness struct {
 }
 
 type gateCall struct {
-	domain uint32
-	pillar string
+	domain   uint32
+	pillar   string
+	executor types.Address
 }
 
 const harnessDepth = 2
@@ -192,6 +193,8 @@ func newSubmitHarness(t *testing.T, domains ...uint32) *submitHarness {
 				PillarName: "pillar-a", ExecutorAddress: harnessExecutor, Status: definition.ExecutorStatusActive,
 			},
 			PillarActive: true,
+			Holder:       "pillar-a",
+			Primary:      "pillar-a",
 		},
 	}
 	var ws []WorkerConfig
@@ -223,8 +226,8 @@ func newSubmitHarness(t *testing.T, domains ...uint32) *submitHarness {
 				}
 				return nil, errors.New("fake: no such entry")
 			},
-			gates: func(d uint32, pillar string) (settlement.Gates, error) {
-				h.gateCalls = append(h.gateCalls, gateCall{d, pillar})
+			gates: func(d uint32, pillar string, executor types.Address) (settlement.Gates, error) {
+				h.gateCalls = append(h.gateCalls, gateCall{d, pillar, executor})
 				if err := h.gateErr[d]; err != nil {
 					return settlement.Gates{}, err
 				}
@@ -1611,7 +1614,7 @@ func TestSubmitGates(t *testing.T) {
 		h.hold(1, 0)
 		h.step()
 		h.wantPublished(1)
-		if len(h.gateCalls) != 1 || h.gateCalls[0] != (gateCall{1, "pillar-a"}) {
+		if len(h.gateCalls) != 1 || h.gateCalls[0] != (gateCall{1, "pillar-a", harnessExecutor}) {
 			t.Fatalf("gate calls = %+v, want one for (1, pillar-a)", h.gateCalls)
 		}
 	})
@@ -1641,6 +1644,160 @@ func TestSubmitGates(t *testing.T) {
 		}
 		if !h.logHas("submit pause for domain 1") {
 			t.Fatalf("log = %q, want a warning naming domain 1's pause", h.out.String())
+		}
+	})
+
+	t.Run("another pillar holds the executor address", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.Holder = "pillar-b"
+		blocked(t, h)
+		if !h.logHas("ERROR") || !h.logHas(`held by pillar "pillar-b"`) {
+			t.Fatalf("log = %q, want an ERROR line naming the holder", h.out.String())
+		}
+		got := h.sup.Status()[0].SubmitError
+		if !strings.Contains(got, `held by pillar "pillar-b"`) {
+			t.Fatalf("SubmitError = %q, want the holder text", got)
+		}
+		h.gate.Holder = "pillar-a"
+		h.step()
+		h.wantPublished(1)
+		if got := h.sup.Status()[0].SubmitError; got != "" {
+			t.Fatalf("SubmitError = %q after the holder cleared, want none", got)
+		}
+	})
+
+	t.Run("the holder line is per domain", func(t *testing.T) {
+		h := newSubmitHarness(t, 1, 2)
+		h.hold(1, 0)
+		h.hold(2, 0)
+		h.gate.Holder = "pillar-b"
+		h.step()
+		h.wantPublished(0)
+		if !h.logHas("domain 1 ERROR") || !h.logHas("domain 2 ERROR") {
+			t.Fatalf("log = %q, want the holder line for domains 1 and 2", h.out.String())
+		}
+	})
+
+	t.Run("the holder check precedes the pause", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.Holder = "pillar-b"
+		h.gate.GlobalPause = true
+		blocked(t, h)
+		if !h.logHas("held by pillar") || h.logHas("global submit pause") {
+			t.Fatalf("log = %q, want the holder line and no pause line", h.out.String())
+		}
+	})
+
+	t.Run("not the primary waits", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.Primary = "pillar-b"
+		blocked(t, h)
+		if !h.logHas("waits") || !h.logHas(`"pillar-b"`) || h.logHas("WARN") {
+			t.Fatalf("log = %q, want a wait line naming pillar-b and no WARN", h.out.String())
+		}
+		if got := h.sup.Status()[0].SubmitError; got != "" {
+			t.Fatalf("SubmitError = %q, want none", got)
+		}
+		h.advance(2 * time.Minute)
+		h.step()
+		if len(h.gateCalls) != 1 || strings.Count(h.out.String(), "waits") != 1 {
+			t.Fatalf("gate calls %d, wait lines %d; want 1 and 1 at the same Tip height", len(h.gateCalls), strings.Count(h.out.String(), "waits"))
+		}
+		h.gate.FallbackOpen = true
+		h.step()
+		h.wantPublished(0)
+		if len(h.gateCalls) != 1 {
+			t.Fatalf("gate calls = %d, want the read skipped at the same Tip height", len(h.gateCalls))
+		}
+		h.setTipHeight(1, 101)
+		h.step()
+		h.wantPublished(1)
+		if len(h.gateCalls) != 2 {
+			t.Fatalf("gate calls = %d, want one more read after the height moved", len(h.gateCalls))
+		}
+	})
+
+	t.Run("each domain keeps its own wait height", func(t *testing.T) {
+		h := newSubmitHarness(t, 1, 2)
+		h.hold(1, 0)
+		h.hold(2, 0)
+		h.setTipHeight(2, 200)
+		wait := func(height uint64) settlement.Gates {
+			return settlement.Gates{Height: height, Member: h.gate.Member, PillarActive: true, Holder: "pillar-a", Primary: "pillar-b"}
+		}
+		h.gateBy[1], h.gateBy[2] = wait(100), wait(200)
+		reads := func(d uint32) (n int) {
+			for _, c := range h.gateCalls {
+				if c.domain == d {
+					n++
+				}
+			}
+			return n
+		}
+		h.step()
+		h.step()
+		if reads(1) != 1 || reads(2) != 1 {
+			t.Fatalf("gate reads = %d and %d, want 1 and 1", reads(1), reads(2))
+		}
+		h.setTipHeight(1, 101)
+		h.step()
+		if reads(1) != 2 || reads(2) != 1 {
+			t.Fatalf("gate reads = %d and %d, want 2 and 1 after only domain 1's height moved", reads(1), reads(2))
+		}
+	})
+
+	t.Run("a wait recorded above a lagging Tip height does not skip the read", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.Height = 105
+		h.gate.Primary = "pillar-b"
+		blocked(t, h)
+		h.gate.Primary = "pillar-a"
+		h.step()
+		h.wantPublished(1)
+		if len(h.gateCalls) != 2 {
+			t.Fatalf("gate calls = %d, want the read repeated at a different Tip height", len(h.gateCalls))
+		}
+	})
+
+	t.Run("a fallback delay within the confirmation depth warns", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.FallbackDelay = harnessDepth + 2
+		h.step()
+		h.wantPublished(1)
+		if !h.logHas("leaves no time to submit in a turn") {
+			t.Fatalf("log = %q, want the budget warning", h.out.String())
+		}
+		ok := newSubmitHarness(t, 1)
+		ok.hold(1, 0)
+		ok.gate.FallbackDelay = harnessDepth + 3
+		ok.step()
+		ok.wantPublished(1)
+		if ok.logHas("leaves no time") {
+			t.Fatalf("log = %q, want no budget warning", ok.out.String())
+		}
+	})
+
+	t.Run("a fallback send says so", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.gate.Primary = "pillar-b"
+		h.gate.FallbackOpen = true
+		h.step()
+		h.wantPublished(1)
+		if !h.logHas("sending in the fallback") || !h.logHas(`the primary is "pillar-b"`) {
+			t.Fatalf("log = %q, want the fallback line naming pillar-b", h.out.String())
+		}
+		p := newSubmitHarness(t, 1)
+		p.hold(1, 0)
+		p.step()
+		p.wantPublished(1)
+		if p.logHas("sending in the fallback") {
+			t.Fatalf("log = %q, a primary send must not log the fallback line", p.out.String())
 		}
 	})
 
@@ -2613,6 +2770,48 @@ func TestLogFailureOnResolvePaths(t *testing.T) {
 			}
 			h.step()
 			h.wantPublished(0)
+		})
+	}
+}
+
+func TestOwnerBlock(t *testing.T) {
+	exec := types.Address{0x42}
+	for _, tc := range []struct {
+		name   string
+		holder string
+		want   bool
+	}{
+		{"no holder", "", false},
+		{"the configured pillar holds the address", "pillar-a", false},
+		{"another pillar holds the address", "pillar-b", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ownerBlock(settlement.Gates{Holder: tc.holder}, exec, "pillar-a")
+			if (got != "") != tc.want {
+				t.Fatalf("ownerBlock = %q, want refusal %v", got, tc.want)
+			}
+			if tc.want && (!strings.Contains(got, `"pillar-b"`) || !strings.Contains(got, exec.String())) {
+				t.Fatalf("ownerBlock = %q, want it to name the holder and the executor address", got)
+			}
+		})
+	}
+}
+
+func TestTurnBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		g    settlement.Gates
+		want bool
+	}{
+		{"the pillar is the primary", settlement.Gates{Primary: "pillar-a"}, false},
+		{"another pillar is the primary and the fallback is closed", settlement.Gates{Primary: "pillar-b"}, true},
+		{"another pillar is the primary and the fallback is open", settlement.Gates{Primary: "pillar-b", FallbackOpen: true}, false},
+		{"no pillar is the primary and the fallback is closed", settlement.Gates{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := turnBlock(tc.g, "pillar-a"); (got != "") != tc.want {
+				t.Fatalf("turnBlock = %q, want refusal %v", got, tc.want)
+			}
 		})
 	}
 }

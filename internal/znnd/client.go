@@ -173,6 +173,33 @@ func (c *Client) Proof(height uint64, key []byte) (Proof, error) {
 	return p, nil
 }
 
+// maxExecutorSetNames bounds the executor-set name list a node returns. The set holds one member
+// per pillar that has ever registered, so it stays far below this; a longer list is a node
+// error, not a set.
+const maxExecutorSetNames = 4096
+
+// ExecutorSetNames returns the pillar name of every executor-set member
+// the node holds at its frontier (embedded.settlement.getExecutorSet).
+// The names are not proven.
+func (c *Client) ExecutorSetNames() ([]string, error) {
+	var res struct {
+		List []struct {
+			PillarName string `json:"pillarName"`
+		} `json:"list"`
+	}
+	if err := c.callInto(&res, "embedded.settlement.getExecutorSet"); err != nil {
+		return nil, err
+	}
+	if len(res.List) > maxExecutorSetNames {
+		return nil, fmt.Errorf("znnd: embedded.settlement.getExecutorSet: %d names exceeds the bound of %d", len(res.List), maxExecutorSetNames)
+	}
+	names := make([]string, 0, len(res.List))
+	for _, m := range res.List {
+		names = append(names, m.PillarName)
+	}
+	return names, nil
+}
+
 // StateRoot returns the state root at height (ledger.getStateRoot).
 func (c *Client) StateRoot(height uint64) (types.Hash, error) {
 	var h types.Hash
