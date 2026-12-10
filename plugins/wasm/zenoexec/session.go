@@ -31,12 +31,19 @@ func (m *mapState) Len(p domain.Path) (int, bool, error) {
 	return len(v), ok, nil
 }
 
-// capLookup caps every asset at a fixed amount.
-type capLookup struct{ max codec.U256 }
+// capLookup caps each asset at its entry in caps, else at max.
+type capLookup struct {
+	max  codec.U256
+	caps map[codec.AssetID]codec.U256
+}
 
-func (c capLookup) MaxBatchWithdrawals(assets []codec.AssetID) ([]codec.U256, error) {
+func (c *capLookup) MaxBatchWithdrawals(assets []codec.AssetID) ([]codec.U256, error) {
 	out := make([]codec.U256, len(assets))
-	for i := range out {
+	for i, a := range assets {
+		if v, ok := c.caps[a]; ok {
+			out[i] = v
+			continue
+		}
 		out[i] = c.max
 	}
 	return out, nil
@@ -49,7 +56,7 @@ type Session struct {
 	dir   string
 	state *mapState
 	index uint64
-	caps  domain.CapLookup
+	caps  *capLookup
 	// budgeted limits the plasmaLimit a call or deposit may use to
 	// gasLeft, which finished inputs draw down by their gas used.
 	budgeted bool
@@ -60,7 +67,8 @@ type Session struct {
 }
 
 // NewSession opens a plugin for network over an empty state. The input
-// index starts at 1 and every asset is capped at 2^256-1.
+// index starts at 1 and every asset is capped at 2^256-1 until
+// setWithdrawalCap sets it.
 func NewSession(network string) (*Session, error) {
 	dir, err := os.MkdirTemp("", "zeno-exec-")
 	if err != nil {
@@ -81,7 +89,7 @@ func NewSession(network string) (*Session, error) {
 		dir:   dir,
 		state: &mapState{values: map[domain.Path][]byte{}},
 		index: 1,
-		caps:  capLookup{max: max},
+		caps:  &capLookup{max: max, caps: map[codec.AssetID]codec.U256{}},
 		cfg:   cfg,
 	}, nil
 }
@@ -212,6 +220,9 @@ func (s *Session) run(c command) (any, *execError) {
 		}, c.sender)
 	case "setStorage":
 		return s.setStorage(c)
+	case "setWithdrawalCap":
+		s.caps.caps[c.asset] = c.amount
+		return okResult{OK: true}, nil
 	default: // getStorage
 		v, ok := s.state.values[keys.Derive(c.contractID, c.localKey)]
 		res := valueResult{OK: true}
