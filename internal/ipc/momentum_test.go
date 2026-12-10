@@ -106,16 +106,17 @@ func TestTamperedMomentumFieldsHashMismatch(t *testing.T) {
 		return ipctest.Chain([][]ipctest.Block{{{Address: addr(1), Data: []byte("x")}}})[0]
 	}
 	fields := map[string]func(*nom.Momentum){
-		"Version":         func(m *nom.Momentum) { m.Version++ },
-		"ChainIdentifier": func(m *nom.Momentum) { m.ChainIdentifier++ },
-		"PreviousHash":    func(m *nom.Momentum) { m.PreviousHash[0] ^= 0xff },
-		"Height":          func(m *nom.Momentum) { m.Height += 5 },
-		"TimestampUnix":   func(m *nom.Momentum) { m.TimestampUnix++ },
-		"Data":            func(m *nom.Momentum) { m.Data = append(append([]byte{}, m.Data...), 0x01) },
-		"ChangesHash":     func(m *nom.Momentum) { m.ChangesHash[0] ^= 0xff },
-		"NextFusionPrice": func(m *nom.Momentum) { m.NextFusionPrice++ },
-		"NextWorkPrice":   func(m *nom.Momentum) { m.NextWorkPrice++ },
-		"StateRoot":       func(m *nom.Momentum) { m.StateRoot[0] ^= 0xff; m.StateRoot[31] ^= 0xff },
+		"Version":          func(m *nom.Momentum) { m.Version++ },
+		"ChainIdentifier":  func(m *nom.Momentum) { m.ChainIdentifier++ },
+		"PreviousHash":     func(m *nom.Momentum) { m.PreviousHash[0] ^= 0xff },
+		"Height":           func(m *nom.Momentum) { m.Height += 5 },
+		"TimestampUnix":    func(m *nom.Momentum) { m.TimestampUnix++ },
+		"Data":             func(m *nom.Momentum) { m.Data = append(append([]byte{}, m.Data...), 0x01) },
+		"ChangesHash":      func(m *nom.Momentum) { m.ChangesHash[0] ^= 0xff },
+		"NextFusionPrice":  func(m *nom.Momentum) { m.NextFusionPrice++ },
+		"NextWorkPrice":    func(m *nom.Momentum) { m.NextWorkPrice++ },
+		"NextScheduleHash": func(m *nom.Momentum) { m.NextScheduleHash[0] ^= 0xff },
+		"StateRoot":        func(m *nom.Momentum) { m.StateRoot[0] ^= 0xff; m.StateRoot[31] ^= 0xff },
 	}
 	for name, mutate := range fields {
 		t.Run("momentum/"+name, func(t *testing.T) {
