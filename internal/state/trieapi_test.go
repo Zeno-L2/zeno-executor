@@ -46,10 +46,11 @@ type listedPkg struct {
 }
 
 // listModule returns the executor module's packages and their
-// dependencies, with export data, for goos with cgo off.
-func listModule(t *testing.T, goos string) []listedPkg {
+// dependencies, with export data, for goos and the build tags in tags
+// (comma-separated, may be empty) with cgo off.
+func listModule(t *testing.T, goos, tags string) []listedPkg {
 	t.Helper()
-	cmd := exec.Command("go", "list", "-e", "-deps", "-export",
+	cmd := exec.Command("go", "list", "-e", "-deps", "-export", "-tags", tags,
 		"-json=ImportPath,Dir,GoFiles,IgnoredGoFiles,CgoFiles,Imports,Export,Module,Error",
 		executorModule+"/...")
 	cmd.Env = append(os.Environ(), "GOOS="+goos, "CGO_ENABLED=0")
@@ -227,8 +228,16 @@ func TestOnlyPathNativeTrieAPI(t *testing.T) {
 	}
 	ignored := map[string]int{}
 	checked := map[string]bool{}
-	for _, goos := range []string{"linux", "darwin"} {
-		pkgs := listModule(t, goos)
+	// The devnet image is a linux build with the devnet tag, so that
+	// build is checked too, and a devnet-only file is not left
+	// unchecked.
+	builds := []struct{ goos, tags string }{{"linux", ""}, {"darwin", ""}, {"linux", "devnet"}}
+	for _, b := range builds {
+		goos := b.goos
+		if b.tags != "" {
+			goos += " -tags " + b.tags
+		}
+		pkgs := listModule(t, b.goos, b.tags)
 		for _, v := range trieWrapperViolations(pkgs) {
 			t.Errorf("GOOS=%s %s", goos, v)
 		}
@@ -273,8 +282,8 @@ func TestOnlyPathNativeTrieAPI(t *testing.T) {
 		}
 	}
 	for file, n := range ignored {
-		if n == 2 {
-			t.Errorf("%s is excluded from the build on linux and on darwin, so no run checked it", file)
+		if n == len(builds) {
+			t.Errorf("%s is excluded from the build on linux, on darwin and on linux with the devnet tag, so no run checked it", file)
 		}
 	}
 	for _, name := range []string{"internal/state", "internal/settlement"} {
@@ -288,7 +297,7 @@ func TestOnlyPathNativeTrieAPI(t *testing.T) {
 }
 
 func TestTrieCheckCatchesBypasses(t *testing.T) {
-	pkgs := listModule(t, runtime.GOOS)
+	pkgs := listModule(t, runtime.GOOS, "")
 	const imp = `import "` + triePkg + `"` + "\n"
 	cases := []struct {
 		name, src, key string

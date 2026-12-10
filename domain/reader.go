@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"strconv"
 
 	"github.com/zenon-network/go-zenon/common/types"
 
@@ -17,6 +18,35 @@ type Reader interface {
 	DescribeInput(inputData []byte, cfg codec.RuntimeConfig) (any, error)
 	Profiles() []Profile
 	Views() []View
+}
+
+// U64 is a u64 in gateway JSON: a decimal string with no sign, no
+// leading zero and no exponent. Marshal writes the string; Unmarshal
+// refuses a JSON number and a non-canonical string.
+type U64 uint64
+
+// MarshalText writes the decimal digits.
+func (u U64) MarshalText() ([]byte, error) {
+	return strconv.AppendUint(nil, uint64(u), 10), nil
+}
+
+// UnmarshalText parses the canonical decimal form.
+func (u *U64) UnmarshalText(b []byte) error {
+	v, err := ParseU64(string(b))
+	if err != nil {
+		return err
+	}
+	*u = U64(v)
+	return nil
+}
+
+// ParseU64 parses the canonical decimal form of a u64: "0" or a
+// non-zero digit followed by digits, at most 18446744073709551615.
+func ParseU64(s string) (uint64, error) {
+	if len(s) > 1 && s[0] == '0' {
+		return 0, errors.New("u64 has a leading zero")
+	}
+	return strconv.ParseUint(s, 10, 64)
 }
 
 // Profile is one runtime profile a domain serves.

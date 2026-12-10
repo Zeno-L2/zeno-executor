@@ -255,8 +255,8 @@ func checkReadProofs(root types.Hash, proofs []proofView, wants []wantProof, exa
 // receiptProofView is zeno_getReceiptProof's result, as far as the
 // receipt check reads it.
 type receiptProofView struct {
-	BatchID          uint64 `json:"batchId"`
-	GlobalInputIndex uint64 `json:"globalInputIndex"`
+	BatchID          uint64 `json:"batchId,string"`
+	GlobalInputIndex uint64 `json:"globalInputIndex,string"`
 	ReceiptRoot      string `json:"receiptRoot"`
 	Receipt          string `json:"receipt"`
 	InclusionProof   string `json:"inclusionProof"`
@@ -295,13 +295,13 @@ func checkReceiptProof(receiptRoot types.Hash, rp receiptProofView, rv receiptVi
 
 // simView is zeno_simulate's result.
 type simView struct {
-	BatchID       uint64          `json:"batchId"`
+	BatchID       uint64          `json:"batchId,string"`
 	PostStateRoot string          `json:"postStateRoot"`
 	Verified      bool            `json:"verified"`
 	Simulated     bool            `json:"simulated"`
-	InputIndex    uint64          `json:"inputIndex"`
+	InputIndex    uint64          `json:"inputIndex,string"`
 	Status        string          `json:"status"`
-	GasUsed       uint64          `json:"gasUsed"`
+	GasUsed       uint64          `json:"gasUsed,string"`
 	AbortCode     int32           `json:"abortCode"`
 	ContractID    string          `json:"contractId"`
 	CodeHash      string          `json:"codeHash"`
@@ -316,7 +316,7 @@ type simView struct {
 
 // proofResult is zeno_getProof's result.
 type proofResult struct {
-	BatchID       uint64      `json:"batchId"`
+	BatchID       uint64      `json:"batchId,string"`
 	Verified      bool        `json:"verified"`
 	PostStateRoot string      `json:"postStateRoot"`
 	Proofs        []proofView `json:"proofs"`
@@ -324,7 +324,7 @@ type proofResult struct {
 
 // readResult is zeno_read's result.
 type readResult struct {
-	BatchID       uint64          `json:"batchId"`
+	BatchID       uint64          `json:"batchId,string"`
 	Verified      bool            `json:"verified"`
 	PostStateRoot string          `json:"postStateRoot"`
 	View          string          `json:"view"`
@@ -531,7 +531,7 @@ func (d *devnet) contractPhase(local, remote *gatewayProc, prevBatch uint64) {
 		return ok, fmt.Sprintf("pending %s, latest %s", batchOf(hv.Pending), batchOf(hv.Latest)), nil
 	})
 	var sim simView
-	simParams := fmt.Sprintf(`[1,{"kind":"CallL2","sender":"%s","targetContract":"%s","plasmaLimit":%d},"latest"]`, adminAddress, cid, contractGas)
+	simParams := fmt.Sprintf(`[1,{"kind":"CallL2","sender":"%s","targetContract":"%s","plasmaLimit":"%d"},"latest"]`, adminAddress, cid, contractGas)
 	if rerr := local.call("zeno_simulate", simParams, &sim); rerr != nil {
 		t.Fatalf("zeno_simulate: rpc error %d: %s", rerr.Code, rerr.Message)
 	}
@@ -609,7 +609,7 @@ func (d *devnet) contractPhase(local, remote *gatewayProc, prevBatch uint64) {
 		quoted = append(quoted, fmt.Sprintf(`"%s"`, contractPath(cid, l.key)))
 	}
 	var pr proofResult
-	both(t, local, remote, "zeno_getProof", fmt.Sprintf(`[1,[%s],%d]`, strings.Join(quoted, ","), callBatch), &pr)
+	both(t, local, remote, "zeno_getProof", fmt.Sprintf(`[1,[%s],"%d"]`, strings.Join(quoted, ","), callBatch), &pr)
 	if pr.BatchID != callBatch || !pr.Verified || pr.PostStateRoot != ce.PostStateRoot.String() || len(pr.Proofs) != len(leaves) {
 		t.Fatalf("zeno_getProof result is %+v, want batch %d, verified, root %s and %d proofs", pr, callBatch, ce.PostStateRoot, len(leaves))
 	}
@@ -628,7 +628,7 @@ func (d *devnet) contractPhase(local, remote *gatewayProc, prevBatch uint64) {
 	// Views.
 	read := func(view, params string, wants []wantProof, exact bool) readResult {
 		var rr readResult
-		both(t, local, remote, "zeno_read", fmt.Sprintf(`[1,%q,%s,%d]`, view, params, callBatch), &rr)
+		both(t, local, remote, "zeno_read", fmt.Sprintf(`[1,%q,%s,"%d"]`, view, params, callBatch), &rr)
 		if rr.BatchID != callBatch || !rr.Verified || rr.PostStateRoot != ce.PostStateRoot.String() || rr.View != view {
 			t.Fatalf("zeno_read %s result is %+v, want batch %d, verified, root %s", view, rr, callBatch, ce.PostStateRoot)
 		}
@@ -643,8 +643,8 @@ func (d *devnet) contractPhase(local, remote *gatewayProc, prevBatch uint64) {
 		UpgradePolicy  string  `json:"upgradePolicy"`
 		OwnerCaller    *string `json:"ownerCaller"`
 		Quota          struct {
-			Purchased uint64 `json:"purchased"`
-			Used      uint64 `json:"used"`
+			Purchased uint64 `json:"purchased,string"`
+			Used      uint64 `json:"used,string"`
 		} `json:"quota"`
 	}
 	var contractWants []wantProof
@@ -690,7 +690,7 @@ func (d *devnet) contractPhase(local, remote *gatewayProc, prevBatch uint64) {
 	// Files and fees.
 	for _, id := range []uint64{deployBatch, callBatch} {
 		var bv batchView
-		if rerr := local.call("zeno_getBatch", fmt.Sprintf(`[1,%d]`, id), &bv); rerr != nil {
+		if rerr := local.call("zeno_getBatch", fmt.Sprintf(`[1,"%d"]`, id), &bv); rerr != nil {
 			t.Fatalf("local zeno_getBatch %d: rpc error %d: %s", id, rerr.Code, rerr.Message)
 		}
 		for _, prefix := range []string{"/bundles/", "/receipts/"} {

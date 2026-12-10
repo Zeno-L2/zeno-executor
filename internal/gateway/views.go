@@ -20,7 +20,7 @@ import (
 // readResult is zeno_read's result.
 type readResult struct {
 	DomainID      uint32      `json:"domainId"`
-	BatchID       uint64      `json:"batchId"`
+	BatchID       domain.U64  `json:"batchId"`
 	Verified      bool        `json:"verified"`
 	PostStateRoot types.Hash  `json:"postStateRoot"`
 	View          string      `json:"view"`
@@ -364,7 +364,7 @@ func (s *Server) read(params []json.RawMessage, b *budget) (any, error) {
 	}
 	return readResult{
 		DomainID:      c.cfg.DomainID,
-		BatchID:       r.id,
+		BatchID:       domain.U64(r.id),
 		Verified:      isVerified(r.head, r.id),
 		PostStateRoot: r.root,
 		View:          name,

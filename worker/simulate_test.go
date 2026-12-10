@@ -730,37 +730,41 @@ func TestSimulateNoSimulator(t *testing.T) {
 	})
 }
 
-func TestDispatch(t *testing.T) {
-	run := func(t *testing.T, first func(net.Conn)) (code int, plugins, sims int) {
-		t.Helper()
-		restoreMemoryLimit(t)
-		a, b := net.Pipe()
-		t.Cleanup(func() { a.Close() })
-		newPlugin := func(ipc.WorkerConfig) (domain.Domain, error) {
-			plugins++
-			return nil, errors.New("stop")
-		}
-		newSim := func(SimConfig, CodeFetcher) (domain.Domain, error) {
-			sims++
-			return nil, errors.New("stop")
-		}
-		done := make(chan int, 1)
-		go func() {
-			c := dispatch(context.Background(), b, newPlugin, newSim)
-			b.Close()
-			done <- c
-		}()
-		first(a)
-		select {
-		case code = <-done:
-		case <-time.After(10 * time.Second):
-			t.Fatal("dispatch did not return")
-		}
-		return code, plugins, sims
+// dispatchWith runs dispatch with stub constructors that count their
+// calls and fail, after first writes to the other end of the channel.
+// It returns the exit code and how many plugins and simulators were
+// constructed.
+func dispatchWith(t *testing.T, first func(net.Conn)) (code int, plugins, sims int) {
+	t.Helper()
+	restoreMemoryLimit(t)
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close() })
+	newPlugin := func(ipc.WorkerConfig) (domain.Domain, error) {
+		plugins++
+		return nil, errors.New("stop")
 	}
+	newSim := func(SimConfig, CodeFetcher) (domain.Domain, error) {
+		sims++
+		return nil, errors.New("stop")
+	}
+	done := make(chan int, 1)
+	go func() {
+		c := dispatch(context.Background(), b, newPlugin, newSim)
+		b.Close()
+		done <- c
+	}()
+	first(a)
+	select {
+	case code = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("dispatch did not return")
+	}
+	return code, plugins, sims
+}
 
+func TestDispatch(t *testing.T) {
 	t.Run("executor config", func(t *testing.T) {
-		code, plugins, sims := run(t, func(c net.Conn) {
+		code, plugins, sims := dispatchWith(t, func(c net.Conn) {
 			if err := ipc.WriteMessage(c, validWorkerConfig(t.TempDir())); err != nil {
 				t.Error(err)
 			}
@@ -770,7 +774,7 @@ func TestDispatch(t *testing.T) {
 		}
 	})
 	t.Run("simulator config", func(t *testing.T) {
-		code, plugins, sims := run(t, func(c net.Conn) {
+		code, plugins, sims := dispatchWith(t, func(c net.Conn) {
 			if err := simipc.WriteMessage(c, defaultConfig()); err != nil {
 				t.Error(err)
 			}
@@ -780,13 +784,13 @@ func TestDispatch(t *testing.T) {
 		}
 	})
 	t.Run("empty stream", func(t *testing.T) {
-		code, plugins, sims := run(t, func(c net.Conn) { c.Close() })
+		code, plugins, sims := dispatchWith(t, func(c net.Conn) { c.Close() })
 		if code != ipc.ExitConfig || plugins != 0 || sims != 0 {
 			t.Fatalf("exit %d, newPlugin %d, newSim %d", code, plugins, sims)
 		}
 	})
 	t.Run("short stream", func(t *testing.T) {
-		code, plugins, sims := run(t, func(c net.Conn) {
+		code, plugins, sims := dispatchWith(t, func(c net.Conn) {
 			c.Write([]byte{0, 0, 0})
 			c.Close()
 		})

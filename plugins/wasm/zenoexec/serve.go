@@ -32,6 +32,11 @@ const (
 // variable so tests can shorten it.
 var requestTimeout = 10 * time.Second
 
+// afterRelease, when set, runs in the session goroutine once the slot
+// is released and before the outcome is handed to the request. Tests
+// use it to observe the slot at the moment the answer becomes possible.
+var afterRelease func()
+
 // sem holds one token per running session.
 var sem = make(chan struct{}, 4)
 
@@ -242,8 +247,11 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		defer release()
 		results, err := runChild(ctx, h.cfg.ChildCommand, cmds)
+		release()
+		if afterRelease != nil {
+			afterRelease()
+		}
 		done <- outcome{results, err}
 	}()
 

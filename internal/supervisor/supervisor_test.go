@@ -739,7 +739,7 @@ func TestAdmitDomain(t *testing.T) {
 		{"not registered", settlement.DomainAt{Height: 5}, nil, RunEnd{Unavailable: true}, "is not registered at height 5", codec.RuntimeConfig{}},
 		{"bound violated", record(with(func(c *codec.RuntimeConfig) { c.MaxCallPayload = 0 })), nil, RunEnd{Refused: true}, "is refused", codec.RuntimeConfig{}},
 		{"short encoding", record(phase1[:39]), nil, RunEnd{Refused: true}, "is refused", codec.RuntimeConfig{}},
-		{"outbox above the served ceiling", record(with(func(c *codec.RuntimeConfig) { c.MaxOutboxPerExecution = 256 })), nil, RunEnd{Refused: true}, "max_outbox_per_execution 256 is above 255", codec.RuntimeConfig{}},
+		{"outbox above the served ceiling", record(with(func(c *codec.RuntimeConfig) { c.MaxOutboxPerExecution = 256 })), nil, RunEnd{Refused: true}, "is refused", codec.RuntimeConfig{}},
 		{"outbox at the served ceiling", record(with(func(c *codec.RuntimeConfig) { c.MaxOutboxPerExecution = 255 })), nil, RunEnd{}, "", withOutbox(255)},
 		{"phase 1 config", record(phase1), nil, RunEnd{}, "", codec.RuntimeConfig{}},
 	}

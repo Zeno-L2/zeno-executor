@@ -453,15 +453,11 @@ func (s *Supervisor) haltOnFault(sl *slot) bool {
 }
 
 // admitRuntimeConfig decodes b, domainID's runtimeConfig at height,
-// and refuses one codec.DecodeRuntimeConfig rejects or whose
-// max_outbox_per_execution is above ipc.MaxServedOutboxPerExecution.
+// and refuses one codec.DecodeRuntimeConfig rejects.
 func admitRuntimeConfig(domainID uint32, height uint64, b []byte) (codec.RuntimeConfig, error) {
 	rc, err := codec.DecodeRuntimeConfig(b)
 	if err != nil {
 		return codec.RuntimeConfig{}, fmt.Errorf("domain %d runtimeConfig at height %d is refused: %w", domainID, height, err)
-	}
-	if rc.MaxOutboxPerExecution > ipc.MaxServedOutboxPerExecution {
-		return codec.RuntimeConfig{}, fmt.Errorf("domain %d runtimeConfig at height %d is refused: max_outbox_per_execution %d is above %d, the highest this build serves", domainID, height, rc.MaxOutboxPerExecution, ipc.MaxServedOutboxPerExecution)
 	}
 	return rc, nil
 }
@@ -472,8 +468,7 @@ func admitRuntimeConfig(domainID uint32, height uint64, b []byte) (codec.Runtime
 // RunEnd: Inconsistent for a read error wrapping recovery.ErrHalted,
 // Unavailable for any other read error and for a domain not registered
 // at d.Height, and Refused for a runtimeConfig
-// codec.DecodeRuntimeConfig rejects or whose max_outbox_per_execution
-// this build does not serve.
+// codec.DecodeRuntimeConfig rejects.
 func admitDomain(domainID uint32, d settlement.DomainAt, readErr error) (codec.RuntimeConfig, RunEnd, error) {
 	if readErr != nil {
 		err := fmt.Errorf("domain %d record at the confirmed height: %w", domainID, readErr)

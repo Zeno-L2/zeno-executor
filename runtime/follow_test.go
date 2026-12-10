@@ -475,8 +475,8 @@ func TestFollowRecutsBatchesAlreadySent(t *testing.T) {
 }
 
 // TestFollowHaltsWhenTheRecordsItNeedsAreGone covers a re-cut whose own
-// batches cannot be rebuilt: boot pruned the records below the
-// anchor's, or a batch's receipt sidecar is missing. Each halts with
+// batches cannot be rebuilt: the records below the anchor's are gone,
+// or a batch's receipt sidecar is missing. Each halts with
 // the re-sync remedy and leaves the stored records as they were.
 func TestFollowHaltsWhenTheRecordsItNeedsAreGone(t *testing.T) {
 	nat, paired := naturalPerMomentum(t), naturalPaired(t)
@@ -484,6 +484,9 @@ func TestFollowHaltsWhenTheRecordsItNeedsAreGone(t *testing.T) {
 		l, cfg, cur, _, _ := pairedRun(t)
 		if err := l.stop(); err != nil {
 			t.Fatalf("Run: %v", err)
+		}
+		if err := os.Remove(filepath.Join(layoutOf(t, cfg).Batches, fmt.Sprintf("%020d.json", 0))); err != nil {
+			t.Fatalf("remove record 0: %v", err)
 		}
 		cur.accept(2, othersOf(nat[:2]))
 		cfg.Anchors = fixedAnchor{recovery.Anchor{LastInputSeq: paired[1].LastInputSeq, PostStateRoot: paired[1].PostStateRoot}, true}

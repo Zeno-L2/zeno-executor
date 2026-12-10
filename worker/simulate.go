@@ -18,6 +18,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
 	"github.com/Zeno-L2/zeno-executor/internal/simipc"
+	"github.com/Zeno-L2/zeno-executor/internal/znnd"
 )
 
 // simulate serves the gateway's simulations over conn until the gateway
@@ -45,6 +46,10 @@ func simulate(ctx context.Context, r *bufio.Reader, conn io.ReadWriteCloser, new
 		return 1
 	}
 	log.SetPrefix(fmt.Sprintf("simulator %d: ", cfg.DomainID))
+	if err := znnd.CheckBuildNetwork(cfg.NetworkName); err != nil {
+		log.Printf("config: %v", err)
+		return ipc.ExitConfig
+	}
 	limit := cfg.MemoryLimit
 	if limit == 0 {
 		limit = simipc.DefaultMemoryLimit

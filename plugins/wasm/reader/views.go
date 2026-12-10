@@ -58,8 +58,8 @@ func (r *Reader) Views() []domain.View {
 
 // quotaJSON is a contract's storage quota in bytes.
 type quotaJSON struct {
-	Purchased uint64 `json:"purchased"`
-	Used      uint64 `json:"used"`
+	Purchased domain.U64 `json:"purchased"`
+	Used      domain.U64 `json:"used"`
 }
 
 // contractJSON is the result of the contract view. A field is null
@@ -141,7 +141,7 @@ func contractView(rc domain.ReadContext, args map[string]any) (any, error) {
 	if res.CodeHash != nil {
 		q := quotaJSON{}
 		if quotaL.present {
-			q = quotaJSON{binary.BigEndian.Uint64(quotaL.value[:8]), binary.BigEndian.Uint64(quotaL.value[8:])}
+			q = quotaJSON{domain.U64(binary.BigEndian.Uint64(quotaL.value[:8])), domain.U64(binary.BigEndian.Uint64(quotaL.value[8:]))}
 		}
 		res.Quota = &q
 	}
@@ -172,8 +172,8 @@ func storageView(rc domain.ReadContext, args map[string]any) (any, error) {
 type deployedJSON struct {
 	ContractID       types.Hash `json:"contractId"`
 	SendHash         types.Hash `json:"sendHash"`
-	GlobalInputIndex uint64     `json:"globalInputIndex"`
-	BatchID          uint64     `json:"batchId"`
+	GlobalInputIndex domain.U64 `json:"globalInputIndex"`
+	BatchID          domain.U64 `json:"batchId"`
 }
 
 // deployerJSON is the result of the contractsByDeployer view.
@@ -194,14 +194,14 @@ func deployerView(rc domain.ReadContext, args map[string]any) (any, error) {
 	}
 	res := deployerJSON{Contracts: []deployedJSON{}}
 	err := rc.Deploys(addr, before, func(in domain.IndexedInput) (bool, error) {
-		res.Contracts = append(res.Contracts, deployedJSON{in.Receipt.ContractID, in.SendHash, in.GlobalInputIndex, in.BatchID})
+		res.Contracts = append(res.Contracts, deployedJSON{in.Receipt.ContractID, in.SendHash, domain.U64(in.GlobalInputIndex), domain.U64(in.BatchID)})
 		return len(res.Contracts) < maxDeploysPage, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	if len(res.Contracts) == maxDeploysPage {
-		next := hexBytes(binary.BigEndian.AppendUint64(nil, res.Contracts[maxDeploysPage-1].GlobalInputIndex))
+		next := hexBytes(binary.BigEndian.AppendUint64(nil, uint64(res.Contracts[maxDeploysPage-1].GlobalInputIndex)))
 		res.NextCursor = &next
 	}
 	return res, nil

@@ -1839,6 +1839,133 @@ func TestBootPrunesFinalizedRecords(t *testing.T) {
 	haltNaming(t, cfg, "no local batch record contains")
 }
 
+// TestBootChecksRecordsAgainstAcceptedEntriesBeforePruning boots under
+// an anchor that puts records 1, 2 and 3 below it, and checks that boot
+// deletes them only when Settlement accepted each one with the same
+// DAHash, and deletes nothing when the read fails.
+func TestBootChecksRecordsAgainstAcceptedEntriesBeforePruning(t *testing.T) {
+	setup := func(t *testing.T, accepted *fakeAccepted) (Config, BatchRecord, []uint64) {
+		t.Helper()
+		cfg := buildTree(t, 4, 6)
+		cfg.Momenta = newChainSource(8, 0)
+		mustBoot(t, cfg)
+		all := recordIDs(t, cfg.Layout)
+		if !reflect.DeepEqual(all, []uint64{1, 2, 3, 4, 5, 6}) {
+			t.Fatalf("ids = %v, want [1 2 3 4 5 6]", all)
+		}
+		rec4 := bootRecord(t, cfg, 4)
+		cfg.Anchors = &fakeAnchors{anchor: Anchor{LastInputSeq: rec4.LastInputSeq, PostStateRoot: rec4.PostStateRoot}, have: true}
+		if accepted != nil {
+			accepted.l = cfg.Layout
+			cfg.Accepted = accepted
+		}
+		return cfg, rec4, all
+	}
+	requireIDs := func(t *testing.T, cfg Config, want []uint64) {
+		t.Helper()
+		if got := recordIDs(t, cfg.Layout); !reflect.DeepEqual(got, want) {
+			t.Fatalf("ids = %v, want %v", got, want)
+		}
+	}
+	requireNoMark := func(t *testing.T, cfg Config) {
+		t.Helper()
+		if _, err := os.Stat(cfg.Layout.Pruned); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stat pruned.json = %v, want it absent", err)
+		}
+	}
+	bootErr := func(t *testing.T, cfg Config) error {
+		t.Helper()
+		rdy, err := Boot(cfg)
+		if err == nil {
+			rdy.Store.Close()
+			t.Fatal("Boot succeeded, want an error")
+		}
+		return err
+	}
+
+	t.Run("matching entries prune", func(t *testing.T) {
+		accepted := &fakeAccepted{perCall: 1}
+		cfg, rec4, _ := setup(t, accepted)
+		during := 0
+		cfg.OnProgress = func(uint64) {
+			if _, err := os.Stat(batchPath(cfg.Layout, 1)); accepted.calls > 0 && err == nil {
+				during++
+			}
+		}
+		mustBoot(t, cfg)
+		requireIDs(t, cfg, []uint64{4, 5, 6})
+		if mark, ok, err := readPruneMark(cfg.Layout); err != nil || !ok || mark != rec4.LastInputSeq {
+			t.Fatalf("mark = %d, %v, %v, want %d", mark, ok, err, rec4.LastInputSeq)
+		}
+		if accepted.calls != 3 {
+			t.Fatalf("accepted reads = %d, want 3", accepted.calls)
+		}
+		if during < 3 {
+			t.Fatalf("progress calls during the read = %d, want at least 3", during)
+		}
+	})
+
+	t.Run("a record differs from its entry", func(t *testing.T) {
+		cfg, _, all := setup(t, &fakeAccepted{diff: map[uint64]bool{1: true}})
+		rdy := mustBoot(t, cfg)
+		requireIDs(t, cfg, all)
+		requireNoMark(t, cfg)
+		if rdy.FirstRecord != 1 || !rdy.HaveRecords {
+			t.Fatalf("FirstRecord = %d, HaveRecords = %v, want 1 and true", rdy.FirstRecord, rdy.HaveRecords)
+		}
+	})
+
+	t.Run("a record differs in a later window", func(t *testing.T) {
+		accepted := &fakeAccepted{perCall: 1, diff: map[uint64]bool{3: true}}
+		cfg, _, all := setup(t, accepted)
+		mustBoot(t, cfg)
+		requireIDs(t, cfg, all)
+		if accepted.calls != 3 {
+			t.Fatalf("accepted reads = %d, want 3", accepted.calls)
+		}
+	})
+
+	t.Run("a record has no entry", func(t *testing.T) {
+		cfg, _, all := setup(t, &fakeAccepted{next: 3})
+		mustBoot(t, cfg)
+		requireIDs(t, cfg, all)
+	})
+
+	t.Run("a failed read", func(t *testing.T) {
+		accepted := &fakeAccepted{err: errors.New("down")}
+		cfg, _, all := setup(t, accepted)
+		if err := bootErr(t, cfg); !errors.Is(err, ErrSourceUnavailable) {
+			t.Fatalf("Boot = %v, want ErrSourceUnavailable", err)
+		}
+		if accepted.calls != 2 {
+			t.Fatalf("accepted reads = %d, want 2", accepted.calls)
+		}
+		requireIDs(t, cfg, all)
+		requireNoMark(t, cfg)
+	})
+
+	t.Run("a halted read", func(t *testing.T) {
+		accepted := &fakeAccepted{err: fmt.Errorf("%w: settlement read refused", ErrHalted)}
+		cfg, _, all := setup(t, accepted)
+		if err := bootErr(t, cfg); !errors.Is(err, ErrHalted) {
+			t.Fatalf("Boot = %v, want ErrHalted", err)
+		}
+		if accepted.calls != 1 {
+			t.Fatalf("accepted reads = %d, want 1", accepted.calls)
+		}
+		requireIDs(t, cfg, all)
+	})
+
+	t.Run("no source", func(t *testing.T) {
+		cfg, _, all := setup(t, nil)
+		cfg.Accepted = nil
+		if err := bootErr(t, cfg); !strings.Contains(err.Error(), "Config.Accepted is nil") {
+			t.Fatalf("Boot = %v, want it to name Config.Accepted is nil", err)
+		}
+		requireIDs(t, cfg, all)
+	})
+}
+
 func TestBootPrunesOnlyUnderAVerifiedAnchor(t *testing.T) {
 	setup := func(t *testing.T) (Config, BatchRecord, Position) {
 		cfg := buildTree(t, 4, 6)
@@ -2213,8 +2340,8 @@ func TestBootReadsBatchRecordsOnceOnEachPath(t *testing.T) {
 		if !reflect.DeepEqual(rdy.Unfinalized, want) || len(want) != 2 {
 			t.Fatalf("Unfinalized = %+v, want %+v", rdy.Unfinalized, want)
 		}
-		if len(calls) != 16 {
-			t.Fatalf("progress calls = %d, want 16", len(calls))
+		if len(calls) != 17 {
+			t.Fatalf("progress calls = %d, want 17", len(calls))
 		}
 	})
 }

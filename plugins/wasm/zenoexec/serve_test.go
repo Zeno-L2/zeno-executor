@@ -604,3 +604,24 @@ func TestNewHandlerRequiresToken(t *testing.T) {
 		t.Fatal("NewHandler accepted an empty Token")
 	}
 }
+
+func TestServeReleasesSlotBeforeAnswer(t *testing.T) {
+	held := make(chan int, 1)
+	afterRelease = func() { held <- len(sem) }
+	t.Cleanup(func() { afterRelease = nil })
+
+	h := newTestHandler(t)
+	body := `{"commands":[` + deployLine(noopModule()) + `]}`
+	rec := do(h, "POST", "/v1/run", "application/json", "", okHost, body)
+	if rec.Code != 200 {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body)
+	}
+	select {
+	case n := <-held:
+		if n != 0 {
+			t.Fatalf("len(sem) = %d when the outcome was handed to the request, want 0", n)
+		}
+	default:
+		t.Fatal("the session goroutine did not reach the release point")
+	}
+}

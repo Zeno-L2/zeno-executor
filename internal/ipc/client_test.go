@@ -843,6 +843,9 @@ func TestMaxServedOutboxPerExecutionIsCoreCeiling(t *testing.T) {
 	if MaxServedOutboxPerExecution != constants.MaxOutboxPerExecutionCeiling {
 		t.Fatalf("MaxServedOutboxPerExecution = %d, Core's MaxOutboxPerExecutionCeiling = %d", MaxServedOutboxPerExecution, constants.MaxOutboxPerExecutionCeiling)
 	}
+	if w := codec.WidestRuntimeConfig().MaxOutboxPerExecution; uint64(w) != uint64(MaxServedOutboxPerExecution) {
+		t.Fatalf("WidestRuntimeConfig().MaxOutboxPerExecution = %d, MaxServedOutboxPerExecution = %d", w, MaxServedOutboxPerExecution)
+	}
 }
 
 func TestClientNextBatchID(t *testing.T) {

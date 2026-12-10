@@ -12,6 +12,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/types"
 
+	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 )
 
@@ -119,6 +120,17 @@ func uintOf(raw json.RawMessage) (uint64, bool) {
 	return u, true
 }
 
+// u64Param decodes raw as a u64 request parameter: a JSON string in
+// the canonical decimal form. It refuses a JSON number.
+func u64Param(raw json.RawMessage) (uint64, bool) {
+	var s string
+	if !startsWith(raw, '"') || json.Unmarshal(raw, &s) != nil {
+		return 0, false
+	}
+	u, err := domain.ParseU64(s)
+	return u, err == nil
+}
+
 // addressParam decodes raw as an L1 address; name names the member in
 // the error.
 func addressParam(raw json.RawMessage, name string) (types.Address, error) {
@@ -193,16 +205,16 @@ func (s *Server) listCallOf(f listFilter, n int) (listCall, error) {
 	}
 	l := listCall{c: c, to: tag{name: "latest"}, limit: maxPageItems}
 	if given(f.FromBatch) {
-		from, ok := uintOf(f.FromBatch)
+		from, ok := u64Param(f.FromBatch)
 		if !ok {
-			return listCall{}, &rpcError{codeInvalidParams, "invalid params: fromBatch must be a batch id"}
+			return listCall{}, &rpcError{codeInvalidParams, "invalid params: fromBatch must be a batch id as a decimal string"}
 		}
 		l.from = from
 	}
 	if given(f.ToBatch) {
 		t, err := parseTag(f.ToBatch)
 		if err != nil {
-			return listCall{}, &rpcError{codeInvalidParams, `invalid params: toBatch must be "pending", "latest", "finalized" or a batch id`}
+			return listCall{}, &rpcError{codeInvalidParams, `invalid params: toBatch must be "pending", "latest", "finalized" or a batch id as a decimal string`}
 		}
 		l.to = t
 	}
@@ -263,7 +275,7 @@ func (s *Server) listRange(l listCall) (r tagRead, v *indexView, lo, hi uint64, 
 // toBatch.
 func listHead(l listCall, r tagRead) []byte {
 	if r.ok {
-		return fmt.Appendf(nil, `{"domainId":%d,"batchId":%d,"verified":%t,"items":[`, l.c.cfg.DomainID, r.id, isVerified(r.head, r.id))
+		return fmt.Appendf(nil, `{"domainId":%d,"batchId":"%d","verified":%t,"items":[`, l.c.cfg.DomainID, r.id, isVerified(r.head, r.id))
 	}
 	return fmt.Appendf(nil, `{"domainId":%d,"batchId":null,"verified":false,"items":[`, l.c.cfg.DomainID)
 }
@@ -376,8 +388,8 @@ func suffixIndex(prefix, suffix []byte, n int) (uint64, error) {
 // inputItem is one input of zeno_getInputs. Input is the domain
 // reader's decoded input, or null.
 type inputItem struct {
-	GlobalInputIndex uint64         `json:"globalInputIndex"`
-	BatchID          uint64         `json:"batchId"`
+	GlobalInputIndex domain.U64     `json:"globalInputIndex"`
+	BatchID          domain.U64     `json:"batchId"`
 	Verified         bool           `json:"verified"`
 	SendHash         types.Hash     `json:"sendHash"`
 	Sender           types.Address  `json:"sender"`
@@ -390,21 +402,21 @@ type inputItem struct {
 type receiptSummary struct {
 	Status     string     `json:"status"`
 	ContractID types.Hash `json:"contractId"`
-	GasUsed    uint64     `json:"gasUsed"`
+	GasUsed    domain.U64 `json:"gasUsed"`
 	AbortCode  int32      `json:"abortCode"`
 }
 
 // eventItem is one event of zeno_getEvents.
 type eventItem struct {
-	BatchID  uint64 `json:"batchId"`
-	Verified bool   `json:"verified"`
+	BatchID  domain.U64 `json:"batchId"`
+	Verified bool       `json:"verified"`
 	eventJSON
 }
 
 // outboxItem is one outbox message of zeno_getOutbox.
 type outboxItem struct {
-	BatchID  uint64 `json:"batchId"`
-	Verified bool   `json:"verified"`
+	BatchID  domain.U64 `json:"batchId"`
+	Verified bool       `json:"verified"`
 	outboxJSON
 }
 
@@ -520,13 +532,13 @@ func (s *Server) getInputs(params []json.RawMessage, b *budget) (any, error) {
 			return nil, damaged(key, err)
 		}
 		return inputItem{
-			GlobalInputIndex: g,
-			BatchID:          in.BatchID,
+			GlobalInputIndex: domain.U64(g),
+			BatchID:          domain.U64(in.BatchID),
 			Verified:         isVerified(r.head, in.BatchID),
 			SendHash:         in.SendHash,
 			Sender:           in.Sender,
 			InputKind:        in.InputData[0],
-			Receipt:          receiptSummary{rc.Status.String(), rc.ContractID, rc.GasUsed, rc.AbortCode},
+			Receipt:          receiptSummary{rc.Status.String(), rc.ContractID, domain.U64(rc.GasUsed), rc.AbortCode},
 			Input:            describe(rd, in.InputData),
 		}, nil
 	})
@@ -600,7 +612,7 @@ func (s *Server) getEvents(params []json.RawMessage, b *budget) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return eventItem{in.BatchID, isVerified(r.head, in.BatchID), ev}, nil
+		return eventItem{domain.U64(in.BatchID), isVerified(r.head, in.BatchID), ev}, nil
 	})
 }
 
@@ -660,6 +672,6 @@ func (s *Server) getOutbox(params []json.RawMessage, b *budget) (any, error) {
 		if err != nil {
 			return nil, damaged(key, err)
 		}
-		return outboxItem{in.BatchID, isVerified(r.head, in.BatchID), m}, nil
+		return outboxItem{domain.U64(in.BatchID), isVerified(r.head, in.BatchID), m}, nil
 	})
 }

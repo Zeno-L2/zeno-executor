@@ -36,7 +36,7 @@ const (
 	liftSlack = 5
 )
 
-// runner is one executor-set member's executor in phase 7: its
+// runner is one executor-set member's executor in phase 8: its
 // identity, its files under the artifact directory, its running
 // process and the LOCAL gateway on its storage.
 type runner struct {
@@ -50,7 +50,7 @@ type runner struct {
 	local   *gatewayProc // the LOCAL gateway on storage
 }
 
-// round is what one phase 7 round leaves: the executor whose batches
+// round is what one phase 8 round leaves: the executor whose batches
 // Settlement accepted, the one that followed them, and their entries
 // in batch id order.
 type round struct {
@@ -149,17 +149,17 @@ func (d *devnet) primaryAt(maxOffset uint64, avoid string) settlement.Gates {
 	return out
 }
 
-// followPhase is phase 7: pillar dev2's executor joins p1's, and two
+// followPhase is phase 8: pillar dev2's executor joins p1's, and two
 // rounds each have one executor re-cut its batches into the other's.
 // It returns the executor left running.
 func (d *devnet) followPhase(p1 *runner, remote *gatewayProc, executorBin, workerBin, gatewayBin string) *executor {
 	t := d.t
 	t.Helper()
 
-	t.Logf("phase 7: reading the state before the second executor registers")
+	t.Logf("phase 8: reading the state before the second executor registers")
 	// The executor removes a batch's withdrawals file once the batch is
 	// final, withdrawalDelay and confirmationDepth momenta after its
-	// acceptance, so phase 6's last batch may still hold its file.
+	// acceptance, so phase 7's last batch may still hold its file.
 	v := d.viewWithin(momenta(withdrawalDelay+confirmationDepth+10), 0, "no backlog and no unreleased withdrawal", func(v *settlement.View) (bool, string, error) {
 		cur, err := v.InputSequenceCursor(domainID)
 		if err != nil {
@@ -187,7 +187,7 @@ func (d *devnet) followPhase(p1 *runner, remote *gatewayProc, executorBin, worke
 	}
 	next, tail0 := cur.NextBatchId, q.Tail
 	phaseFrom := len(sendLog(t, p1.storage))
-	// logSince returns r's submission log from the start of phase 7.
+	// logSince returns r's submission log from the start of phase 8.
 	logSince := func(r *runner) []supervisor.SendRecord {
 		recs := sendLogOf(t, r.storage, r.address)
 		if r == p1 {
@@ -196,7 +196,7 @@ func (d *devnet) followPhase(p1 *runner, remote *gatewayProc, executorBin, worke
 		return recs
 	}
 
-	t.Logf("phase 7: registering pillar %q's executor %s", pillar2Name, executor2Address)
+	t.Logf("phase 8: registering pillar %q's executor %s", pillar2Name, executor2Address)
 	d.fuse(executor2Address)
 	d.fuse(producer2Address)
 	d.view(0, "pillar dev2's producer address has plasma", func(v *settlement.View) (bool, string, error) {
@@ -228,7 +228,7 @@ func (d *devnet) followPhase(p1 *runner, remote *gatewayProc, executorBin, worke
 			fmt.Sprintf("member present %v; pillar active %v; executor plasma %d", memberOK, active, req.AvailablePlasma), nil
 	})
 
-	t.Logf("phase 7: starting pillar %q's executor and catching it up to batch %d", pillar2Name, next)
+	t.Logf("phase 8: starting pillar %q's executor and catching it up to batch %d", pillar2Name, next)
 	dir2 := filepath.Join(d.dir, "dev2")
 	if err := os.MkdirAll(dir2, 0o700); err != nil {
 		t.Fatalf("create %s: %v", dir2, err)
@@ -262,25 +262,25 @@ func (d *devnet) followPhase(p1 *runner, remote *gatewayProc, executorBin, worke
 	r1 := d.followRound(1, false, "", p1, p2, executorBin)
 	r2 := d.followRound(2, true, r1.winner.pillar, p1, p2, executorBin)
 	if r2.winner == r1.winner {
-		t.Fatalf("phase 7: both rounds' batches come from pillar %q", r1.winner.pillar)
+		t.Fatalf("phase 8: both rounds' batches come from pillar %q", r1.winner.pillar)
 	}
 	epoch1 := r1.entries[0].SubmittedAtHeight / constants.FeeEpochMomentums
 	epoch2 := r2.entries[0].SubmittedAtHeight / constants.FeeEpochMomentums
 	if epoch1 >= epoch2 {
-		t.Fatalf("phase 7: round 1's batch %d was accepted in fee epoch %d, round 2's batch %d in fee epoch %d, want a later epoch",
+		t.Fatalf("phase 8: round 1's batch %d was accepted in fee epoch %d, round 2's batch %d in fee epoch %d, want a later epoch",
 			r1.entries[0].BatchId, epoch1, r2.entries[0].BatchId, epoch2)
 	}
-	t.Logf("phase 7: pillar %q's batches %v in fee epoch %d, pillar %q's batches %v in fee epoch %d",
+	t.Logf("phase 8: pillar %q's batches %v in fee epoch %d, pillar %q's batches %v in fee epoch %d",
 		r1.winner.pillar, batchIDs(r1.entries), epoch1, r2.winner.pillar, batchIDs(r2.entries), epoch2)
 
 	// The winner of round 2 must be stopped before its batches
 	// finalize, or it relays them itself.
 	if now, fin := d.height(), r2.entries[0].FinalizeAtHeight; now+confirmationDepth >= fin {
-		t.Fatalf("phase 7: round 2's batch %d finalizes at momentum %d and %q was still running at momentum %d",
+		t.Fatalf("phase 8: round 2's batch %d finalizes at momentum %d and %q was still running at momentum %d",
 			r2.entries[0].BatchId, fin, r2.winner.pillar, now)
 	}
 	r2.winner.stop()
-	t.Logf("phase 7: %q stopped; %q relays its own batches and takes over %q's", r2.winner.pillar, r1.winner.pillar, r2.winner.pillar)
+	t.Logf("phase 8: %q stopped; %q relays its own batches and takes over %q's", r2.winner.pillar, r1.winner.pillar, r2.winner.pillar)
 	round1, round2 := batchIDs(r1.entries), batchIDs(r2.entries)
 	d.waitFor("both rounds' withdrawals relayed by the remaining executor and released", momenta(withdrawalDelay+4*10*confirmationDepth), func() (bool, string, error) {
 		v, err := d.confirmedView()
@@ -301,7 +301,7 @@ func (d *devnet) followPhase(p1 *runner, remote *gatewayProc, executorBin, worke
 			case slices.Contains(round2, batch):
 				n2++
 			default:
-				t.Fatalf("phase 7: the executor of pillar %q relayed outbox %s of batch %d, which is in neither round", r1.winner.pillar, id, batch)
+				t.Fatalf("phase 8: the executor of pillar %q relayed outbox %s of batch %d, which is in neither round", r1.winner.pillar, id, batch)
 			}
 			processed, err := v.OutboxProcessed(id)
 			if err != nil {
@@ -321,15 +321,15 @@ func (d *devnet) followPhase(p1 *runner, remote *gatewayProc, executorBin, worke
 	})
 	takeover := regexp.MustCompile(fmt.Sprintf(`supervisor: domain %d batch %d: withdrawal [0-9a-f]+ of pillar %q's batch stayed unregistered for`, domainID, r2.entries[0].BatchId, r2.winner.pillar))
 	if b, err := os.ReadFile(r1.winner.exec.log); err != nil || !takeover.Match(b) {
-		t.Fatalf("phase 7: %s does not log %q taking over batch %d (read error %v)", r1.winner.exec.name, r1.winner.pillar, r2.entries[0].BatchId, err)
+		t.Fatalf("phase 8: %s does not log %q taking over batch %d (read error %v)", r1.winner.exec.name, r1.winner.pillar, r2.entries[0].BatchId, err)
 	}
 	for _, rec := range logSince(r2.winner) {
 		if rec.Method == definition.SettlementRelayMessageMethodName {
-			t.Fatalf("phase 7: the stopped executor of pillar %q sent a relay since the phase began: %+v", r2.winner.pillar, rec)
+			t.Fatalf("phase 8: the stopped executor of pillar %q sent a relay since the phase began: %+v", r2.winner.pillar, rec)
 		}
 	}
 
-	t.Logf("phase 7: comparing both executors' records and gateways with Settlement")
+	t.Logf("phase 8: comparing both executors' records and gateways with Settlement")
 	v, err = d.confirmedView()
 	if err != nil {
 		t.Fatalf("confirmed view: %v", err)
@@ -375,7 +375,7 @@ func (d *devnet) followPhase(p1 *runner, remote *gatewayProc, executorBin, worke
 func (d *devnet) followRound(n int, global bool, avoid string, a, b *runner, bin string) round {
 	t := d.t
 	t.Helper()
-	pre := fmt.Sprintf("phase 7: round %d: ", n)
+	pre := fmt.Sprintf("phase 8: round %d: ", n)
 	pause := d.setDomainPause
 	if global {
 		pause = d.setGlobalPause
@@ -614,7 +614,7 @@ func (d *devnet) followRound(n int, global bool, avoid string, a, b *runner, bin
 	return round{winner: w, loser: l, entries: entries}
 }
 
-// TestFollowHelpers checks the pure helpers of phase 7.
+// TestFollowHelpers checks the pure helpers of phase 8.
 func TestFollowHelpers(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "log")
 	if err := os.WriteFile(path, []byte("a worker started\nb\nworker started\n"), 0o600); err != nil {

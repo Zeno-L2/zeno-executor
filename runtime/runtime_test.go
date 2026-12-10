@@ -471,7 +471,7 @@ func TestRunCommitsAndRecovers(t *testing.T) {
 	rdy, err := recovery.Boot(recovery.Config{
 		Layout: layout, DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID,
 		STFSpecHash: cfg.STFSpecHash, ConfirmationDepth: cfg.ConfirmationDepth, Domain: scriptDomain{},
-		Momenta: src, Anchors: noAnchor{}, Bundles: bundles, Retry: cfg.Retry,
+		Momenta: src, Anchors: noAnchor{}, Accepted: &fakeCursor{}, Bundles: bundles, Retry: cfg.Retry,
 	})
 	if err != nil {
 		t.Fatalf("Boot: %v", err)

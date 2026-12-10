@@ -73,7 +73,7 @@ func WidestRuntimeConfig() RuntimeConfig {
 		MaxEventsPerExecution: math.MaxUint16,
 		MaxEventDataSize:      constants.MaxRuntimeValueCeiling,
 		MaxTopicsPerEvent:     math.MaxUint8,
-		MaxOutboxPerExecution: math.MaxUint16,
+		MaxOutboxPerExecution: constants.MaxOutboxPerExecutionCeiling,
 		MaxChunkedPayload:     constants.MaxRuntimeValueCeiling,
 		StorageFees:           StorageFeesSettlementQuota,
 	}
@@ -105,10 +105,9 @@ func (c RuntimeConfig) Encode() []byte {
 }
 
 // DecodeRuntimeConfig decodes a version-1 RuntimeConfig and rejects
-// one outside the bounds Settlement applies at RegisterDomain, except
-// the max_outbox_per_execution ceiling: the supervisor's
-// admitRuntimeConfig refuses a value above
-// ipc.MaxServedOutboxPerExecution, which a test pins to that ceiling.
+// one outside the bounds Settlement applies at RegisterDomain, and one
+// whose max_outbox_per_execution is above Core's ceiling,
+// constants.MaxOutboxPerExecutionCeiling.
 func DecodeRuntimeConfig(b []byte) (RuntimeConfig, error) {
 	var c RuntimeConfig
 	r := newReader(b)
@@ -164,6 +163,7 @@ func DecodeRuntimeConfig(b []byte) (RuntimeConfig, error) {
 		c.MaxEventsPerExecution == 0 ||
 		c.MaxTopicsPerEvent == 0 ||
 		c.MaxOutboxPerExecution == 0 ||
+		c.MaxOutboxPerExecution > constants.MaxOutboxPerExecutionCeiling ||
 		c.MaxChunkedPayload == 0 ||
 		c.MaxCallPayload > constants.MaxOnChainCommitmentSize ||
 		!constants.IsInputGasInBounds(c.MaxInputGas) ||

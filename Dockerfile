@@ -16,7 +16,10 @@ RUN --mount=type=bind,from=go-zenon-git,target=/src/zenon-network/go-zenon/.git,
     scripts/check-go-zenon.sh /src/zenon-network/go-zenon
 COPY . .
 RUN [ -d .git ] || { echo "the zeno-executor checkout must be a plain clone: .git is a file (a git worktree)" >&2; exit 1; }
-RUN go build -buildvcs=true -o /out/ ./cmd/...
+# The Go build tags for the binaries, empty by default. A devnet image
+# passes devnet.
+ARG GO_BUILD_TAGS=
+RUN go build -buildvcs=true -tags "$GO_BUILD_TAGS" -o /out/ ./cmd/...
 
 # The root test suite builds with cgo: go-zenon's secp256k1 helpers,
 # which some tests import, exist only with cgo. The shipped binaries

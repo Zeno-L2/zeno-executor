@@ -217,7 +217,7 @@ func requireReceiptNote(t *testing.T, c *wsClient, id string, batch uint64, da, 
 	if err := json.Unmarshal(n.Params.Result, &got); err != nil {
 		t.Fatal(err)
 	}
-	want := receiptNote{DomainID: 1, BatchID: batch, DAHash: da, SendHash: send, Tag: tag, Verified: verified, Removed: removed}
+	want := receiptNote{DomainID: 1, BatchID: domain.U64(batch), DAHash: da, SendHash: send, Tag: tag, Verified: verified, Removed: removed}
 	if n.Params.Subscription != id || got != want {
 		t.Fatalf("receipt note = %s %+v, want %s %+v", n.Params.Subscription, got, id, want)
 	}
@@ -294,7 +294,7 @@ func readEventsNote(t *testing.T, c *wsClient) (string, eventsNote) {
 func requireEventsNote(t *testing.T, c *wsClient, batch uint64, da types.Hash, verified, removed bool, count int) string {
 	t.Helper()
 	id, got := readEventsNote(t, c)
-	want := eventsNote{DomainID: 1, BatchID: batch, DAHash: da, Verified: verified, Removed: removed, Count: count}
+	want := eventsNote{DomainID: 1, BatchID: domain.U64(batch), DAHash: da, Verified: verified, Removed: removed, Count: count}
 	if got != want {
 		t.Fatalf("events note = %+v, want %+v", got, want)
 	}
@@ -305,7 +305,7 @@ func requireEventsNote(t *testing.T, c *wsClient, batch uint64, da types.Hash, v
 // the subscription uses too, to return exactly count items.
 func requirePaged(t *testing.T, srv *Server, batch uint64, filter string, count int) {
 	t.Helper()
-	l := list(t, srv, "zeno_getEvents", fmt.Sprintf(`{%s"fromBatch":%d,"toBatch":%d}`, filter, batch, batch))
+	l := list(t, srv, "zeno_getEvents", fmt.Sprintf(`{%s"fromBatch":"%d","toBatch":"%d"}`, filter, batch, batch))
 	if len(l.Items) != count || l.NextCursor != nil {
 		t.Fatalf("zeno_getEvents for batch %d: %d items, next cursor %v, want %d items", batch, len(l.Items), l.NextCursor, count)
 	}

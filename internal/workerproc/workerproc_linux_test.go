@@ -3,6 +3,7 @@
 package workerproc
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -483,5 +484,60 @@ func TestLinuxHostWithoutThePidsControllerHasLimitsOff(t *testing.T) {
 	limits, uids, _, reason := NewHost().Enforcement()
 	if limits || !uids || !strings.Contains(reason, "pids") {
 		t.Fatalf("Enforcement: got limits %v, uids %v, reason %q, want limits off, uids on and a reason naming pids", limits, uids, reason)
+	}
+}
+
+// TestLinuxNewHostMovesIntoSupervisorBeforeTheNetnsProbe returns this
+// process to the delegated root with the controllers off, then checks
+// that a fresh NewHost runs the netns probe from the supervisor leaf
+// and still turns limits on.
+func TestLinuxNewHostMovesIntoSupervisorBeforeTheNetnsProbe(t *testing.T) {
+	h := NewHost()
+	if limits, uids, _, reason := h.Enforcement(); !limits || !uids {
+		t.Skipf("enforcement off: %s", reason)
+	}
+	root := h.cgroup
+
+	orig := probeNetns
+	t.Cleanup(func() {
+		probeNetns = orig
+		if _, err := delegateCgroup(); err != nil {
+			t.Errorf("delegate again: %v", err)
+		}
+	})
+
+	if err := writeCgroupFile(filepath.Join(root, "cgroup.subtree_control"), "-memory -cpu -pids"); err != nil {
+		t.Fatalf("disable controllers: %v", err)
+	}
+	procs, err := os.ReadFile(filepath.Join(root, "supervisor", "cgroup.procs"))
+	if err != nil {
+		t.Fatalf("read supervisor cgroup.procs: %v", err)
+	}
+	pids, err := parsePids(procs)
+	if err != nil {
+		t.Fatalf("parse supervisor cgroup.procs: %v", err)
+	}
+	for _, pid := range pids {
+		if err := writeCgroupFile(filepath.Join(root, "cgroup.procs"), strconv.Itoa(pid)); err != nil && !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("move pid %d to the root: %v", pid, err)
+		}
+	}
+
+	var probedIn string
+	probeNetns = func() error {
+		data, err := os.ReadFile("/proc/self/cgroup")
+		if err != nil {
+			t.Errorf("read /proc/self/cgroup: %v", err)
+		}
+		probedIn = strings.TrimSpace(string(data))
+		return orig()
+	}
+
+	limits, _, _, reason := NewHost().Enforcement()
+	if !strings.HasSuffix(probedIn, "/supervisor") {
+		t.Errorf("netns probe ran in cgroup %q, want the supervisor leaf", probedIn)
+	}
+	if !limits {
+		t.Errorf("Enforcement: limits off (%s), want on", reason)
 	}
 }

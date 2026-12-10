@@ -44,7 +44,7 @@ func TestDecodeRuntimeConfigReadsBigEndianLayoutInFieldOrder(t *testing.T) {
 	in := RuntimeConfig{
 		MaxCallPayload: 0x0102, MaxInputGas: 0x1112131415161718, MaxReturnData: 0x2122,
 		MaxExecutionResult: 0x3132, MaxStateValueSize: 0x4142, MaxEventsPerExecution: 0x5152,
-		MaxEventDataSize: 0x6162, MaxTopicsPerEvent: 0x71, MaxOutboxPerExecution: 0x8182,
+		MaxEventDataSize: 0x6162, MaxTopicsPerEvent: 0x71, MaxOutboxPerExecution: 0x0082,
 		MaxChunkedPayload: 0x9192, StorageFees: StorageFeesRuntime,
 	}
 	got, err := DecodeRuntimeConfig(encodeRuntimeConfig(in))
@@ -57,12 +57,12 @@ func TestDecodeRuntimeConfigReadsBigEndianLayoutInFieldOrder(t *testing.T) {
 }
 
 // settlementAccepts restates Settlement's bound check from go-zenon's
-// exported predicates, except the max_outbox_per_execution ceiling,
-// which DecodeRuntimeConfig leaves to admitRuntimeConfig.
+// exported predicates and Core's max_outbox_per_execution ceiling.
 func settlementAccepts(c RuntimeConfig) bool {
 	if c.MaxCallPayload == 0 || c.MaxInputGas == 0 || c.MaxReturnData == 0 ||
 		c.MaxEventsPerExecution == 0 || c.MaxTopicsPerEvent == 0 ||
-		c.MaxOutboxPerExecution == 0 || c.MaxChunkedPayload == 0 {
+		c.MaxOutboxPerExecution == 0 || c.MaxChunkedPayload == 0 ||
+		c.MaxOutboxPerExecution > constants.MaxOutboxPerExecutionCeiling {
 		return false
 	}
 	if c.MaxCallPayload > constants.MaxOnChainCommitmentSize ||
@@ -133,6 +133,8 @@ func TestDecodeRuntimeConfigBoundsMatchSettlementAtEveryEdge(t *testing.T) {
 		"max_outbox_per_execution": {
 			func(c *RuntimeConfig) { c.MaxOutboxPerExecution = 0 },
 			func(c *RuntimeConfig) { c.MaxOutboxPerExecution = 1 },
+			func(c *RuntimeConfig) { c.MaxOutboxPerExecution = 255 },
+			func(c *RuntimeConfig) { c.MaxOutboxPerExecution = 256 },
 			func(c *RuntimeConfig) { c.MaxOutboxPerExecution = math.MaxUint16 },
 		},
 		"max_chunked_payload": {

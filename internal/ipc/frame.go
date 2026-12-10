@@ -8,21 +8,23 @@
 // each input it executes, one after each step of a snapshot write or
 // load, one after each step of boot's listing of its directories and
 // batch records, removal of records above its position, checks of their
-// bundles and deletion of finalized ones, and one after each stored
-// batch a re-cut reads, never inside a hand-off. At boot and after
-// every rollback it sends one Retract, then zero or more Recovered
-// frames, each followed by its hand-off, strictly ascending by batchId
-// and each below that Retract's FromBatchID, before any Committed. The
-// supervisor treats any other order of these frames as malformed. After
-// a commit that replaces batches the supervisor may hold, the worker
-// sends one Retract whose FromBatchID is the lowest replaced batchId,
-// then that commit's Committed frames. When boot finishes such a commit
-// before the worker reported it, the boot Retract is from that batchId
-// if it is lower than the cursor's, and the records at or above it
-// follow the Recovered frames as Committed frames. A Retract discards
-// every batchId at or above FromBatchID. A Committed or Recovered for a
-// batchId the supervisor holds must equal the held commitment unless a
-// Retract discarded it first.
+// bundles and deletion of finalized ones, one after each window of
+// accepted entries boot reads before it deletes finalized records, and
+// one after each stored batch a re-cut reads, never inside a hand-off.
+// At boot and after every rollback it sends one Retract, then zero or
+// more Recovered frames, each followed by its hand-off, strictly
+// ascending by batchId and each below that Retract's FromBatchID,
+// before any Committed. The supervisor treats any other order of these
+// frames as malformed. After a commit that replaces batches the
+// supervisor may hold, the worker sends one Retract whose FromBatchID
+// is the lowest replaced batchId, then that commit's Committed frames.
+// When boot finishes such a commit before the worker reported it, the
+// boot Retract is from that batchId if it is lower than the cursor's,
+// and the records at or above it follow the Recovered frames as
+// Committed frames. A Retract discards every batchId at or above
+// FromBatchID. A Committed or Recovered for a batchId the supervisor
+// holds must equal the held commitment unless a Retract discarded it
+// first.
 //   - FrontierRequest is answered by Frontier or by SourceError.
 //   - MomentaRequest is answered by (Momentum* RangeEnd) or by SourceError. SourceError is valid only
 //     as the first reply frame, so the supervisor must validate and encode a whole range before it

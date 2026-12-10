@@ -227,9 +227,9 @@ func TestRemoteMatchesLocal(t *testing.T) {
 	add("zeno_getBatch", `[1,"finalized"]`)
 	var sends []string
 	for id := 0; id < 5; id++ {
-		add("zeno_getBatch", fmt.Sprintf(`[1,%d]`, id))
+		add("zeno_getBatch", fmt.Sprintf(`[1,"%d"]`, id))
 		var b batchJSON
-		rpcOK(t, up.srv, "zeno_getBatch", fmt.Sprintf(`[1,%d]`, id), &b)
+		rpcOK(t, up.srv, "zeno_getBatch", fmt.Sprintf(`[1,"%d"]`, id), &b)
 		for _, in := range b.Inputs {
 			sends = append(sends, in.SendHash)
 		}

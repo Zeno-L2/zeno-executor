@@ -22,6 +22,7 @@ import (
 	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/trie"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -117,6 +118,51 @@ func (a *fakeAnchors) FinalizedAnchor(uint32) (Anchor, bool, error) {
 	return a.anchor, a.have, a.err
 }
 
+// fakeAccepted answers each read with entries for consecutive ids from
+// from, each carrying the DAHash of the record stored at its id (the
+// zero hash when none, or when the record does not read) and a changed
+// hash at each id in diff. next is the nextBatchId it reports, and 0
+// means from plus the window, so no read is ever short. perCall caps
+// the window, and 0 means 64.
+type fakeAccepted struct {
+	l       Layout
+	next    uint64
+	perCall int
+	diff    map[uint64]bool
+	err     error
+	calls   int
+}
+
+func (a *fakeAccepted) AcceptedEntries(domainID uint32, from uint64) (uint64, []*definition.BatchEntry, error) {
+	a.calls++
+	if a.err != nil {
+		return 0, nil, a.err
+	}
+	window := a.perCall
+	if window == 0 {
+		window = 64
+	}
+	next := a.next
+	if next == 0 {
+		next = from + uint64(window)
+	}
+	var out []*definition.BatchEntry
+	for id := from; id < next && len(out) < window; id++ {
+		var da types.Hash
+		if rec, ok, err := ReadBatchRecord(a.l, id); err == nil && ok {
+			da = rec.DAHash
+		}
+		if a.diff[id] {
+			da[0] ^= 0xFF
+		}
+		out = append(out, &definition.BatchEntry{
+			BatchEntryKey: definition.BatchEntryKey{DomainId: domainID, BatchId: id},
+			DaHash:        da,
+		})
+	}
+	return next, out, nil
+}
+
 // testConfig builds a Config over a fresh tree with the shrunken retry schedule tests need.
 func testConfig(t *testing.T, depth uint64) Config {
 	t.Helper()
@@ -137,6 +183,7 @@ func testConfig(t *testing.T, depth uint64) Config {
 		Domain:            fakeDomain{},
 		Momenta:           newChainSource(0, 0),
 		Anchors:           &fakeAnchors{},
+		Accepted:          &fakeAccepted{l: l},
 		Bundles:           bundles,
 		Retry:             RetryPolicy{AwaitDAAttempts: 2, AwaitDAInterval: 1, SourceAttempts: 2, SourceInterval: 1},
 	}

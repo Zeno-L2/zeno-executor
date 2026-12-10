@@ -105,7 +105,7 @@ type proofJSON struct {
 // readJSON is zeno_read's result.
 type readJSON struct {
 	DomainID      uint32          `json:"domainId"`
-	BatchID       uint64          `json:"batchId"`
+	BatchID       domain.U64      `json:"batchId"`
 	Verified      bool            `json:"verified"`
 	PostStateRoot string          `json:"postStateRoot"`
 	View          string          `json:"view"`
@@ -121,8 +121,8 @@ type contractRes struct {
 	Owner          *string `json:"owner"`
 	OwnerCaller    *string `json:"ownerCaller"`
 	Quota          *struct {
-		Purchased uint64 `json:"purchased"`
-		Used      uint64 `json:"used"`
+		Purchased domain.U64 `json:"purchased"`
+		Used      domain.U64 `json:"used"`
 	} `json:"quota"`
 	NativeAddress *string `json:"nativeAddress"`
 }
@@ -138,11 +138,10 @@ func readView(t *testing.T, srv *Server, view, args string, tag any) readJSON {
 	return out
 }
 
+// tagParam returns tag as a JSON string: a tag name or a batch id in
+// decimal.
 func tagParam(tag any) string {
-	if s, ok := tag.(string); ok {
-		return fmt.Sprintf("%q", s)
-	}
-	return fmt.Sprint(tag)
+	return fmt.Sprintf("%q", fmt.Sprint(tag))
 }
 
 // checkProofs verifies every proof of r against r.PostStateRoot, and
@@ -319,7 +318,7 @@ func TestViewsWasm(t *testing.T) {
 	t.Run("contract", func(t *testing.T) {
 		chain := func(r readJSON, batch uint64) {
 			t.Helper()
-			if r.BatchID != batch || !r.Verified || r.PostStateRoot != w.cs[batch].PostStateRoot.String() {
+			if r.BatchID != domain.U64(batch) || !r.Verified || r.PostStateRoot != w.cs[batch].PostStateRoot.String() {
 				t.Fatalf("batch %d: result names batch %d verified %v root %s", batch, r.BatchID, r.Verified, r.PostStateRoot)
 			}
 		}
@@ -411,7 +410,7 @@ func TestViewsWasm(t *testing.T) {
 		if got := mod(w.codeB, 3); got != hex.EncodeToString(w.modB) {
 			t.Fatalf("module B = %s", got)
 		}
-		requireRPCErr(t, srv, "zeno_read", fmt.Sprintf(`[1,"module",{"sourceCodeHash":"%s"},0]`, w.codeB), -32004, "")
+		requireRPCErr(t, srv, "zeno_read", fmt.Sprintf(`[1,"module",{"sourceCodeHash":"%s"},"0"]`, w.codeB), -32004, "")
 
 		_, c := w.contract(t, w.c, 3)
 		source, err := types.HexToHash(strOf(c.SourceCodeHash))
@@ -421,7 +420,7 @@ func TestViewsWasm(t *testing.T) {
 		if got := mod(source, 3); got != hex.EncodeToString(w.modB) {
 			t.Fatalf("module of the contract's sourceCodeHash = %s", got)
 		}
-		requireRPCErr(t, srv, "zeno_read", fmt.Sprintf(`[1,"module",{"sourceCodeHash":"%s"},3]`, strOf(c.CodeHash)), -32004, "")
+		requireRPCErr(t, srv, "zeno_read", fmt.Sprintf(`[1,"module",{"sourceCodeHash":"%s"},"3"]`, strOf(c.CodeHash)), -32004, "")
 	})
 
 	t.Run("contractsByDeployer", func(t *testing.T) {
@@ -432,17 +431,17 @@ func TestViewsWasm(t *testing.T) {
 			r := readView(t, srv, "contractsByDeployer", args, "latest")
 			var res struct {
 				Contracts []struct {
-					ContractID       string `json:"contractId"`
-					SendHash         string `json:"sendHash"`
-					GlobalInputIndex uint64 `json:"globalInputIndex"`
-					BatchID          uint64 `json:"batchId"`
+					ContractID       string     `json:"contractId"`
+					SendHash         string     `json:"sendHash"`
+					GlobalInputIndex domain.U64 `json:"globalInputIndex"`
+					BatchID          domain.U64 `json:"batchId"`
 				} `json:"contracts"`
 				NextCursor *string `json:"nextCursor"`
 			}
 			if err := json.Unmarshal(r.Result, &res); err != nil {
 				t.Fatal(err)
 			}
-			if len(res.Contracts) != 1 || res.Contracts[0].ContractID != w.c.String() || res.Contracts[0].GlobalInputIndex != w.deployD ||
+			if len(res.Contracts) != 1 || res.Contracts[0].ContractID != w.c.String() || res.Contracts[0].GlobalInputIndex != domain.U64(w.deployD) ||
 				res.Contracts[0].SendHash != hashOfIndex(w.deployD).String() || res.Contracts[0].BatchID != 0 || res.NextCursor != nil {
 				t.Fatalf("%s: %+v", args, res)
 			}
@@ -465,7 +464,7 @@ func TestViewsWasm(t *testing.T) {
 				Input map[string]any `json:"input"`
 			} `json:"items"`
 		}
-		rpcOK(t, srv, "zeno_getInputs", `[{"domainId":1,"inputKind":8,"toBatch":0}]`, &list)
+		rpcOK(t, srv, "zeno_getInputs", `[{"domainId":1,"inputKind":8,"toBatch":"0"}]`, &list)
 		if len(list.Items) != 2 || list.Items[0].Input["kind"] != "ChunkedInputFinalize" {
 			t.Fatalf("items = %+v", list.Items)
 		}
@@ -661,7 +660,7 @@ func TestReadErrors(t *testing.T) {
 	rpcOK(t, srv, "zeno_read", `[1,"contractsByDeployer",{"address":"`+types.Address{1}.String()+`","cursor":"0000000000000001"}]`, &ok)
 
 	requireRPCErr(t, srv, "zeno_read", `[1,"module",{"sourceCodeHash":"`+hash.String()+`"}]`, -32004, "not found: module "+hash.String())
-	requireRPCErr(t, srv, "zeno_read", `[1,"contract",{"contractId":"`+hash.String()+`"},0]`, -32002, "")
+	requireRPCErr(t, srv, "zeno_read", `[1,"contract",{"contractId":"`+hash.String()+`"},"0"]`, -32002, "")
 }
 
 func TestReadErrorsRuntimeKind(t *testing.T) {
@@ -679,12 +678,12 @@ func TestReadErrorsRuntimeKind(t *testing.T) {
 		t.Fatalf("zeno_getHead status = %s, want OK", h.Status)
 	}
 	var b batchJSON
-	rpcOK(t, srv, "zeno_getBatch", `[1,0]`, &b)
+	rpcOK(t, srv, "zeno_getBatch", `[1,"0"]`, &b)
 	if b.BatchID != 0 || len(b.Inputs) == 0 {
 		t.Fatalf("zeno_getBatch = %+v, want batch 0 with inputs", b)
 	}
 	var st stateJSON
-	rpcOK(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s",0]`, pathHex(pA)), &st)
+	rpcOK(t, srv, "zeno_getStateAt", fmt.Sprintf(`[1,"%s","0"]`, pathHex(pA)), &st)
 	var rc struct {
 		Input json.RawMessage `json:"input"`
 	}
@@ -731,12 +730,14 @@ func TestReadBudgets(t *testing.T) {
 		// An owner from a deploy needs the one w/ key and the payload,
 		// which costs scan bytes, not scan keys.
 		var out readJSON
-		rpcOK(t, w.srv, "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},0]`, w.c), &out)
+		rpcOK(t, w.srv, "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},"0"]`, w.c), &out)
 		if c := out.contract(t); c.Owner == nil || *c.Owner != w.o.String() {
 			t.Fatalf("owner %s, want %s", strOf(c.Owner), w.o)
 		}
+		requireRPCErr(t, w.srv, "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},0]`, w.c), -32602,
+			`invalid params: tag must be "pending", "latest", "finalized" or a batch id as a decimal string`)
 		// An owner from a transfer needs the one w/ key.
-		rpcOK(t, w.srv, "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},2]`, w.c), &out)
+		rpcOK(t, w.srv, "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},"2"]`, w.c), &out)
 		if c := out.contract(t); c.Owner == nil || *c.Owner != w.n.String() {
 			t.Fatalf("owner %s, want %s", strOf(c.Owner), w.n)
 		}

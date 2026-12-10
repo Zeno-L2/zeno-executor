@@ -40,7 +40,7 @@ func TestDecodeRuntimeConfigMatchesSettlement(t *testing.T) {
 		MaxEventsPerExecution: math.MaxUint16,
 		MaxEventDataSize:      constants.MaxRuntimeValueCeiling,
 		MaxTopicsPerEvent:     math.MaxUint8,
-		MaxOutboxPerExecution: math.MaxUint16,
+		MaxOutboxPerExecution: constants.MaxOutboxPerExecutionCeiling,
 		MaxChunkedPayload:     constants.MaxRuntimeValueCeiling,
 		StorageFees:           StorageFeesRuntime,
 	}
@@ -103,6 +103,7 @@ func TestDecodeRuntimeConfigRejects(t *testing.T) {
 		{"max_events_per_execution 0", with(func(c *RuntimeConfig) { c.MaxEventsPerExecution = 0 }), ErrRuntimeConfigOutOfBounds},
 		{"max_topics_per_event 0", with(func(c *RuntimeConfig) { c.MaxTopicsPerEvent = 0 }), ErrRuntimeConfigOutOfBounds},
 		{"max_outbox_per_execution 0", with(func(c *RuntimeConfig) { c.MaxOutboxPerExecution = 0 }), ErrRuntimeConfigOutOfBounds},
+		{"max_outbox_per_execution 256", with(func(c *RuntimeConfig) { c.MaxOutboxPerExecution = constants.MaxOutboxPerExecutionCeiling + 1 }), ErrRuntimeConfigOutOfBounds},
 		{"max_chunked_payload 0", with(func(c *RuntimeConfig) { c.MaxChunkedPayload = 0 }), ErrRuntimeConfigOutOfBounds},
 		{"max_execution_result 0", with(func(c *RuntimeConfig) { c.MaxExecutionResult = 0 }), ErrRuntimeConfigOutOfBounds},
 		{"max_state_value_size 0", with(func(c *RuntimeConfig) { c.MaxStateValueSize = 0 }), ErrRuntimeConfigOutOfBounds},
@@ -333,6 +334,7 @@ func TestWidestRuntimeConfig(t *testing.T) {
 		{"MaxStateValueSize", func(c *RuntimeConfig) { c.MaxStateValueSize++ }},
 		{"MaxEventDataSize", func(c *RuntimeConfig) { c.MaxEventDataSize++ }},
 		{"MaxChunkedPayload", func(c *RuntimeConfig) { c.MaxChunkedPayload++ }},
+		{"MaxOutboxPerExecution", func(c *RuntimeConfig) { c.MaxOutboxPerExecution++ }},
 	}
 	for _, r := range raised {
 		c := w

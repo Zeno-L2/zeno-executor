@@ -46,18 +46,18 @@ type rpcError struct {
 }
 
 type receiptView struct {
-	BatchID          uint64 `json:"batchId"`
+	BatchID          uint64 `json:"batchId,string"`
 	Verified         bool   `json:"verified"`
 	Tag              string `json:"tag"`
-	GlobalInputIndex uint64 `json:"globalInputIndex"`
+	GlobalInputIndex uint64 `json:"globalInputIndex,string"`
 	SendHash         string `json:"sendHash"`
 	Sender           string `json:"sender"`
 	Receipt          struct {
-		InputIndex    uint64 `json:"inputIndex"`
+		InputIndex    uint64 `json:"inputIndex,string"`
 		ContractID    string `json:"contractId"`
 		CodeHash      string `json:"codeHash"`
 		Status        string `json:"status"`
-		GasUsed       uint64 `json:"gasUsed"`
+		GasUsed       uint64 `json:"gasUsed,string"`
 		AbortCode     int32  `json:"abortCode"`
 		StateDiffHash string `json:"stateDiffHash"`
 	} `json:"receipt"`
@@ -76,13 +76,13 @@ type batchView struct {
 type headView struct {
 	Status  string `json:"status"`
 	Pending *struct {
-		BatchID uint64 `json:"batchId"`
+		BatchID uint64 `json:"batchId,string"`
 	} `json:"pending"`
 	Latest *struct {
-		BatchID uint64 `json:"batchId"`
+		BatchID uint64 `json:"batchId,string"`
 	} `json:"latest"`
 	Finalized *struct {
-		BatchID uint64 `json:"batchId"`
+		BatchID uint64 `json:"batchId,string"`
 	} `json:"finalized"`
 }
 
@@ -216,7 +216,7 @@ func compareBodies(last uint64, batches []batchView) []string {
 	add("zeno_getBatch", `[1,"latest"]`)
 	add("zeno_getBatch", `[1,"finalized"]`)
 	for id := uint64(0); id <= last; id++ {
-		add("zeno_getBatch", fmt.Sprintf(`[1,%d]`, id))
+		add("zeno_getBatch", fmt.Sprintf(`[1,"%d"]`, id))
 	}
 	for id := uint64(0); id <= last; id++ {
 		for _, in := range batches[id].Inputs {
@@ -252,7 +252,7 @@ func headWithoutPending(result []byte) (pending json.RawMessage, rest map[string
 
 // batchOf names the batch of a head's tag for a failure message.
 func batchOf(t *struct {
-	BatchID uint64 `json:"batchId"`
+	BatchID uint64 `json:"batchId,string"`
 }) string {
 	if t == nil {
 		return "none"
@@ -485,7 +485,7 @@ func (d *devnet) compareGateways(local, remote *gatewayProc, last uint64) {
 
 	batches := make([]batchView, last+1)
 	for id := uint64(0); id <= last; id++ {
-		if rerr := local.call("zeno_getBatch", fmt.Sprintf(`[1,%d]`, id), &batches[id]); rerr != nil {
+		if rerr := local.call("zeno_getBatch", fmt.Sprintf(`[1,"%d"]`, id), &batches[id]); rerr != nil {
 			d.t.Fatalf("local zeno_getBatch %d: rpc error %d: %s", id, rerr.Code, rerr.Message)
 		}
 	}
@@ -597,10 +597,10 @@ func TestGatewayHelpers(t *testing.T) {
 	})
 
 	t.Run("rpc envelope", func(t *testing.T) {
-		receipt := `{"inputIndex":4,"inputHash":"` + hash(1) + `","batchId":2,"contractId":"` + hash(2) + `","codeHash":"` + hash(3) +
-			`","status":"VALIDATION_FAILED","gasUsed":0,"abortCode":0,"stateDiffHash":"` + hash(4) + `","returnHash":"` + hash(5) +
+		receipt := `{"inputIndex":"4","inputHash":"` + hash(1) + `","batchId":"2","contractId":"` + hash(2) + `","codeHash":"` + hash(3) +
+			`","status":"VALIDATION_FAILED","gasUsed":"0","abortCode":0,"stateDiffHash":"` + hash(4) + `","returnHash":"` + hash(5) +
 			`","eventRoot":"` + hash(6) + `","eventCount":0,"outboxRoot":"` + hash(7) + `","outboxCount":0}`
-		result := `{"domainId":1,"batchId":2,"verified":true,"tag":"latest","globalInputIndex":4,"sendHash":"` + hash(8) +
+		result := `{"domainId":1,"batchId":"2","verified":true,"tag":"latest","globalInputIndex":"4","sendHash":"` + hash(8) +
 			`","sender":"` + admin + `","receipt":` + receipt + `,"returnData":"","events":[],"outbox":[],"input":null}`
 		var rv receiptView
 		rerr, err := decodeRPC([]byte(`{"jsonrpc":"2.0","id":1,"result":`+result+`}`), &rv)
@@ -621,8 +621,8 @@ func TestGatewayHelpers(t *testing.T) {
 			}
 		}
 		var bv batchView
-		batch := `{"domainId":1,"batchId":2,"verified":true,"daHash":"` + hash(9) + `","inputs":[{"globalInputIndex":4,"sendHash":"` +
-			hash(10) + `","status":"VALIDATION_FAILED"},{"globalInputIndex":5,"sendHash":"` + hash(11) + `","status":"SUCCESS"}]}`
+		batch := `{"domainId":1,"batchId":"2","verified":true,"daHash":"` + hash(9) + `","inputs":[{"globalInputIndex":"4","sendHash":"` +
+			hash(10) + `","status":"VALIDATION_FAILED"},{"globalInputIndex":"5","sendHash":"` + hash(11) + `","status":"SUCCESS"}]}`
 		if rerr, err := decodeRPC([]byte(`{"jsonrpc":"2.0","id":1,"result":`+batch+`}`), &bv); rerr != nil || err != nil {
 			t.Fatalf("decodeRPC of a batch = %+v, %v", rerr, err)
 		}
@@ -630,7 +630,7 @@ func TestGatewayHelpers(t *testing.T) {
 			t.Fatalf("batchView = %+v", bv)
 		}
 		var hv headView
-		head := `{"domainId":1,"status":"OK","inconsistentAt":null,"pending":null,"latest":{"batchId":3,"verified":true},"finalized":{"batchId":2,"verified":true}}`
+		head := `{"domainId":1,"status":"OK","inconsistentAt":null,"pending":null,"latest":{"batchId":"3","verified":true},"finalized":{"batchId":"2","verified":true}}`
 		if rerr, err := decodeRPC([]byte(`{"jsonrpc":"2.0","id":1,"result":`+head+`}`), &hv); rerr != nil || err != nil {
 			t.Fatalf("decodeRPC of a head = %+v, %v", rerr, err)
 		}
@@ -752,7 +752,7 @@ func TestGatewayHelpers(t *testing.T) {
 
 	t.Run("head without pending", func(t *testing.T) {
 		head := func(status, pending string) []byte {
-			return []byte(`{"domainId":1,"status":"` + status + `","pending":` + pending + `,"latest":{"batchId":3},"finalized":{"batchId":2}}`)
+			return []byte(`{"domainId":1,"status":"` + status + `","pending":` + pending + `,"latest":{"batchId":"3"},"finalized":{"batchId":"2"}}`)
 		}
 		marshal := func(b []byte) (json.RawMessage, string) {
 			p, rest, err := headWithoutPending(b)
@@ -762,7 +762,7 @@ func TestGatewayHelpers(t *testing.T) {
 			out, _ := json.Marshal(rest)
 			return p, string(out)
 		}
-		_, a := marshal(head("OK", `{"batchId":4}`))
+		_, a := marshal(head("OK", `{"batchId":"4"}`))
 		p, b := marshal(head("OK", "null"))
 		if a != b {
 			t.Fatalf("heads that differ only in pending differ: %s, %s", a, b)

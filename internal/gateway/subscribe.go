@@ -9,6 +9,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/types"
 
+	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 )
 
@@ -72,7 +73,7 @@ func batchEventsCap(cfg codec.RuntimeConfig) int {
 // receiptNote is the result of a receipt notification.
 type receiptNote struct {
 	DomainID uint32     `json:"domainId"`
-	BatchID  uint64     `json:"batchId"`
+	BatchID  domain.U64 `json:"batchId"`
 	DAHash   types.Hash `json:"daHash"`
 	SendHash types.Hash `json:"sendHash"`
 	Tag      string     `json:"tag"`
@@ -84,7 +85,7 @@ type receiptNote struct {
 // the count of its events that match the subscription's filter.
 type eventsNote struct {
 	DomainID uint32     `json:"domainId"`
-	BatchID  uint64     `json:"batchId"`
+	BatchID  domain.U64 `json:"batchId"`
 	DAHash   types.Hash `json:"daHash"`
 	Verified bool       `json:"verified"`
 	Removed  bool       `json:"removed"`
@@ -295,7 +296,7 @@ func (s *Server) batchChanged(c *Chain, ev batchEvent) {
 	}
 	var outs []out
 	if len(recs) > 0 {
-		r := receiptNote{DomainID: c.cfg.DomainID, BatchID: ev.want.batchID, DAHash: ev.want.daHash}
+		r := receiptNote{DomainID: c.cfg.DomainID, BatchID: domain.U64(ev.want.batchID), DAHash: ev.want.daHash}
 		switch ev.kind {
 		case evPending:
 			r.Tag = "pending"
@@ -314,7 +315,7 @@ func (s *Server) batchChanged(c *Chain, ev batchEvent) {
 		}
 	}
 	for i, sub := range evs {
-		n := eventsNote{DomainID: c.cfg.DomainID, BatchID: ev.want.batchID, DAHash: ev.want.daHash, Count: counts[i]}
+		n := eventsNote{DomainID: c.cfg.DomainID, BatchID: domain.U64(ev.want.batchID), DAHash: ev.want.daHash, Count: counts[i]}
 		switch ev.kind {
 		case evLatest:
 			n.Verified = true

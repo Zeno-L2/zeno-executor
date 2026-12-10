@@ -7,6 +7,8 @@ import (
 
 	"github.com/zenon-network/go-zenon/common/crypto"
 	"github.com/zenon-network/go-zenon/common/types"
+
+	"github.com/Zeno-L2/zeno-executor/domain"
 )
 
 func shapeLeaf(e []byte) types.Hash {
@@ -65,7 +67,7 @@ func TestReceiptProofShape(t *testing.T) {
 		var proofs [3][]shapeStep
 		for i, g := range []uint64{2, 5, 9} {
 			p := receiptProof(t, srv, hashOfIndex(g))
-			if p.BatchID != 1 || p.GlobalInputIndex != g {
+			if p.BatchID != 1 || p.GlobalInputIndex != domain.U64(g) {
 				t.Fatalf("input %d: %+v", g, p)
 			}
 			leaves[i] = mustHex(t, p.Receipt)

@@ -28,7 +28,7 @@ func TestDumpGatewaySdkFixture(t *testing.T) {
 	}
 
 	var calls []sdkFixtureCall
-	record := func(srv *Server, name, method, params string) json.RawMessage {
+	recordGatewaySdkCalls(t, func(srv *Server, name, method, params string) json.RawMessage {
 		t.Helper()
 		rec := post(t, srv, fmt.Sprintf(`{"jsonrpc":"2.0","method":%q,"params":%s,"id":1}`, method, params))
 		if rec.Code != 200 {
@@ -37,7 +37,27 @@ func TestDumpGatewaySdkFixture(t *testing.T) {
 		body := json.RawMessage(append([]byte(nil), rec.Body.Bytes()...))
 		calls = append(calls, sdkFixtureCall{Name: name, Method: method, Params: json.RawMessage(params), Response: body})
 		return body
+	})
+
+	raw, err := json.MarshalIndent(map[string]any{"calls": calls}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := os.WriteFile(out, append(raw, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// types0 is the zero hash.
+func types0() (h types.Hash) { return }
+
+// sdkRecorder sends one request to srv and returns the response body.
+type sdkRecorder func(srv *Server, name, method, params string) json.RawMessage
+
+// recordGatewaySdkCalls runs every call the client fixture holds,
+// over the rigs that serve them, through record.
+func recordGatewaySdkCalls(t *testing.T, record sdkRecorder) {
+	t.Helper()
 	result := func(body json.RawMessage, into any) {
 		t.Helper()
 		var r struct {
@@ -58,7 +78,7 @@ func TestDumpGatewaySdkFixture(t *testing.T) {
 	record(srv, "chainInfo", "zeno_chainInfo", `[1]`)
 	record(srv, "getHead", "zeno_getHead", `[1]`)
 	record(srv, "getBatch latest", "zeno_getBatch", `[1]`)
-	record(srv, "getBatch by id", "zeno_getBatch", `[1,0]`)
+	record(srv, "getBatch by id", "zeno_getBatch", `[1,"0"]`)
 	record(srv, "getReceipt success", "zeno_getReceipt", fmt.Sprintf(`["%s"]`, hashOfIndex(1)))
 	var wproof receiptProofJSON
 	result(record(srv, "getReceiptProof", "zeno_getReceiptProof", fmt.Sprintf(`["%s"]`, hashOfIndex(1))), &wproof)
@@ -77,7 +97,7 @@ func TestDumpGatewaySdkFixture(t *testing.T) {
 	record(srv, "getReceiptSidecar", "zeno_getReceiptSidecar", fmt.Sprintf(`["%s"]`, w.cs[0].DAHash))
 
 	contract := record(srv, "read contract", "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"}]`, w.c))
-	record(srv, "read contract at batch 0", "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},0]`, w.c))
+	record(srv, "read contract at batch 0", "zeno_read", fmt.Sprintf(`[1,"contract",{"contractId":"%s"},"0"]`, w.c))
 	record(srv, "read contract absent", "zeno_read", `[1,"contract",{"contractId":"`+types0().String()+`"}]`)
 	record(srv, "read storage", "zeno_read", fmt.Sprintf(`[1,"storage",{"contractId":"%s","key":"00"}]`, w.c))
 	record(srv, "read contractsByDeployer", "zeno_read", fmt.Sprintf(`[1,"contractsByDeployer",{"address":"%s"}]`, w.d))
@@ -100,6 +120,8 @@ func TestDumpGatewaySdkFixture(t *testing.T) {
 	record(srv, "error method not found", "zeno_nope", `[]`)
 	record(srv, "error simulation disabled", "zeno_simulate", `[1,{}]`)
 	record(srv, "error tag unavailable", "zeno_getBatch", `[1,"finalized"]`)
+	record(srv, "getBatch by id max u64", "zeno_getBatch", `[1,"18446744073709551615"]`)
+	record(srv, "error batch id as number", "zeno_getBatch", `[1,0]`)
 
 	// History A: input 1 has one event.
 	_, acs, as, ar, asrv, _ := readRig(t)
@@ -121,21 +143,10 @@ func TestDumpGatewaySdkFixture(t *testing.T) {
 	s.accept(cs[0], 20)
 	s.accept(cs[1], 21)
 	doPoll(t, r)
-	record(osrv, "outbox getBatch", "zeno_getBatch", `[1,0]`)
-	record(osrv, "outbox getOutbox", "zeno_getOutbox", `[{"domainId":1,"toBatch":0}]`)
+	record(osrv, "outbox getBatch", "zeno_getBatch", `[1,"0"]`)
+	record(osrv, "outbox getOutbox", "zeno_getOutbox", `[{"domainId":1,"toBatch":"0"}]`)
 	for i, id := range batch0Outbox() {
 		record(osrv, fmt.Sprintf("outbox getOutboxProof %d", i), "zeno_getOutboxProof", outboxParam(id))
 	}
 	record(osrv, "error outbox not found", "zeno_getOutboxProof", `["`+types0().String()+`"]`)
-
-	raw, err := json.MarshalIndent(map[string]any{"calls": calls}, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(out, append(raw, '\n'), 0o644); err != nil {
-		t.Fatal(err)
-	}
 }
-
-// types0 is the zero hash.
-func types0() (h types.Hash) { return }

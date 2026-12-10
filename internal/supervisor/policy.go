@@ -104,10 +104,9 @@ type RunEnd struct {
 	Inconsistent bool          // the run ended on a consistency fault; HALTED
 	// Refused: the supervisor refused the domain before starting a
 	// worker, because its runtimeConfig failed to decode or failed a
-	// Settlement bound, because its max_outbox_per_execution is
-	// above the bound this build hands off, or because no worker
-	// binary is registered for its runtimeKind. CONFIG_ERROR. Exit,
-	// Ran and Progressed are ignored.
+	// Settlement bound, or because no worker binary is registered
+	// for its runtimeKind. CONFIG_ERROR. Exit, Ran and Progressed
+	// are ignored.
 	Refused bool
 	// Unavailable: the supervisor could not read the domain record
 	// before starting a worker, or the domain is not registered at the
