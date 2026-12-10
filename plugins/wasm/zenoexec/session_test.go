@@ -320,6 +320,143 @@ func TestSessionCallBurn(t *testing.T) {
 	}
 }
 
+// TestSessionWithdrawalCap checks that setWithdrawalCap caps one asset,
+// leaves the others at 2^256-1 and uses no input index.
+func TestSessionWithdrawalCap(t *testing.T) {
+	var idx [8]byte
+	binary.BigEndian.PutUint64(idx[:], 1)
+	chain := keys.ChainID("testnet")
+	id := sha3(senderAddr[:], idx[:], chain[:])
+
+	asset := testAsset()
+	blob, err := codec.ContractEffects{
+		Version:          codec.ExecutionResultVersion,
+		GlobalInputIndex: 2,
+		Outbox: []codec.OutboxMessage{{
+			SourceContract: id,
+			InputIndex:     2,
+			OutboxIndex:    0,
+			Target:         codec.L1Burn{Asset: asset, Amount: u256Of(200)},
+		}},
+		ClaimedDeposit: u256Of(300),
+	}.Encode(codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("encode effects: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		asset  string
+		amount string
+		status string
+	}{
+		{"BelowBurn", testAssetHex(), "199", "RUNTIME_FAULT"},
+		{"EqualToBurn", testAssetHex(), "200", "SUCCESS"},
+		{"OtherAsset", zeroHash, "0", "SUCCESS"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSession(t)
+			if got := status(t, exec(t, s, deployLine(effectsModule(blob)))); got != "SUCCESS" {
+				t.Fatalf("deploy status = %s", got)
+			}
+			capLine := fmt.Sprintf(`{"op":"setWithdrawalCap","asset":%q,"amount":%q}`, tc.asset, tc.amount)
+			if got := exec(t, s, capLine); got != `{"ok":true}` {
+				t.Fatalf("setWithdrawalCap = %s, want {\"ok\":true}", got)
+			}
+			res := exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","deposit":{"asset":%q,"amount":"300"}}`, senderHex, id, testAssetHex()))
+			if got := status(t, res); got != tc.status {
+				t.Fatalf("call result = %s, want status %s", res, tc.status)
+			}
+			receipt := decode(t, res)["receipt"].(map[string]any)
+			outbox, _ := receipt["outbox"].([]any)
+			diff, _ := receipt["stateDiff"].([]any)
+			if tc.status == "RUNTIME_FAULT" {
+				if len(diff) != 0 {
+					t.Fatalf("stateDiff = %v, want empty", diff)
+				}
+				if len(outbox) != 1 || outbox[0].(map[string]any)["amount"] != "300" || outbox[0].(map[string]any)["kind"] == "L1_BURN" {
+					t.Fatalf("outbox = %v, want the refund of 300 alone", outbox)
+				}
+				return
+			}
+			custody := make([]byte, 32)
+			custody[31] = 100
+			if len(diff) != 1 || diff[0].(map[string]any)["value"] != hex.EncodeToString(custody) {
+				t.Fatalf("stateDiff = %v, want the custody leaf of 100 alone", diff)
+			}
+		})
+	}
+}
+
+// TestSessionWithdrawalCapReplaced checks that a later setWithdrawalCap
+// for an asset replaces the earlier one, in both directions.
+func TestSessionWithdrawalCapReplaced(t *testing.T) {
+	var idx [8]byte
+	binary.BigEndian.PutUint64(idx[:], 1)
+	chain := keys.ChainID("testnet")
+	id := sha3(senderAddr[:], idx[:], chain[:])
+	blob, err := codec.ContractEffects{
+		Version:          codec.ExecutionResultVersion,
+		GlobalInputIndex: 2,
+		Outbox: []codec.OutboxMessage{{
+			SourceContract: id,
+			InputIndex:     2,
+			OutboxIndex:    0,
+			Target:         codec.L1Burn{Asset: testAsset(), Amount: u256Of(200)},
+		}},
+		ClaimedDeposit: u256Of(300),
+	}.Encode(codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("encode effects: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		caps   []string
+		status string
+	}{
+		{"RaisedAfterLower", []string{"1", "200"}, "SUCCESS"},
+		{"LoweredAfterHigher", []string{"200", "199"}, "RUNTIME_FAULT"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSession(t)
+			if got := status(t, exec(t, s, deployLine(effectsModule(blob)))); got != "SUCCESS" {
+				t.Fatalf("deploy status = %s", got)
+			}
+			for _, c := range tc.caps {
+				line := fmt.Sprintf(`{"op":"setWithdrawalCap","asset":%q,"amount":%q}`, testAssetHex(), c)
+				if got := exec(t, s, line); got != `{"ok":true}` {
+					t.Fatalf("setWithdrawalCap %s = %s", c, got)
+				}
+			}
+			res := exec(t, s, fmt.Sprintf(`{"op":"call","sender":%q,"contractId":%q,"payload":"","deposit":{"asset":%q,"amount":"300"}}`, senderHex, id, testAssetHex()))
+			if got := status(t, res); got != tc.status {
+				t.Fatalf("call result = %s, want status %s", res, tc.status)
+			}
+		})
+	}
+}
+
+// TestSessionDefaultWithdrawalCap checks that an asset with no
+// setWithdrawalCap is capped at 2^256-1.
+func TestSessionDefaultWithdrawalCap(t *testing.T) {
+	s := newSession(t)
+	if len(s.caps.caps) != 0 {
+		t.Fatalf("fresh session holds %d cap overrides, want 0", len(s.caps.caps))
+	}
+	got, err := s.caps.MaxBatchWithdrawals([]codec.AssetID{testAsset()})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("MaxBatchWithdrawals = %v, %v", got, err)
+	}
+	for i, b := range got[0] {
+		if b != 0xFF {
+			t.Fatalf("default cap byte %d = %#x, want 0xff", i, b)
+		}
+	}
+}
+
 func mustAddr(t *testing.T, s string) types.Address {
 	t.Helper()
 	a, err := ParseAddress(s)
@@ -412,6 +549,11 @@ func TestSessionBadCommands(t *testing.T) {
 		"NotAnObject":    `[1]`,
 		"Blank":          ``,
 		"BadAmount":      fmt.Sprintf(`{"op":"deposit","sender":%q,"contractId":%q,"asset":%q,"amount":"01"}`, senderHex, id, zeroHash),
+		"CapNoAmount":    fmt.Sprintf(`{"op":"setWithdrawalCap","asset":%q}`, zeroHash),
+		"CapExponent":    fmt.Sprintf(`{"op":"setWithdrawalCap","asset":%q,"amount":"1e3"}`, zeroHash),
+		"CapTooBig":      fmt.Sprintf(`{"op":"setWithdrawalCap","asset":%q,"amount":"115792089237316195423570985008687907853269984665640564039457584007913129639936"}`, zeroHash),
+		"CapShortAsset":  fmt.Sprintf(`{"op":"setWithdrawalCap","asset":%q,"amount":"1"}`, zeroHash[:62]),
+		"CapExtraMember": fmt.Sprintf(`{"op":"setWithdrawalCap","asset":%q,"amount":"1","sender":%q}`, zeroHash, senderHex),
 		"ZeroBuyStorage": fmt.Sprintf(`{"op":"buyStorage","sender":%q,"contractId":%q,"bytes":0}`, senderHex, id),
 	}
 	for name, line := range cases {

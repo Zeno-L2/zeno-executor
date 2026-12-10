@@ -334,6 +334,7 @@ var opMembers = map[string][]string{
 	"deposit":           {"sender", "contractId", "asset", "amount", "plasmaLimit"},
 	"setStorage":        {"contractId", "localKey", "value"},
 	"getStorage":        {"contractId", "localKey"},
+	"setWithdrawalCap":  {"asset", "amount"},
 }
 
 // defaultPlasmaLimit is the plasmaLimit of a call or deposit that names
@@ -607,6 +608,9 @@ func decodeCommand(line []byte) (command, error) {
 	case "getStorage":
 		c.contractID = f.hash("contractId")
 		c.localKey, _ = f.hexOf("localKey", true, -1)
+	case "setWithdrawalCap":
+		c.asset = codec.AssetID(f.hash("asset"))
+		c.amount = f.amount("amount")
 	}
 	if f.err != nil {
 		return command{}, f.err
