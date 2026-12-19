@@ -2,7 +2,7 @@ module github.com/Zeno-L2/zeno-executor
 
 go 1.26.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 godebug multipathtcp=0
 
@@ -11,7 +11,7 @@ require (
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
 	github.com/tetratelabs/wazero v1.8.2
 	github.com/zenon-network/go-zenon v0.0.0-20261210093545-1622f4339e3a
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 )
 
 require (
@@ -38,7 +38,7 @@ require (
 	github.com/tklauser/numcpus v0.6.1 // indirect
 	github.com/tyler-smith/go-bip39 v1.1.0 // indirect
 	github.com/yusufpapurcu/wmi v1.2.2 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect

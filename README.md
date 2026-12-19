@@ -17,7 +17,7 @@ The normative specs live in [zeno-docs](https://github.com/Zeno-L2/zeno-docs): `
 
 ## Requirements
 
-- Go 1.27.4 (the `go.mod` toolchain line).
+- Go 1.27.5 (the `go.mod` toolchain line).
 - A checkout of the [`digitalSloth/go-zenon`](https://github.com/digitalSloth/go-zenon) fork at `../../zenon-network/go-zenon`, at the commit `go.mod` pins. See [Dependency on go-zenon](docs/development.md#dependency-on-go-zenon).
 - Docker, for the Docker test environment and the devnet integration test.
 

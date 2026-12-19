@@ -5,7 +5,7 @@
 #   ./remote.sh root@<ip> ~/.ssh/zeno_bench \
 #       ~/Development/Projects/zeno/zeno-executor ~/Development/Projects/zenon-network/go-zenon
 #
-# Optional env: COUNT (default 10), GO_VERSION (default 1.27.4), WORK (default /opt/zeno-bench),
+# Optional env: COUNT (default 10), GO_VERSION (default 1.27.5), WORK (default /opt/zeno-bench),
 # SKIP_PROVISION=1 to skip provision.sh on a host already set up.
 set -euo pipefail
 HOST="${1:?user@host}"; KEY="${2:?ssh private key}"; EXEC="${3:?zeno-executor dir}"; GZ="${4:?go-zenon dir}"
@@ -22,7 +22,7 @@ echo "== copy repos (working trees as they are, .git included for the SHA record
 
 if [ -z "${SKIP_PROVISION:-}" ]; then
   echo "== provision"
-  "${SSH[@]}" "GO_VERSION=${GO_VERSION:-1.27.4} WORK=$WORK bash $WORK/scripts/provision.sh"
+  "${SSH[@]}" "GO_VERSION=${GO_VERSION:-1.27.5} WORK=$WORK bash $WORK/scripts/provision.sh"
 fi
 
 echo "== run (this takes 30–90 minutes on a 2 vCPU host; the MaxInputGas shapes are ~20 s per op × COUNT)"

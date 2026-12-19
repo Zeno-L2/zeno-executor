@@ -43,6 +43,9 @@ func TestRunChecksTheDelegatedPidsLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile %s: %v", file, err)
 	}
+	if err := os.WriteFile(file, orig, 0o644); err != nil {
+		t.Skipf("write %s: %v", file, err)
+	}
 	t.Cleanup(func() {
 		if err := os.WriteFile(file, orig, 0o644); err != nil {
 			t.Errorf("restore %s: %v", file, err)
