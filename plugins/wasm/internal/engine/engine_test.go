@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/crypto"
@@ -220,13 +221,16 @@ func depthHostCallBody() []byte {
 	}
 }
 
+// testMaxResultBlob is the result limit the tests run under, the plugin's own 64 KiB.
+const testMaxResultBlob = 64 << 10
+
 func testHostContext(t *testing.T, accessor domain.StateAccess) HostContext {
 	t.Helper()
 	var contractID types.Hash
 	for i := range contractID {
 		contractID[i] = byte(i + 1)
 	}
-	return HostContext{MaxReturnData: codec.MaxReturnData, State: accessor, ContractID: contractID}
+	return HostContext{MaxReturnData: codec.MaxReturnData, MaxResultBlob: testMaxResultBlob, State: accessor, ContractID: contractID}
 }
 
 func newTestEngine(t *testing.T) *Engine {
@@ -963,6 +967,88 @@ func TestRunResultBlobIsWholeRange(t *testing.T) {
 			t.Fatalf("ResultBlob[%d] = %d, want 0", i, out.ResultBlob[i])
 		}
 	}
+}
+
+// TestRunResultLimitAtMaxMemory checks the result limit against the largest memory a module may
+// declare: 64 pages, 4 MiB. A range over the limit is ResultTooLarge only when it lies inside
+// memory. Otherwise it stays Trapped, as it was before the limit moved into Run. A range of
+// exactly the limit that ends on the last byte of memory is still returned whole.
+func TestRunResultLimitAtMaxMemory(t *testing.T) {
+	const pages = 64
+	const memSize = pages << 16
+
+	packed := func(ptr, n uint32) int64 { return int64(uint64(ptr)<<32 | uint64(n)) }
+	build := func(ret int64) ([]byte, types.Hash) {
+		body := appendVarS64([]byte{0x42}, ret) // i64.const ret
+		body = append(body, 0x0B)               // end
+		return buildAndInstrument(t, buildModule(nil, nil, []byte{0x00}, body, pages))
+	}
+
+	e := newTestEngine(t)
+	hc := testHostContext(t, newTestState(t, nil))
+
+	cases := []struct {
+		name    string
+		ptr, n  uint32
+		kind    OutcomeKind
+		blobLen int
+	}{
+		{"all of memory is ResultTooLarge", 0, memSize, ResultTooLarge, 0},
+		{"one byte past memory is Trapped", 1, memSize, Trapped, 0},
+		{"a length past memory is Trapped", 0, memSize + 1, Trapped, 0},
+		{"a range whose end overflows uint32 is Trapped", math.MaxInt32, math.MaxInt32 + 2, Trapped, 0},
+		{"a limit-sized range ending on the last byte is Returned", memSize - testMaxResultBlob, testMaxResultBlob, Returned, testMaxResultBlob},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			instrumented, codeHash := build(packed(tc.ptr, tc.n))
+			out, err := e.Run(hc, codeHash, instrumented, nil, 10_000_000)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if out.Kind != tc.kind {
+				t.Fatalf("Kind = %v, want %v", out.Kind, tc.kind)
+			}
+			wantRet := int64(0)
+			if tc.kind == Returned {
+				wantRet = packed(tc.ptr, tc.n)
+			}
+			if out.Ret != wantRet {
+				t.Errorf("Ret = %#x, want %#x", out.Ret, wantRet)
+			}
+			if len(out.ResultBlob) != tc.blobLen || (tc.blobLen == 0 && out.ResultBlob != nil) {
+				t.Errorf("len(ResultBlob) = %d (nil=%t), want %d", len(out.ResultBlob), out.ResultBlob == nil, tc.blobLen)
+			}
+		})
+	}
+
+	// Rejecting an over-limit range must not copy it first. Both modules instantiate the same
+	// 4 MiB memory, so the difference in heap allocation between them is the result copy.
+	t.Run("an over-limit range is not copied", func(t *testing.T) {
+		allocated := func(ret int64) int64 {
+			instrumented, codeHash := build(ret)
+			// The first Run compiles the module; only warm Runs are measured.
+			if _, err := e.Run(hc, codeHash, instrumented, nil, 10_000_000); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			least := int64(math.MaxInt64)
+			for range 3 {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				if _, err := e.Run(hc, codeHash, instrumented, nil, 10_000_000); err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				runtime.ReadMemStats(&after)
+				least = min(least, int64(after.TotalAlloc-before.TotalAlloc))
+			}
+			return least
+		}
+		empty := allocated(packed(0, 0))
+		whole := allocated(packed(0, memSize))
+		if extra := whole - empty; extra >= memSize/2 {
+			t.Fatalf("an over-limit Run allocated %d bytes more than an empty result, want < %d", extra, memSize/2)
+		}
+	})
 }
 
 // The two guard tests below are the deliberate exception to "every fixture is validated": their

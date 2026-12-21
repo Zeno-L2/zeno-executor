@@ -17,7 +17,8 @@ const (
 	Aborted
 	OutOfGas
 	Trapped
-	AbortTooLarge // env.abort with data_len > the Engine's max_return_data
+	AbortTooLarge  // env.abort with data_len > the Engine's max_return_data
+	ResultTooLarge // a result range inside memory, longer than MaxResultBlob
 )
 
 // Outcome is Run's deterministic result for one input. Every field is meaningful only for the

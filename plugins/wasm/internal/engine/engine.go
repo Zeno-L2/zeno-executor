@@ -284,6 +284,18 @@ func (e *Engine) Run(hc HostContext, codeHash types.Hash, instrumented, frame []
 		if ret >= 0 {
 			resultPtr := uint32(uint64(ret) >> 32)
 			resultLen := uint32(uint64(ret))
+			// The length is checked before the copy, so a contract cannot make the node
+			// copy its whole memory only to have the blob refused. A range that leaves
+			// memory stays Trapped at any length. mem.Size cannot wrap: module
+			// validation caps memory at MaxMemoryPages.
+			if resultLen > hc.MaxResultBlob {
+				out.Ret = 0
+				out.Kind = ResultTooLarge
+				if uint64(resultPtr)+uint64(resultLen) > uint64(mem.Size()) {
+					out.Kind = Trapped
+				}
+				break
+			}
 			// Read already bounds-checks exactly [resultPtr, resultPtr+resultLen) <= len(Buffer),
 			// including the resultLen == 0 edge, and returns a subslice without allocating.
 			view, ok := mem.Read(resultPtr, resultLen)

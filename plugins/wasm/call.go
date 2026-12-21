@@ -162,7 +162,7 @@ func (p *Plugin) applyCall(state domain.StateAccess, ctx domain.InputContext, ar
 	// A cached compiled module runs without loading or re-hashing the
 	// instrumented module, which is nil here unless moduleShape loaded
 	// it.
-	hc := engine.HostContext{State: state, ContractID: args.TargetContract, MaxReturnData: ctx.RuntimeConfig.MaxReturnData}
+	hc := engine.HostContext{State: state, ContractID: args.TargetContract, MaxReturnData: ctx.RuntimeConfig.MaxReturnData, MaxResultBlob: MaxResultBlob}
 	out, err := p.engine.Run(hc, s.CodeHash, instrumented, encodedFrame, gasBudget-loadCost)
 	if errors.Is(err, engine.ErrNotCached) {
 		instrumented, err = p.loadInstrumented(codeHash, preCodeHash, preCodeHashPresent)

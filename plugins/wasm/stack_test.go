@@ -75,7 +75,7 @@ func runStack(t *testing.T, raw []byte) (first, second engine.Outcome, alloc uin
 	t.Cleanup(func() { _ = eng.Close() })
 
 	run := func() engine.Outcome {
-		out, err := eng.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, State: &mapState{}}, hash, inst, frame, callPlasmaLimit)
+		out, err := eng.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, MaxResultBlob: MaxResultBlob, State: &mapState{}}, hash, inst, frame, callPlasmaLimit)
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
