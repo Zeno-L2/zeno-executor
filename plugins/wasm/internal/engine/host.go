@@ -25,6 +25,11 @@ type HostContext struct {
 	// MaxReturnData is the input's max_return_data, the longest
 	// revert data env.abort may pass.
 	MaxReturnData uint32
+
+	// MaxResultBlob is the longest result Run copies out of module
+	// memory. A longer one is ResultTooLarge, so a zero value refuses
+	// every non-empty result.
+	MaxResultBlob uint32
 }
 
 type hostContextKey struct{}

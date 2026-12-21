@@ -3,7 +3,9 @@ package wasm
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -508,6 +510,48 @@ func TestApplyPlasmaLimitAboveMaxInputGasHalts(t *testing.T) {
 	}
 }
 
+// TestApplyDoesNotCopyOverLimitResult checks that Apply hands the engine MaxResultBlob. A contract
+// returning its whole 4 MiB memory settles as RESULT_TOO_LARGE with or without the engine's limit,
+// because validate checks the length again, so only the copy tells the two apart.
+func TestApplyDoesNotCopyOverLimitResult(t *testing.T) {
+	const memSize = MaxMemoryPages << 16
+	p := newTestPlugin(t)
+
+	allocated := func(resultLen int64, want codec.Status) int64 {
+		body := append(appendVarS64([]byte{0x42}, resultLen), 0x0B) // i64.const resultLen; end
+		raw := buildModule(nil, []byte{0x00}, body, MaxMemoryPages)
+		instrumented, err := module.Instrument(raw, moduleLimits())
+		if err != nil {
+			t.Fatalf("Instrument: %v", err)
+		}
+		f := successFixture{contractID: types.Hash{7}, globalInputIndex: 3, codeHash: CodeHash(instrumented), preCodeHash: CodeHash(raw)}
+		if err := p.store.put(entryInstrumentedModule, f.codeHash[:], instrumented); err != nil {
+			t.Fatalf("store.put instrumented: %v", err)
+		}
+		least := int64(math.MaxInt64)
+		for range 4 { // the first Apply compiles the module; the minimum is a warm one
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			eff, err := p.Apply(f.state(), f.input("CallL2"))
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			if eff.Status != want {
+				t.Fatalf("Status = %v, want %v", eff.Status, want)
+			}
+			least = min(least, int64(after.TotalAlloc-before.TotalAlloc))
+		}
+		return least
+	}
+
+	empty := allocated(0, codec.StatusRuntimeFault) // an empty blob does not decode
+	whole := allocated(memSize, codec.StatusResultTooLarge)
+	if extra := whole - empty; extra >= memSize/2 {
+		t.Fatalf("an over-limit result allocated %d bytes more than an empty one, want < %d", extra, memSize/2)
+	}
+}
+
 func TestApplySuccessEndToEnd(t *testing.T) {
 	for _, kind := range []string{"CallL2", "Deposit"} {
 		t.Run(kind, func(t *testing.T) {
@@ -533,7 +577,7 @@ func TestApplySuccessEndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatalf("frame.Encode: %v", err)
 			}
-			wantOut, err := p.engine.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, State: f.state(), ContractID: f.contractID}, f.codeHash, f.instrumented, encodedFrame, 10_000_000)
+			wantOut, err := p.engine.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, MaxResultBlob: MaxResultBlob, State: f.state(), ContractID: f.contractID}, f.codeHash, f.instrumented, encodedFrame, 10_000_000)
 			if err != nil {
 				t.Fatalf("engine.Run: %v", err)
 			}

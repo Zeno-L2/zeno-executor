@@ -262,22 +262,30 @@ func TestSettleRevertData(t *testing.T) {
 		assertRefundOnlyShape(t, s, eff)
 	})
 
-	t.Run("AbortTooLarge is RESULT_TOO_LARGE", func(t *testing.T) {
-		eff, err := s.settle(engine.Outcome{Kind: engine.AbortTooLarge, GasUsed: metered})
-		if err != nil {
-			t.Fatalf("settle: %v", err)
-		}
-		if eff.Status != codec.StatusResultTooLarge {
-			t.Fatalf("Status = %v, want StatusResultTooLarge", eff.Status)
-		}
-		if eff.GasUsed != metered {
-			t.Fatalf("GasUsed = %d, want %d", eff.GasUsed, metered)
-		}
-		if eff.AbortCode != 0 {
-			t.Fatalf("AbortCode = %d, want 0", eff.AbortCode)
-		}
-		assertRefundOnlyShape(t, s, eff)
-	})
+	for _, tc := range []struct {
+		name string
+		kind engine.OutcomeKind
+	}{
+		{"AbortTooLarge", engine.AbortTooLarge},
+		{"ResultTooLarge", engine.ResultTooLarge},
+	} {
+		t.Run(tc.name+" is RESULT_TOO_LARGE", func(t *testing.T) {
+			eff, err := s.settle(engine.Outcome{Kind: tc.kind, GasUsed: metered})
+			if err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			if eff.Status != codec.StatusResultTooLarge {
+				t.Fatalf("Status = %v, want StatusResultTooLarge", eff.Status)
+			}
+			if eff.GasUsed != metered {
+				t.Fatalf("GasUsed = %d, want %d", eff.GasUsed, metered)
+			}
+			if eff.AbortCode != 0 {
+				t.Fatalf("AbortCode = %d, want 0", eff.AbortCode)
+			}
+			assertRefundOnlyShape(t, s, eff)
+		})
+	}
 }
 
 func TestSettleAbortCode(t *testing.T) {

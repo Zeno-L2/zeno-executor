@@ -271,10 +271,13 @@ func runVector(t *testing.T, p *Plugin, vec vectorJSON, coldCache bool) runOutco
 		loadCost := loadCostOf(t, raw)
 		if limit := *vec.Input.PlasmaLimit; limit >= loadCost {
 			result, err := pe.Run(
-				engine.HostContext{MaxReturnData: codec.MaxReturnData, State: probeAcc, ContractID: mustHash(t, vec.Receipt.ContractID)},
+				engine.HostContext{MaxReturnData: codec.MaxReturnData, MaxResultBlob: probeMaxResultBlob, State: probeAcc, ContractID: mustHash(t, vec.Receipt.ContractID)},
 				mustHash(t, vec.InstrumentedCodeHash), instrumented, mustHex(t, vec.InputFrameHex), limit-loadCost)
 			if err != nil {
 				t.Fatalf("runVector: %s: probe engine.Run: %v", vec.ID, err)
+			}
+			if result.Kind == engine.ResultTooLarge {
+				t.Fatalf("runVector: %s: the returned blob is over probeMaxResultBlob", vec.ID)
 			}
 			if result.Kind == engine.Returned && result.Ret >= 0 {
 				out.ContractEffectsBlob = hex.EncodeToString(result.ResultBlob)

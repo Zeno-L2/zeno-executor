@@ -23,6 +23,11 @@ import (
 	"github.com/Zeno-L2/zeno-executor/plugins/wasm/internal/module"
 )
 
+// probeMaxResultBlob is the result limit of the engine probes that record a vector's returned
+// blob. The frozen artifact holds the raw bytes of blobs one byte over MaxResultBlob, which the
+// plugin's own limit would refuse before they are copied.
+const probeMaxResultBlob = MaxResultBlob + 1024
+
 // --- the JSON schema, frozen here. It changes only alongside a change
 // to the committed bytes it describes: the artifact and its
 // vectorFileDigest.
@@ -529,9 +534,12 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 	var out engine.Outcome
 	haveBlob := false
 	if args.PlasmaLimit >= loadCost {
-		out, err = p.engine.Run(engine.HostContext{MaxReturnData: cfg.MaxReturnData, State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost)
+		out, err = p.engine.Run(engine.HostContext{MaxReturnData: cfg.MaxReturnData, MaxResultBlob: probeMaxResultBlob, State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost)
 		if err != nil {
 			t.Fatalf("%s: engine.Run: %v", spec.ID, err)
+		}
+		if out.Kind == engine.ResultTooLarge {
+			t.Fatalf("%s: the returned blob is over probeMaxResultBlob", spec.ID)
 		}
 		haveBlob = out.Kind == engine.Returned && out.Ret >= 0
 	}

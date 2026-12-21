@@ -43,7 +43,7 @@ func (s settlement) settle(out engine.Outcome) (domain.Effects, error) {
 		eff.AbortCode = out.AbortCode
 		eff.ReturnData = out.RevertData
 		return eff, nil
-	case engine.AbortTooLarge:
+	case engine.AbortTooLarge, engine.ResultTooLarge:
 		return s.fail(codec.StatusResultTooLarge, out.GasUsed), nil
 	case engine.Returned:
 		if out.Ret < 0 {
@@ -65,7 +65,8 @@ func (s settlement) validate(out engine.Outcome) (domain.Effects, error) {
 	// Step 0: bound the blob before anything reads it. Decoding and the per-entry key
 	// derivation in step 3 are both proportional to the blob's length, so the length is
 	// checked ahead of every check on its contents: an over-long blob is RESULT_TOO_LARGE
-	// whether or not it is also malformed.
+	// whether or not it is also malformed. The engine applies the same bound before it
+	// copies the blob, so applyCall reaches this check only with a blob inside it.
 	if len(out.ResultBlob) > MaxResultBlob {
 		return s.fail(codec.StatusResultTooLarge, metered), nil
 	}

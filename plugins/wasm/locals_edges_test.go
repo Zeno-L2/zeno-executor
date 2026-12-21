@@ -30,7 +30,7 @@ func runLocalsModule(t *testing.T, raw []byte) uint64 {
 		t.Fatalf("engine.New: %v", err)
 	}
 	t.Cleanup(func() { _ = eng.Close() })
-	out, err := eng.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, State: &mapState{}}, CodeHash(inst), inst, frame, callPlasmaLimit)
+	out, err := eng.Run(engine.HostContext{MaxReturnData: codec.MaxReturnData, MaxResultBlob: MaxResultBlob, State: &mapState{}}, CodeHash(inst), inst, frame, callPlasmaLimit)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
