@@ -42,7 +42,7 @@ The supervisor turns non-dumpable before it reads the key, from any source, so n
 
 The key is the 32-byte ed25519 seed as 64 hex characters, with no `0x` prefix; surrounding whitespace is trimmed. For a go-zenon wallet account it is `KeyPair.Private.Seed()`, not a mnemonic or a BIP-39 seed. A seed whose address is not `executorAddress` fails boot with exit status 78.
 
-No worker ever receives the key, its source kind, or its path or variable name: a worker's channel `Config` frame carries only its `domainId`, the executor address, its `stfSpecHash`, `confirmationDepth`, `networkName`, `storagePath`, `maxPendingBatches` and the domain record's `genesisStateRoot`, which the supervisor proves at the confirmed height before each start, and the domain's `-rollback-reorg` hashes.
+No worker ever receives the key, its source kind, or its path or variable name: a worker's channel `Config` frame carries only its `domainId`, the executor address, its `stfSpecHash`, `confirmationDepth`, `networkName`, `storagePath`, `maxPendingBatches`, `pillarName` and the domain record's `genesisStateRoot`, which the supervisor proves at the confirmed height before each start, and the domain's `-rollback-reorg` hashes.
 
 ## Isolation
 
@@ -58,7 +58,7 @@ A worker's exit status, from `internal/ipc/exit.go`, drives the supervisor's res
 
 | Status | Meaning | Supervisor's action |
 |---|---|---|
-| 0 | clean exit | Treated the same as any other unexpected exit: a counted failure unless the run committed a new batch or stayed up for `StableAfter` (see Liveness). Restarted with backoff, or HALTED after 5 consecutive failures without progress (a crash loop). |
+| 0 | clean exit | Treated the same as any other unexpected exit: a counted failure. A run that committed a new batch or stayed up for `StableAfter` (see Liveness) first sets the count to 0, so it counts as the first. Restarted with backoff, or HALTED after 5 consecutive failures without progress (a crash loop). |
 | 1 | worker error (among them a failed write of a batch's bundle, receipt sidecar or commit, or a failed read of a stored bundle), or a broken supervisor channel | Same as 0. |
 | 2 (or any other code) | anything not listed below | Same as 0. |
 | 3 (`ipc.ExitHalted`) | consistency fault | HALTED; never restarted. |
@@ -99,4 +99,4 @@ The worker sends the supervisor a progress frame after every input it executes, 
 
 The executor and every `workerBinaries` entry must come from the same build. A supervisor and a worker from different builds can disagree on the frames they exchange, and a frame the supervisor does not know ends the run as a malformed message.
 
-The supervisor itself exits 0 on a clean shutdown, a signal during the start-up frontier read included, 1 on any other failure to run, a failed frontier read right after the node answers included, and 78 (`ipc.ExitConfig`) on an invalid configuration or submission key, on a node whose chain is not the one `networkName` names, on a host that does not isolate workers, or whose cgroup pids limit is too low, without `allowUnisolatedWorkers`.
+The supervisor itself exits 0 on a clean shutdown, a signal during the start-up frontier read included, 2 on a command-line flag it does not know or cannot parse, 1 on any other failure to run, a failed frontier read right after the node answers included, and 78 (`ipc.ExitConfig`) on an invalid configuration or submission key, on a node whose chain is not the one `networkName` names, on a host that does not isolate workers, or whose cgroup pids limit is too low, without `allowUnisolatedWorkers`.
