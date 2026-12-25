@@ -411,7 +411,7 @@ func (l *loop) withdrawals(c codec.BatchCommitment) ([]batch.Withdrawal, error) 
 // misaligned halts the domain: the rebuilt batch id does not reproduce Settlement's accepted
 // entry, or the input stream cannot end a batch where the entry does.
 func (l *loop) misaligned(id uint64, cause error) error {
-	return halt(fmt.Errorf("batch %d does not reproduce Settlement's accepted entry: %w: stop the executor, remove %s and re-sync; a re-sync that halts here again means this build does not reproduce the accepted batches", id, cause, l.rcfg.Layout.Root))
+	return halt(fmt.Errorf("batch %d does not reproduce Settlement's accepted entry: %w: stop the executor, remove %s and re-sync; a re-sync that halts here again means this build with this networkName does not reproduce the accepted batches: compare both with the other executors", id, cause, l.rcfg.Layout.Root))
 }
 
 // above is how many batches, committed or pending, sit above the highest nextBatchId read.

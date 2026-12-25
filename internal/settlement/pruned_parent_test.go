@@ -44,6 +44,10 @@ func TestViewReportsAPrunedHeight(t *testing.T) {
 	if !errors.Is(err, ErrStateNotRetained) || !strings.Contains(err.Error(), "StateTreeArchive") {
 		t.Fatalf("DomainInputCounter at a pruned height = %v, want ErrStateNotRetained naming StateTreeArchive", err)
 	}
+	// The executor's supervisor reads through the same view.
+	if strings.Contains(err.Error(), "gateway") {
+		t.Fatalf("DomainInputCounter at a pruned height = %v, want no process named", err)
+	}
 	mustPlain(t, "pruned height", err)
 }
 
