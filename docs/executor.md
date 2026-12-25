@@ -44,6 +44,16 @@ The key is the 32-byte ed25519 seed as 64 hex characters, with no `0x` prefix; s
 
 No worker ever receives the key, its source kind, or its path or variable name: a worker's channel `Config` frame carries only its `domainId`, the executor address, its `stfSpecHash`, `confirmationDepth`, `networkName`, `storagePath`, `maxPendingBatches`, `pillarName` and the domain record's `genesisStateRoot`, which the supervisor proves at the confirmed height before each start, and the domain's `-rollback-reorg` hashes.
 
+## Joining a set that has members
+
+Any active pillar registers its executor with `RegisterExecutor` from its block-producing address. The registration applies at once, and no Settlement method removes a member again. In each fee epoch one member submits a domain's batches, so while that member does not run, or has not caught up, the first input of its turn waits for the Periphery delay `T` ([Submission](submission.md#submission)). A new member therefore registers last:
+
+1. Start the executor with its own `executorAddress`, `pillarName` and key. It needs no registration to follow its domains: it rebuilds every accepted batch and sends nothing.
+2. Wait until it has caught up. The line `ready at momentum height <h>` comes before that and does not show it. A gateway beside the executor, with `source` `LOCAL`, does: its `zeno_getHead` reads `OK`, with a `latest.batchId` one below Settlement's `nextBatchId`.
+3. Give the executor address plasma, then register it.
+
+Keep a registered executor running. When another member submits in the fallback, the absent one is left out for the rest of that epoch and the whole next one. Then it gets a turn again, and the wait comes back.
+
 ## Isolation
 
 On Linux running as root, each worker gets its own uid (`10000 + domainId`), cgroup v2 memory, CPU and pids limits (`pids.max` 1024, which needs the `memory`, `cpu` and `pids` controllers delegated) and a network namespace of its own with only a loopback interface that is down, so it reaches no network. On any host that does not enforce all three (macOS, Linux without root, root without a delegable cgroup v2, root that cannot create a network namespace), the executor exits 78 unless `allowUnisolatedWorkers` is `true` (refused on `networkName` `mainnet` and on a node on chain 1). The `supervisor: enforcement: limits <on|off>, uids <on|off>, netns <on|off>[: reason]` line names what is enforced and why anything is off. With the opt-in and uids off, a worker runs as the supervisor's user and reaches a `FILE` key that user can read; with limits off, a descendant a worker leaves can outlive it. As root, the executor refuses a worker uid or gid (`10000 + domainId`) that names an account or group on the host. That check runs once, at start; a `CGO_ENABLED=0` build (the `Dockerfile`'s) reads only `/etc/passwd` and `/etc/group`, and a cgo build asks NSS, so a host whose accounts come from NSS (LDAP, SSSD, FreeIPA) needs a cgo build. The check sees accounts only, so reserve `10000 + domainId` on the whole host: no container may run as that uid without user-namespace remapping, and no `/etc/subuid` or `/etc/subgid` range may include it. One host runs at most one supervisor serving a given domain under uid separation, because both would run that domain's workers as the same uid.
