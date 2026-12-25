@@ -46,13 +46,13 @@ No worker ever receives the key, its source kind, or its path or variable name: 
 
 ## Joining a set that has members
 
-Any active pillar registers its executor with `RegisterExecutor` from its block-producing address. The registration applies at once, and no Settlement method removes a member again. In each fee epoch one member submits a domain's batches, so while that member does not run, or has not caught up, the first input of its turn waits for the Periphery delay `T` ([Submission](submission.md#submission)). A new member therefore registers last:
+Any active pillar registers its executor with `RegisterExecutor` from its block-producing address. The registration applies at once, and no Settlement method removes a member again. In each fee epoch one member submits a domain's batches. While that member does not run, or has not caught up, an input of its turn waits for the Periphery delay `T` ([Submission](submission.md#submission)). Before `SetPeripheryConfig` has set `T`, no other member may step in at all, and the domain stands still until that turn ends. A new member therefore registers last, and only once `getPeripheryConfig` returns a value:
 
-1. Start the executor with its own `executorAddress`, `pillarName` and key. It needs no registration to follow its domains: it rebuilds every accepted batch and sends nothing.
-2. Wait until it has caught up. The line `ready at momentum height <h>` comes before that and does not show it. A gateway beside the executor, with `source` `LOCAL`, does: its `zeno_getHead` reads `OK`, with a `latest.batchId` one below Settlement's `nextBatchId`.
+1. Start the executor with its own `executorAddress`, `pillarName` and key. It needs no registration to follow its domains: it rebuilds every accepted batch and submits none.
+2. Wait until it has caught up. The line `ready at momentum height <h>` comes before that and does not show it. A gateway beside the executor, with `source` `LOCAL`, does: its `zeno_getHead` reads `OK`, with a `latest.batchId` one below Settlement's `nextBatchId`. Check that the executor still runs, too: that reading stays when it stops, until another batch is accepted.
 3. Give the executor address plasma, then register it.
 
-Keep a registered executor running. When another member submits in the fallback, the absent one is left out for the rest of that epoch and the whole next one. Then it gets a turn again, and the wait comes back.
+Keep a registered executor running. When another member submits in the fallback, the absent one is left out for the rest of that epoch and the whole next one. Then it gets a turn again, and the wait comes back. In the first `DomainActivationGrace` momentums after a domain's activation no member is left out, and every batch of an absent member's turn waits. Registering another address for the same pillar applies at once, and the old one can submit nothing from then on.
 
 ## Isolation
 
