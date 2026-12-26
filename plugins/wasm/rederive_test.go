@@ -4846,6 +4846,161 @@ func checkCVCHUNKEDCALL1(t *testing.T, vec vectorJSON) {
 	}
 }
 
+// checkCVCHUNKEDCALL2 and checkCVCHUNKEDCALL3 are the CV-CHUNKED-CALL-2
+// and -3 invariants: exactly one of total_size, one more than the
+// supplied bytes, and payload_hash differs from what the bytes have.
+func checkCVCHUNKEDCALL2(t *testing.T, vec vectorJSON) {
+	source := requireRefusedChunkedCall(t, vec)
+	if *vec.Input.TotalSize != uint64(len(source))+1 {
+		t.Fatalf("%s: input.total_size = %d, want %d", vec.ID, *vec.Input.TotalSize, len(source)+1)
+	}
+	if vec.Input.PayloadHash != hex.EncodeToString(crypto.Hash(source)) {
+		t.Fatalf("%s: input.payload_hash is not the SHA3-256 of source_data_hex", vec.ID)
+	}
+}
+
+func checkCVCHUNKEDCALL3(t *testing.T, vec vectorJSON) {
+	source := requireRefusedChunkedCall(t, vec)
+	if *vec.Input.TotalSize != uint64(len(source)) {
+		t.Fatalf("%s: input.total_size = %d, want %d", vec.ID, *vec.Input.TotalSize, len(source))
+	}
+	if vec.Input.PayloadHash == hex.EncodeToString(crypto.Hash(source)) {
+		t.Fatalf("%s: input.payload_hash is the SHA3-256 of source_data_hex", vec.ID)
+	}
+}
+
+// requireRefusedChunkedCall asserts that vec is a kind-8 call the
+// runtime refuses before it runs the contract: gas_used 0, no returned
+// blob, the deployed CodeHash in the receipt, and no key witnessed
+// beyond the two it reads on every call. It returns the supplied bytes.
+func requireRefusedChunkedCall(t *testing.T, vec vectorJSON) []byte {
+	t.Helper()
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	if vec.InputKind != 8 || vec.Input == nil || vec.Input.TotalSize == nil {
+		t.Fatalf("%s: input_kind = %d, want 8 with a total_size", vec.ID, vec.InputKind)
+	}
+	if vec.GasUsed != 0 || vec.ContractEffectsBlobHex != "" {
+		t.Fatalf("%s: gas_used = %d with a blob of %d hex digits, want 0 and none", vec.ID, vec.GasUsed, len(vec.ContractEffectsBlobHex))
+	}
+	if vec.Receipt.CodeHash != vec.InstrumentedCodeHash {
+		t.Fatalf("%s: receipt.code_hash = %s, want instrumented_code_hash %s", vec.ID, vec.Receipt.CodeHash, vec.InstrumentedCodeHash)
+	}
+	if len(vec.WitnessKeys) != 2 {
+		t.Fatalf("%s: witness_keys has %d entries, want the two runtime keys", vec.ID, len(vec.WitnessKeys))
+	}
+	return mustHex(t, vec.SourceDataHex)
+}
+
+// checkCVRTLBLOB3 is the CV-RTL-BLOB-3 invariant: the blob is 65,536
+// zero bytes, and gas_used contains the charge for it.
+func checkCVRTLBLOB3(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "RUNTIME_FAULT")
+	if vec.ContractEffectsBlobHex != strings.Repeat("00", 65_536) {
+		t.Fatalf("%s: contract_effects_blob_hex is not 65,536 zero bytes", vec.ID)
+	}
+	if want := vecLoadCost(t, vec) + module.InitialMemoryCost(2) + costOf(t, 0x42, 0x0B) + module.ResultBlobCost(65_536); vec.GasUsed != want {
+		t.Fatalf("%s: gas_used = %d, want %d", vec.ID, vec.GasUsed, want)
+	}
+}
+
+// checkCVRTLRETURN2 is the CV-RTL-RETURN-2 invariant: ReturnData has
+// 4,096 bytes and return_hash commits it.
+func checkCVRTLRETURN2(t *testing.T, vec vectorJSON) {
+	eff := checkConditions(t, vec, "SUCCESS", noConditions())
+	if len(eff.ReturnData) != 4096 {
+		t.Fatalf("%s: len(ReturnData) = %d, want 4096", vec.ID, len(eff.ReturnData))
+	}
+	if want := hex.EncodeToString(crypto.Hash(eff.ReturnData)); vec.Receipt.ReturnHash != want {
+		t.Fatalf("%s: return_hash = %s, want %s", vec.ID, vec.Receipt.ReturnHash, want)
+	}
+}
+
+// checkCVRTLRESULT2 is the CV-RTL-RESULT-2 invariant: the encoded
+// ExecutionResult has 32,768 bytes.
+func checkCVRTLRESULT2(t *testing.T, vec vectorJSON) {
+	checkConditions(t, vec, "SUCCESS", noConditions())
+	if n := len(vec.ExecutionResultBlobHex) / 2; n != 32_768 {
+		t.Fatalf("%s: the ExecutionResult has %d bytes, want 32,768", vec.ID, n)
+	}
+}
+
+// checkCVREFUND1 and checkCVREFUND2 are the CV-REFUND-1 and -2 invariants:
+// one withdrawal in the deposit asset, nothing claimed, and the
+// withdrawal and the deposit add up to 2^256 - 1 or to 2^256.
+func checkCVREFUND1(t *testing.T, vec vectorJSON) {
+	checkConditions(t, vec, "SUCCESS", noConditions())
+	requireBesideRefund(t, vec, new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1)))
+}
+
+func checkCVREFUND2(t *testing.T, vec vectorJSON) {
+	checkConditions(t, vec, "RUNTIME_FAULT", noConditions())
+	requireBesideRefund(t, vec, new(big.Int).Lsh(big.NewInt(1), 256))
+	if want := blobModuleMetered(t, vec); vec.GasUsed != want {
+		t.Fatalf("%s: gas_used = %d, want the metered gas %d", vec.ID, vec.GasUsed, want)
+	}
+}
+
+func requireBesideRefund(t *testing.T, vec vectorJSON, want *big.Int) {
+	t.Helper()
+	eff, err := codec.DecodeContractEffects(mustHex(t, vec.ContractEffectsBlobHex), codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("%s: DecodeContractEffects: %v", vec.ID, err)
+	}
+	totals := withdrawalTotals(t, vec)
+	total := totals[vec.Input.DepositAsset]
+	if len(totals) != 1 || total == nil || eff.ClaimedDeposit != (codec.U256{}) {
+		t.Fatalf("%s: want one withdrawn asset, the deposit's, and no claim", vec.ID)
+	}
+	if sum := new(big.Int).Add(total, new(big.Int).SetBytes(mustHex(t, vec.Input.DepositAmount))); sum.Cmp(want) != 0 {
+		t.Fatalf("%s: the withdrawal and the refund add up to %s, want %s", vec.ID, sum, want)
+	}
+}
+
+// checkCVGASLAST1 and checkCVGASLAST2 are the CV-GAS-LAST-1 and -2
+// invariants: gas_used is the whole plasma_limit and what the gas table
+// gives for the call, and the quota key is witnessed only in the second.
+func checkCVGASLAST1(t *testing.T, vec vectorJSON) {
+	requireLastGas(t, vec, 0)
+}
+
+func checkCVGASLAST2(t *testing.T, vec vectorJSON) {
+	requireLastGas(t, vec, 1)
+}
+
+func requireLastGas(t *testing.T, vec vectorJSON, quotaKeys int) {
+	t.Helper()
+	checkConditions(t, vec, "SUCCESS", noConditions())
+	checkPathGas(t, vec, 1, 0, []byte{0x42, 0x0B})
+	if vec.GasUsed != *vec.Input.PlasmaLimit {
+		t.Fatalf("%s: gas_used = %d, want plasma_limit %d", vec.ID, vec.GasUsed, *vec.Input.PlasmaLimit)
+	}
+	if want := 3 + quotaKeys; len(vec.WitnessKeys) != want {
+		t.Fatalf("%s: witness_keys has %d entries, want %d", vec.ID, len(vec.WitnessKeys), want)
+	}
+}
+
+// checkCVGASLAST3 is the CV-GAS-LAST-3 invariant: the abort's charge
+// ends the budget and its code reaches the receipt.
+func checkCVGASLAST3(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "REVERT")
+	want := vecLoadCost(t, vec) + module.InitialMemoryCost(1) + costOf(t, 0x41, 0x41, 0x41, 0x10, 0x42, 0x0B) + module.HostCost(module.HostAbort, 0)
+	if vec.GasUsed != want || *vec.Input.PlasmaLimit != want {
+		t.Fatalf("%s: gas_used = %d and plasma_limit = %d, want both %d", vec.ID, vec.GasUsed, *vec.Input.PlasmaLimit, want)
+	}
+	if vec.Receipt.AbortCode != 7 {
+		t.Fatalf("%s: abort_code = %d, want 7", vec.ID, vec.Receipt.AbortCode)
+	}
+}
+
+// checkCVGASLIMIT1 is the CV-GAS-LIMIT-1 invariant: plasma_limit is
+// 100,000,000, the header's max_input_gas.
+func checkCVGASLIMIT1(t *testing.T, vec vectorJSON) {
+	checkConditions(t, vec, "SUCCESS", noConditions())
+	if limit := *vec.Input.PlasmaLimit; limit != 100_000_000 || limit != codec.Phase1RuntimeConfig().MaxInputGas {
+		t.Fatalf("%s: plasma_limit = %d, want max_input_gas, 100,000,000", vec.ID, limit)
+	}
+}
+
 // checkDeployerRefund is the shared invariant of the
 // CV-DEPLOYER-REFUND-2 to -5 vectors: a deposit of 7 sent as input kind
 // kind ends in status, and the shape's checks hold its full refund at
@@ -5454,6 +5609,17 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-DEPLOY-SIZE-1":               checkCVDEPLOYSIZE1,
 	"CV-DEPLOY-1":                    checkCVDEPLOY1,
 	"CV-CHUNKED-CALL-1":              checkCVCHUNKEDCALL1,
+	"CV-CHUNKED-CALL-2":              checkCVCHUNKEDCALL2,
+	"CV-CHUNKED-CALL-3":              checkCVCHUNKEDCALL3,
+	"CV-RTL-BLOB-3":                  checkCVRTLBLOB3,
+	"CV-RTL-RETURN-2":                checkCVRTLRETURN2,
+	"CV-RTL-RESULT-2":                checkCVRTLRESULT2,
+	"CV-REFUND-1":                    checkCVREFUND1,
+	"CV-REFUND-2":                    checkCVREFUND2,
+	"CV-GAS-LAST-1":                  checkCVGASLAST1,
+	"CV-GAS-LAST-2":                  checkCVGASLAST2,
+	"CV-GAS-LAST-3":                  checkCVGASLAST3,
+	"CV-GAS-LIMIT-1":                 checkCVGASLIMIT1,
 	"CV-DEPLOYER-REFUND-2":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "UNAUTHORIZED") },
 	"CV-DEPLOYER-REFUND-3":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "VALIDATION_FAILED") },
 	"CV-DEPLOYER-REFUND-4":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "VALIDATION_FAILED") },

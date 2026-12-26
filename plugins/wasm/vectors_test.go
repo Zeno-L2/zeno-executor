@@ -511,6 +511,7 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 		// A kind-8 input to a contract runs it with the supplied bytes
 		// as the frame payload and no deposit.
 		args = callArgs{TargetContract: finalize.TargetContract, PlasmaLimit: finalize.PlasmaLimit, Payload: spec.Ctx.SourceData}
+		args.PayloadMismatch = !declares(finalize, spec.Ctx.SourceData)
 	} else if args, ok = toCallArgs(decoded.Args); !ok {
 		t.Fatalf("%s: toCallArgs: ok = false for %T", spec.ID, decoded.Args)
 	}
@@ -534,6 +535,10 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 			t.Fatalf("%s: engine.Run: %v", spec.ID, err)
 		}
 		haveBlob = out.Kind == engine.Returned && out.Ret >= 0
+	}
+	if args.PayloadMismatch {
+		// Apply refuses such an input before it runs the contract.
+		out, haveBlob = engine.Outcome{}, false
 	}
 
 	eff, err := p.Apply(acc, decoded)
@@ -709,6 +714,12 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 	}
 
 	return vj
+}
+
+// declares reports whether args' total_size and payload_hash are source's.
+// The runtime does not run a contract on other bytes.
+func declares(args codec.ChunkedInputFinalizeArgs, source []byte) bool {
+	return args.TotalSize == uint64(len(source)) && args.PayloadHash == hashOf(crypto.Hash(source))
 }
 
 // witnessForms returns the witness form of each key in keys, in order:
@@ -1244,7 +1255,7 @@ func assertChainedRoots(t *testing.T, vectors []vectorJSON, pairs [][2]string) {
 // module bytes, is what stops a hand-edited gas_used or receipt_hex being laundered through a
 // regeneration. Stdlib SHA-256, not the protocol's SHA3-256: this is a repository integrity
 // check, not a consensus value.
-const vectorFileDigest = "1735ab3a9000dde91c43fdfeff0f804143bf0d9711a802c48d042b7f5b1ad643"
+const vectorFileDigest = "4e2f6e9cad036e2d75940aa28d42d7e8e8af96b3fcee632c112ea97af01a8058"
 
 // TestVectorFileDigest fails loudly if the artifact's bytes changed.
 func TestVectorFileDigest(t *testing.T) {
