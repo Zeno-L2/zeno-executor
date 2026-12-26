@@ -132,6 +132,12 @@ var ErrReservedExport = errors.New("module: reserved export name")
 // Limits.MaxExportNameLength bytes.
 var ErrExportNameTooLong = errors.New("module: export name too long")
 
+// ErrTooManyExports is returned when the export section declares more
+// entries than Limits.MaxExports. wasmparser bounds the parameters of
+// every exported function together, which the caps on one type and on
+// the type section do not.
+var ErrTooManyExports = errors.New("module: too many exports")
+
 // ErrMutableGlobalExport is returned when an exported global is mutable.
 var ErrMutableGlobalExport = errors.New("module: mutable global export")
 
@@ -193,6 +199,15 @@ var ErrMalformedFunctionBody = errors.New("module: malformed function body")
 // ErrAlignmentTooLarge is returned for a load or store whose alignment
 // exponent a gives 2^a above its access width in bytes.
 var ErrAlignmentTooLarge = errors.New("module: alignment exceeds access width")
+
+// ErrBrTableTooLarge is returned for a br_table with more targets than
+// Limits.MaxBrTableTargets, its default not counted. wasmparser rejects
+// one above 131,072.
+var ErrBrTableTooLarge = errors.New("module: br_table too large")
+
+// ErrBrTableLabelTypes is returned for a br_table whose labels do not
+// all have the same type.
+var ErrBrTableLabelTypes = errors.New("module: br_table labels differ in type")
 
 // ErrExceptionHandling is returned for an exception-handling instruction (0x06-0x08).
 var ErrExceptionHandling = errors.New("module: exception handling")

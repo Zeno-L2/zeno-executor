@@ -21,6 +21,8 @@ func TestModuleLimitsMapping(t *testing.T) {
 		MaxTypeCount:           MaxTypeCount,
 		MaxTypeParams:          MaxTypeParams,
 		MaxExportNameLength:    MaxExportNameLength,
+		MaxExports:             MaxExports,
+		MaxBrTableTargets:      MaxBrTableTargets,
 	}
 	got := moduleLimits()
 	if got != want {

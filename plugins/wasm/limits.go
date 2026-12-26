@@ -97,6 +97,17 @@ const (
 	MaxTypeCount = 1024
 	// MaxExportNameLength bounds one export name in bytes.
 	MaxExportNameLength = 256
+	// MaxExports bounds the export section's count. wasmparser adds
+	// up 2 + parameters + results over every imported and exported
+	// function and rejects a module that reaches 999,999. With
+	// MaxTypeParams per function, 512 exports, the three imports and
+	// the two exports the instrumentation adds stay near 513,600.
+	MaxExports = 512
+	// MaxBrTableTargets bounds the targets of one br_table, its
+	// default not counted. wasmparser rejects a br_table above
+	// 131,072 targets, so the cap keeps every admitted module inside
+	// the engines that run it.
+	MaxBrTableTargets = 1 << 16
 	// StateLeafOverhead is the per-leaf byte cost added to a leaf's
 	// value length when counting it against the storage quota.
 	StateLeafOverhead = 64
@@ -118,5 +129,7 @@ func moduleLimits() module.Limits {
 		MaxTypeCount:           MaxTypeCount,
 		MaxTypeParams:          MaxTypeParams,
 		MaxExportNameLength:    MaxExportNameLength,
+		MaxExports:             MaxExports,
+		MaxBrTableTargets:      MaxBrTableTargets,
 	}
 }

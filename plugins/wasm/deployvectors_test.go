@@ -3,6 +3,7 @@ package wasm
 import (
 	"bytes"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -101,6 +102,10 @@ var rejectionReasons = map[string]error{
 	"CV-ALIGN-3":       module.ErrAlignmentTooLarge,
 	"CV-ALIGN-5":       module.ErrAlignmentTooLarge,
 	"CV-EXPORT-NAME-1": module.ErrExportNameTooLong,
+
+	"CV-STRUCT-EXPORTS-1": module.ErrTooManyExports,
+	"CV-STRUCT-BRTABLE-1": module.ErrBrTableTooLarge,
+	"CV-BRTABLE-LABELS-1": module.ErrBrTableLabelTypes,
 }
 
 // wantValidateErr returns the module.Validate error vector id's module
@@ -1027,6 +1032,8 @@ func deployVectors(t *testing.T) []vectorSpec {
 		})
 	}
 
+	specs = append(specs, engineParityVectors(t, nextIndex)...)
+
 	return specs
 }
 
@@ -1437,18 +1444,7 @@ func deployRuleVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 		specs = append(specs, rejectionVector(t, stdCtx(nextIndex()), id, purpose, bad, good))
 	}
 	succeed := func(id, purpose string, spec wasmModuleSpec) {
-		call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: buildWasmModule(spec)}
-		ctx, args := chunkedDeployerCall(stdCtx(nextIndex()), call)
-		specs = append(specs, vectorSpec{
-			ID:         id,
-			Purpose:    purpose,
-			Shape:      "deploy",
-			BatchID:    4,
-			Ctx:        ctx,
-			Args:       args,
-			Call:       &call,
-			WantStatus: codec.StatusSuccess,
-		})
+		specs = append(specs, deploySuccessVector(stdCtx(nextIndex()), id, purpose, spec))
 	}
 
 	reject("CV-ALIGN-1", "a deploy of a module whose `run` has an `i32.load` with alignment exponent 3, 8 bytes for a 4-byte access, is `VALIDATION_FAILED`", load(3), load(2))
@@ -1475,4 +1471,73 @@ func deployRuleVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 	reject("CV-ALIGN-5", "as `CV-ALIGN-1` with memarg flags 0x42, read as the raw `u32` alignment exponent 66: no flag bit selects a memory, so a decoder that clears bit 6 and reads a memory index does not apply the rule", multiMemory, load(2))
 
 	return specs
+}
+
+// engineParityVectors returns the vectors for the two caps that keep a
+// deployed module inside wasmparser's own limits and for the type of a
+// br_table's labels, drawing their indices from nextIndex.
+func engineParityVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	withBody := func(body ...byte) wasmModuleSpec {
+		return runModuleSpec(nil, 1, []byte{0x00}, body, nil)
+	}
+	withExports := func(n int) wasmModuleSpec {
+		s := withBody(0x42, 0x00, 0x0B)
+		for i := len(s.Exports); i < n; i++ {
+			s.Exports = append(s.Exports, wasmExport{Name: strconv.Itoa(i), Kind: 0x00, Index: 0})
+		}
+		return s
+	}
+	withBrTable := func(targets int) wasmModuleSpec {
+		body := []byte{0x02, 0x40, 0x20, 0x00, 0x0E}
+		body = appendVarU32(body, uint32(targets))
+		body = append(body, make([]byte, targets+1)...)
+		return withBody(append(body, 0x0B, 0x42, 0x00, 0x0B)...)
+	}
+
+	var specs []vectorSpec
+	reject := func(id, purpose string, bad, good wasmModuleSpec) {
+		specs = append(specs, rejectionVector(t, stdCtx(nextIndex()), id, purpose, bad, good))
+	}
+	succeed := func(id, purpose string, spec wasmModuleSpec) {
+		specs = append(specs, deploySuccessVector(stdCtx(nextIndex()), id, purpose, spec))
+	}
+
+	reject("CV-STRUCT-EXPORTS-1", "a deploy of a module with `MaxExports` + 1 (513) exports is `VALIDATION_FAILED`", withExports(MaxExports+1), withExports(MaxExports))
+	succeed("CV-STRUCT-EXPORTS-2", "the same module with exactly `MaxExports` (512) exports deploys", withExports(MaxExports))
+	reject("CV-STRUCT-BRTABLE-1", "a deploy of a module whose `run` has a `br_table` with `MaxBrTableTargets` + 1 (65,537) targets beside its default is `VALIDATION_FAILED`", withBrTable(MaxBrTableTargets+1), withBrTable(MaxBrTableTargets))
+	succeed("CV-STRUCT-BRTABLE-2", "the same module with exactly `MaxBrTableTargets` (65,536) targets deploys", withBrTable(MaxBrTableTargets))
+
+	// block (result i32) block (result t) unreachable br_table 0 1 end,
+	// with an i32.wrap_i64 behind the inner block when t is i64.
+	reject("CV-BRTABLE-LABELS-1", "a deploy of a module whose `run` has, after an `unreachable`, a `br_table` to a block with an `i64` result and to one with an `i32` result is `VALIDATION_FAILED`: Core 1.0 gives all labels of a `br_table` one type, and a validator that follows the later rule accepts it",
+		withBody(0x02, 0x7F, 0x02, 0x7E, 0x00, 0x0E, 0x01, 0x00, 0x01, 0x0B, 0xA7, 0x0B, 0xAC, 0x0B),
+		withBody(0x02, 0x7F, 0x02, 0x7F, 0x00, 0x0E, 0x01, 0x00, 0x01, 0x0B, 0x0B, 0xAC, 0x0B))
+
+	helpers := withBody(0x42, 0x00, 0x0B)
+	helpers.Types = append(helpers.Types, wasmFuncType{}, wasmFuncType{Results: []byte{0x7F}})
+	helpers.Funcs = append(helpers.Funcs,
+		wasmFunc{TypeIdx: 1, Locals: []byte{0x00}, Body: []byte{0x02, 0x40, 0x41, 0x00, 0x0E, 0x01, 0x00, 0x01, 0x0B, 0x0B}},
+		wasmFunc{TypeIdx: 2, Locals: []byte{0x00}, Body: []byte{0x02, 0x7F, 0x41, 0x00, 0x41, 0x00, 0x0E, 0x01, 0x00, 0x01, 0x0B, 0x0B}})
+	succeed("CV-BRTABLE-LABELS-2", "a deploy of a module with a function that returns nothing and one that returns an `i32`, each with a `br_table` to a block of that type and to the function's own label, succeeds", helpers)
+
+	return specs
+}
+
+// deploySuccessVector returns the vector of a chunked DEPLOY of spec's
+// module that succeeds.
+func deploySuccessVector(ctx domain.InputContext, id, purpose string, spec wasmModuleSpec) vectorSpec {
+	call := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: immutableMetadata, Bytecode: buildWasmModule(spec)}
+	ctx, args := chunkedDeployerCall(ctx, call)
+	return vectorSpec{
+		ID:         id,
+		Purpose:    purpose,
+		Shape:      "deploy",
+		BatchID:    4,
+		Ctx:        ctx,
+		Args:       args,
+		Call:       &call,
+		WantStatus: codec.StatusSuccess,
+	}
 }

@@ -29,6 +29,8 @@ var instrumentLimits = Limits{
 	MaxTotalParams:         1 << 16,
 	MaxTypeParams:          1000,
 	MaxExportNameLength:    256,
+	MaxExports:             512,
+	MaxBrTableTargets:      1 << 16,
 	MaxGlobals:             1024,
 	MaxDataSegments:        1024,
 	MaxFunctions:           8192,

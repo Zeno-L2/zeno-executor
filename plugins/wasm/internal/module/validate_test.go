@@ -3,6 +3,7 @@ package module
 import (
 	"bytes"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -23,6 +24,8 @@ var testLimits = Limits{
 	MaxTypeCount:           8,
 	MaxTypeParams:          6,
 	MaxExportNameLength:    8,
+	MaxExports:             6,
+	MaxBrTableTargets:      9,
 }
 
 // constI32 returns a literal i32.const v; end const-expr, the shape every offset and every
@@ -794,6 +797,21 @@ var rejectionCases = []struct {
 		want: ErrExportNameTooLong,
 	},
 	{
+		name: "one export over MaxExports",
+		wasm: withExports(int(testLimits.MaxExports) + 1),
+		want: ErrTooManyExports,
+	},
+	{
+		name: "br_table one target over MaxBrTableTargets",
+		wasm: withBrTable(int(testLimits.MaxBrTableTargets) + 1),
+		want: ErrBrTableTooLarge,
+	},
+	{
+		name: "br_table to an i64 and an i32 block in unreachable code",
+		wasm: withBody(0x02, 0x7F, 0x02, 0x7E, 0x00, 0x0E, 0x01, 0x00, 0x01, 0x0B, 0xA7, 0x0B, 0xAC, 0x0B),
+		want: ErrBrTableLabelTypes,
+	},
+	{
 		name: "total locals across functions exceed MaxTotalLocals",
 		wasm: func() []byte {
 			b := newBuilder()
@@ -1270,6 +1288,130 @@ func TestValidateExportNameLength(t *testing.T) {
 	}
 	if err := with(int(testLimits.MaxExportNameLength) + 1); !errors.Is(err, ErrExportNameTooLong) {
 		t.Fatalf("name of MaxExportNameLength+1 bytes: %v, want ErrExportNameTooLong", err)
+	}
+}
+
+// withExports returns the base module with n exports in all.
+func withExports(n int) []byte {
+	b := newBuilder()
+	for i := len(b.exports); i < n; i++ {
+		b.exports = append(b.exports, exportEntry{name: "f" + strconv.Itoa(i), kind: 0x00, index: 0})
+	}
+	return b.bytes()
+}
+
+// withBody returns the base module with code as the body of run.
+func withBody(code ...byte) []byte {
+	b := newBuilder()
+	b.bodies = []body{{code: code}}
+	return b.bytes()
+}
+
+// withBrTable returns a module whose run has a br_table with n targets
+// beside its default.
+func withBrTable(n int) []byte {
+	code := []byte{0x02, 0x40, 0x20, 0x00, 0x0E}
+	code = appendVarU32(code, uint32(n))
+	code = append(code, make([]byte, n+1)...)
+	return withBody(append(code, 0x0B, 0x42, 0x00, 0x0B)...)
+}
+
+func TestValidateAtTheEngineParityCaps(t *testing.T) {
+	if err := Validate(withExports(int(testLimits.MaxExports)), testLimits); err != nil {
+		t.Errorf("MaxExports exports: %v, want nil", err)
+	}
+	if err := Validate(withBrTable(int(testLimits.MaxBrTableTargets)), testLimits); err != nil {
+		t.Errorf("br_table with MaxBrTableTargets targets: %v, want nil", err)
+	}
+}
+
+// TestValidateBrTableLabelTypes branches from a block with the first
+// type into an outer block with the second, in unreachable code so that
+// only the labels decide. The function's own label carries its i64.
+func TestValidateBrTableLabelTypes(t *testing.T) {
+	const void, i32, i64 = 0x40, 0x7F, 0x7E
+	const block, loop, ifOp = 0x02, 0x03, 0x04
+	for _, c := range []struct {
+		name         string
+		outer, inner [2]byte // opcode and block type
+		labels       []byte  // the targets, then the default
+		want         error
+	}{
+		{"the same type", [2]byte{block, i32}, [2]byte{block, i32}, []byte{0, 1}, nil},
+		{"no result in either", [2]byte{block, void}, [2]byte{block, void}, []byte{0, 1}, nil},
+		{"the default alone", [2]byte{block, i32}, [2]byte{block, i64}, []byte{1}, nil},
+		{"one label twice", [2]byte{block, i32}, [2]byte{block, i64}, []byte{1, 1}, nil},
+		{"the function's label", [2]byte{block, i32}, [2]byte{block, i64}, []byte{0, 2}, nil},
+		{"i64 and i32", [2]byte{block, i32}, [2]byte{block, i64}, []byte{0, 1}, ErrBrTableLabelTypes},
+		{"only the default differs", [2]byte{block, i32}, [2]byte{block, i64}, []byte{0, 0, 1}, ErrBrTableLabelTypes},
+		{"only a middle target differs", [2]byte{block, i32}, [2]byte{block, i64}, []byte{0, 1, 0}, ErrBrTableLabelTypes},
+		{"the function's label and i32", [2]byte{block, i32}, [2]byte{block, i64}, []byte{1, 2}, ErrBrTableLabelTypes},
+		{"a value and none", [2]byte{block, void}, [2]byte{block, i32}, []byte{0, 1}, ErrBrTableLabelTypes},
+		{"an if with the type", [2]byte{ifOp, i32}, [2]byte{block, i32}, []byte{0, 1}, nil},
+		{"a loop takes no value", [2]byte{loop, i32}, [2]byte{block, void}, []byte{0, 1}, nil},
+		{"a loop's result is not its label", [2]byte{loop, i32}, [2]byte{block, i32}, []byte{0, 1}, ErrBrTableLabelTypes},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			code := []byte{0x00}
+			code = append(code, c.outer[:]...)
+			code = append(code, c.inner[:]...)
+			code = append(code, 0x00, 0x0E, byte(len(c.labels)-1))
+			code = append(code, c.labels...)
+			code = append(code, 0x0B, 0x00, 0x0B, 0x00, 0x0B)
+			if err := Validate(withBody(code...), testLimits); !errors.Is(err, c.want) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
+// TestValidateBrTableFunctionLabel branches, in reachable code, to a
+// block and to the label of a function that returns nothing or an i32.
+func TestValidateBrTableFunctionLabel(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		results []byte
+		code    []byte
+		want    error
+	}{
+		{"nothing and no result", nil, []byte{0x02, 0x40, 0x41, 0x00, 0x0E, 0x01, 0x00, 0x01, 0x0B, 0x0B}, nil},
+		{"i32 and an i32 block", []byte{0x7F}, []byte{0x02, 0x7F, 0x41, 0x00, 0x41, 0x00, 0x0E, 0x01, 0x00, 0x01, 0x0B, 0x0B}, nil},
+		{"nothing and an i32 block", nil, []byte{0x02, 0x7F, 0x00, 0x0E, 0x01, 0x00, 0x01, 0x0B, 0x1A, 0x0B}, ErrBrTableLabelTypes},
+		{"i32 and an i64 block", []byte{0x7F}, []byte{0x02, 0x7E, 0x00, 0x0E, 0x01, 0x00, 0x01, 0x0B, 0xA7, 0x0B}, ErrBrTableLabelTypes},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newBuilder()
+			b.types = append(b.types, funcType{form: 0x60, results: c.results})
+			b.funcs = append(b.funcs, 1)
+			b.bodies = append(b.bodies, body{code: c.code})
+			if err := Validate(b.bytes(), testLimits); !errors.Is(err, c.want) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
+// TestValidateLabelAtTheDepth names the first label past the function's
+// own from inside one block.
+func TestValidateLabelAtTheDepth(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		branch []byte
+		want   error
+	}{
+		{"br to the function", []byte{0x0C, 0x01}, nil},
+		{"br one past it", []byte{0x0C, 0x02}, ErrLabelOutOfBounds},
+		{"br_if one past it", []byte{0x0D, 0x02}, ErrLabelOutOfBounds},
+		{"br_table target one past it", []byte{0x0E, 0x01, 0x02, 0x00}, ErrLabelOutOfBounds},
+		{"br_table default one past it", []byte{0x0E, 0x01, 0x00, 0x02}, ErrLabelOutOfBounds},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			code := append([]byte{0x02, 0x40, 0x00}, c.branch...)
+			code = append(code, 0x0B, 0x42, 0x00, 0x0B)
+			if err := Validate(withBody(code...), testLimits); !errors.Is(err, c.want) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+		})
 	}
 }
 

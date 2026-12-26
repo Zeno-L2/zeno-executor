@@ -24,6 +24,8 @@ type Limits struct {
 	MaxTypeCount           uint32 // declared function types
 	MaxTypeParams          uint32 // a declared function type's params
 	MaxExportNameLength    uint32 // bytes of one export name
+	MaxExports             uint32 // export section entries
+	MaxBrTableTargets      uint32 // targets of one br_table, the default not counted
 }
 
 // funcSig is one type section entry's parameter and result valtypes.
@@ -73,7 +75,8 @@ type moduleInfo struct {
 // Validate reports whether wasm is in the accepted set, returning a
 // wrapped named reason for the first rule it breaks. It performs no
 // type checking: operand-stack typing, block signatures and
-// call_indirect type agreement are the engine's, via engine.Compile.
+// call_indirect type agreement are the engine's, via engine.Compile. The
+// one exception is the labels of a br_table, which have one type.
 //
 // Two rules here are stricter than Core 1.0, deliberately: canonical LEB128 only (any padded
 // encoding is rejected, for every count, length, index and immediate), and a deny-by-default
@@ -433,6 +436,9 @@ func parseExports(payload []byte, m *moduleInfo, lim Limits) error {
 	if err != nil {
 		return fmt.Errorf("export section: count: %w", err)
 	}
+	if count > lim.MaxExports {
+		return fmt.Errorf("export section: %d exports exceeds MaxExports %d: %w", count, lim.MaxExports, ErrTooManyExports)
+	}
 	for i := uint32(0); i < count; i++ {
 		name, err := r.readName()
 		if err != nil {
@@ -671,6 +677,9 @@ func parseCode(payload []byte, m *moduleInfo, lim Limits) error {
 			numMemories: numMemories,
 			numGlobals:  uint32(len(m.globals)),
 			numLocals:   numLocals,
+
+			result:            blockTypeOf(sig),
+			maxBrTableTargets: lim.MaxBrTableTargets,
 		}
 		if err := validateBody(bodyBytes[br.pos:], ctx); err != nil {
 			return fmt.Errorf("code %d: %w", i, err)
