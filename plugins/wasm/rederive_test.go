@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -5421,6 +5422,12 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-EXPORT-NAME-1":       checkCVEXPORTNAME1,
 	"CV-EXPORT-NAME-2":       checkCVEXPORTNAME2,
 	"CV-MEM-MAX-1":           checkCVMEMMAX1,
+	"CV-STRUCT-EXPORTS-1":    checkCVSTRUCTEXPORTS1,
+	"CV-STRUCT-EXPORTS-2":    checkCVSTRUCTEXPORTS2,
+	"CV-STRUCT-BRTABLE-1":    checkCVSTRUCTBRTABLE1,
+	"CV-STRUCT-BRTABLE-2":    checkCVSTRUCTBRTABLE2,
+	"CV-BRTABLE-LABELS-1":    checkCVBRTABLELABELS1,
+	"CV-BRTABLE-LABELS-2":    checkCVBRTABLELABELS2,
 	"CV-DUPKEY-1":            checkCVDUPKEY1DuplicateLocalKeys,
 	"CV-UNAUTH-1":            checkCVUNAUTH1ReservedKeyDiscardNotVacuous,
 	"CV-RTL-RETURN-1":        checkCVRTLRETURN1ReturnDataOversized,
@@ -7143,6 +7150,69 @@ func requireLongExport(t *testing.T, vec vectorJSON, n int) {
 	// The length is a two-byte LEB128, which wasmName does not write.
 	name := append([]byte{byte(n&0x7F) | 0x80, byte(n >> 7)}, strings.Repeat("a", n)...)
 	requireSection(t, vec, 7, memRunTail(t, cat(name, hx(t, "00 00"))))
+}
+
+// checkCVSTRUCTEXPORTS1 and checkCVSTRUCTEXPORTS2 are the
+// CV-STRUCT-EXPORTS-1 and -2 invariants: 513 or 512 exports, the memory,
+// run, and function 0 under each number from 2 on.
+func checkCVSTRUCTEXPORTS1(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	requireNumberedExports(t, vec, hx(t, "81 04"), 513)
+}
+
+func checkCVSTRUCTEXPORTS2(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	requireNumberedExports(t, vec, hx(t, "80 04"), 512)
+}
+
+func requireNumberedExports(t *testing.T, vec vectorJSON, count []byte, n int) {
+	t.Helper()
+	want := cat(count, wasmName("memory"), hx(t, "02 00"), wasmName("run"), hx(t, "00 00"))
+	for i := 2; i < n; i++ {
+		want = cat(want, wasmName(strconv.Itoa(i)), hx(t, "00 00"))
+	}
+	requireSection(t, vec, 7, want)
+}
+
+// checkCVSTRUCTBRTABLE1 and checkCVSTRUCTBRTABLE2 are the
+// CV-STRUCT-BRTABLE-1 and -2 invariants: the one body is a block with a
+// br_table of 65,537 or 65,536 targets and a default, all to that block.
+func checkCVSTRUCTBRTABLE1(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	requireBrTableBody(t, vec, hx(t, "81 80 04"), 65_537)
+}
+
+func checkCVSTRUCTBRTABLE2(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	requireBrTableBody(t, vec, hx(t, "80 80 04"), 65_536)
+}
+
+func requireBrTableBody(t *testing.T, vec vectorJSON, count []byte, targets int) {
+	t.Helper()
+	want := cat(hx(t, "00 02 40 20 00 0E"), count, make([]byte, targets+1), hx(t, "0B 42 00 0B"))
+	if bodies := codeBodies(t, vec); len(bodies) != 1 || !bytes.Equal(bodies[0], want) {
+		t.Fatalf("%s: the code section is not one body with a br_table of %d targets", vec.ID, targets)
+	}
+}
+
+// checkCVBRTABLELABELS1 is the CV-BRTABLE-LABELS-1 invariant: the
+// br_table names a label with an i64 and one with an i32 result, in code
+// that an unreachable precedes.
+func checkCVBRTABLELABELS1(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	requireSection(t, vec, 10, hx(t, "01 0F 00 02 7F 02 7E 00 0E 01 00 01 0B A7 0B AC 0B"))
+}
+
+// checkCVBRTABLELABELS2 is the CV-BRTABLE-LABELS-2 invariant: functions
+// 1 and 2 return nothing and an i32, and the br_table of each names its
+// block and the function.
+func checkCVBRTABLELABELS2(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	requireSection(t, vec, 1, hx(t, "03 60 02 7F 7F 01 7E 60 00 00 60 00 01 7F"))
+	requireSection(t, vec, 3, hx(t, "03 00 01 02"))
+	requireSection(t, vec, 10, cat(hx(t, "03 04 00 42 00 0B"),
+		hx(t, "0B 00 02 40 41 00 0E 01 00 01 0B 0B"),
+		hx(t, "0D 00 02 7F 41 00 41 00 0E 01 00 01 0B 0B")))
 }
 
 // checkCVMEMMAX1 is the CV-MEM-MAX-1 invariant: the memory section

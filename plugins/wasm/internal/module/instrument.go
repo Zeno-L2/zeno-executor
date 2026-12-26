@@ -712,7 +712,7 @@ type instrRecord struct {
 
 // decodeBody splits a function body into its locals declaration (returned verbatim, with the
 // sum of its group counts as declared) and its instruction stream, decoding the stream once into a slice of instrRecord with the same
-// classifyOpcode discipline validateBody uses (binary.go:396): the opcode is classified before
+// classifyOpcode discipline validateBody uses: the opcode is classified before
 // any immediate is read, so an opcode outside the accepted set is rejected instead of
 // desynchronizing the decoder. The final end -- the one that takes a depth seeded at 1 to 0 --
 // is located by decoding, not by index; a stream that runs out before reaching depth 0, or

@@ -378,6 +378,20 @@ type bodyCtx struct {
 	numMemories uint32
 	numGlobals  uint32
 	numLocals   uint32
+
+	result            byte // the function's result as a block type
+	maxBrTableTargets uint32
+}
+
+// noResult is the block type of a block without a result.
+const noResult = 0x40
+
+// blockTypeOf returns sig's result as a block type.
+func blockTypeOf(sig funcSig) byte {
+	if len(sig.results) == 0 {
+		return noResult
+	}
+	return sig.results[0]
 }
 
 // maxAlignExponent is log2 of the access width in bytes of each load
@@ -389,10 +403,16 @@ var maxAlignExponent = [23]uint32{2, 3, 2, 3, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 2, 3
 // frame for the implicit function block: block/loop/if push, end pops, else is neutral. It
 // requires the body to end with the end that pops the last frame exactly at the declared
 // body length, else ErrMalformedFunctionBody.
+//
+// The stack holds the type a branch to each frame's label carries: the result of a block, an
+// if or the function, and none for a loop. Core 1.0 gives every label of one br_table the same
+// type. wasmparser checks only their number of values where the code is unreachable, so the
+// rule is checked here and not left to an engine.
 func validateBody(body []byte, ctx bodyCtx) error {
 	r := newReader(body)
-	depth := 1
-	for depth > 0 {
+	labels := []byte{ctx.result}
+	for len(labels) > 0 {
+		depth := uint32(len(labels))
 		if r.atEnd() {
 			return ErrMalformedFunctionBody
 		}
@@ -412,16 +432,19 @@ func validateBody(body []byte, ctx bodyCtx) error {
 			if err := checkBlockType(bt); err != nil {
 				return fmt.Errorf("block type 0x%02X: %w", bt, err)
 			}
-			depth++
+			if op == 0x03 {
+				bt = noResult
+			}
+			labels = append(labels, bt)
 		case op == 0x05: // else: neutral
 		case op == 0x0B: // end
-			depth--
+			labels = labels[:len(labels)-1]
 		case op == 0x0C || op == 0x0D: // br, br_if
 			label, err := r.readVarU32()
 			if err != nil {
 				return err
 			}
-			if label >= uint32(depth) {
+			if label >= depth {
 				return fmt.Errorf("label %d: %w", label, ErrLabelOutOfBounds)
 			}
 		case op == 0x0E: // br_table
@@ -429,21 +452,27 @@ func validateBody(body []byte, ctx bodyCtx) error {
 			if err != nil {
 				return err
 			}
-			for i := uint32(0); i < n; i++ {
+			if n > ctx.maxBrTableTargets {
+				return fmt.Errorf("br_table with %d targets exceeds MaxBrTableTargets %d: %w", n, ctx.maxBrTableTargets, ErrBrTableTooLarge)
+			}
+			var want byte
+			mixed := false
+			for i := uint32(0); i <= n; i++ { // the targets, then the default
 				lbl, err := r.readVarU32()
 				if err != nil {
 					return err
 				}
-				if lbl >= uint32(depth) {
-					return fmt.Errorf("br_table target %d: %w", lbl, ErrLabelOutOfBounds)
+				if lbl >= depth {
+					return fmt.Errorf("br_table label %d of %d: %d: %w", i, n+1, lbl, ErrLabelOutOfBounds)
 				}
+				got := labels[depth-1-lbl]
+				if i == 0 {
+					want = got
+				}
+				mixed = mixed || got != want
 			}
-			def, err := r.readVarU32()
-			if err != nil {
-				return err
-			}
-			if def >= uint32(depth) {
-				return fmt.Errorf("br_table default: %w", ErrLabelOutOfBounds)
+			if mixed {
+				return ErrBrTableLabelTypes
 			}
 		case op == 0x10: // call
 			fi, err := r.readVarU32()

@@ -419,6 +419,12 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-DEPLOYER-REFUND-3` | a `TRANSFER_OWNERSHIP` naming an undeployed contract with 7 units attached is `VALIDATION_FAILED` and refunds all 7 at `outbox_index` 0 |
 | `CV-DEPLOYER-REFUND-4` | a `CallL2` to `WASM_DEPLOYER` with 7 units attached whose payload does not decode (op 3) is `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, reads no state, and refunds all 7 at `outbox_index` 0 |
 | `CV-DEPLOYER-REFUND-5` | a `Deposit` of 7 to `WASM_DEPLOYER` has an empty payload, which does not decode: `VALIDATION_FAILED` with zero `contract_id` and `code_hash`, no state read, and all 7 refunded at `outbox_index` 0 |
+| `CV-STRUCT-EXPORTS-1` | a deploy of a module with `MaxExports` + 1 (513) exports is `VALIDATION_FAILED` |
+| `CV-STRUCT-EXPORTS-2` | the same module with exactly `MaxExports` (512) exports deploys |
+| `CV-STRUCT-BRTABLE-1` | a deploy of a module whose `run` has a `br_table` with `MaxBrTableTargets` + 1 (65,537) targets beside its default is `VALIDATION_FAILED` |
+| `CV-STRUCT-BRTABLE-2` | the same module with exactly `MaxBrTableTargets` (65,536) targets deploys |
+| `CV-BRTABLE-LABELS-1` | a deploy of a module whose `run` has, after an `unreachable`, a `br_table` to a block with an `i64` result and to one with an `i32` result is `VALIDATION_FAILED`: Core 1.0 gives all labels of a `br_table` one type, and a validator that follows the later rule accepts it |
+| `CV-BRTABLE-LABELS-2` | a deploy of a module with a function that returns nothing and one that returns an `i32`, each with a `br_table` to a block of that type and to the function's own label, succeeds |
 
 Four index slots in the deploy block hold no vector, so `global_input_index` has intentional gaps in
 the deploy block.

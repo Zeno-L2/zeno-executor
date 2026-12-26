@@ -64,7 +64,7 @@ func minimalModule() []byte {
 	return out
 }
 
-// illTypedModule is module.Validate-accepted (our validator performs no type checking) but
+// illTypedModule is module.Validate-accepted (our validator checks no operand types) but
 // not well-typed: run is declared -> i64 with a body that leaves an i32 on the stack.
 func illTypedModule() []byte {
 	var out []byte
@@ -174,6 +174,8 @@ var testLimits = module.Limits{
 	MaxTypeCount:           8,
 	MaxTypeParams:          1000,
 	MaxExportNameLength:    256,
+	MaxExports:             512,
+	MaxBrTableTargets:      1 << 16,
 }
 
 func TestCompileAcceptsValidatorAcceptedModule(t *testing.T) {
@@ -189,7 +191,7 @@ func TestCompileAcceptsValidatorAcceptedModule(t *testing.T) {
 func TestCompileRejectsIllTypedModule(t *testing.T) {
 	wasm := illTypedModule()
 	if err := module.Validate(wasm, testLimits); err != nil {
-		t.Fatalf("module.Validate(ill-typed) = %v, want nil (our validator does not type-check)", err)
+		t.Fatalf("module.Validate(ill-typed) = %v, want nil (our validator checks no operand types)", err)
 	}
 	err := Compile(context.Background(), wasm)
 	if !errors.Is(err, ErrEngineRejected) {
