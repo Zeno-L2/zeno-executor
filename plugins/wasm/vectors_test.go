@@ -507,12 +507,11 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 	}
 
 	var args callArgs
-	runs := true
 	if finalize, ok := decoded.Args.(codec.ChunkedInputFinalizeArgs); ok {
 		// A kind-8 input to a contract runs it with the supplied bytes
 		// as the frame payload and no deposit.
-		runs = declares(finalize, spec.Ctx.SourceData)
 		args = callArgs{TargetContract: finalize.TargetContract, PlasmaLimit: finalize.PlasmaLimit, Payload: spec.Ctx.SourceData}
+		args.PayloadMismatch = !declares(finalize, spec.Ctx.SourceData)
 	} else if args, ok = toCallArgs(decoded.Args); !ok {
 		t.Fatalf("%s: toCallArgs: ok = false for %T", spec.ID, decoded.Args)
 	}
@@ -524,19 +523,22 @@ func generateVector(t *testing.T, spec vectorSpec, chainID types.Hash, cfg codec
 
 	// The returned blob: an independent engine.Run over a throwaway accessor, so this run's
 	// own storage_len observation never enters the committed witness set (acc's).
-	// A budget below the load charge never reaches the engine, and neither does a kind-8 input
-	// with other bytes than it declares, so the probe is skipped: out stays zero and no blob
-	// exists.
+	// A budget below the load charge never reaches the engine, so the probe is skipped: out
+	// stays zero and no blob exists.
 	probeAcc := store.Accessor()
 	loadCost := loadCostOf(t, spec.Module)
 	var out engine.Outcome
 	haveBlob := false
-	if runs && args.PlasmaLimit >= loadCost {
+	if args.PlasmaLimit >= loadCost {
 		out, err = p.engine.Run(engine.HostContext{MaxReturnData: cfg.MaxReturnData, State: probeAcc, ContractID: spec.ContractID}, instrumentedCodeHash, instrumented, encodedFrame, args.PlasmaLimit-loadCost)
 		if err != nil {
 			t.Fatalf("%s: engine.Run: %v", spec.ID, err)
 		}
 		haveBlob = out.Kind == engine.Returned && out.Ret >= 0
+	}
+	if args.PayloadMismatch {
+		// Apply refuses such an input before it runs the contract.
+		out, haveBlob = engine.Outcome{}, false
 	}
 
 	eff, err := p.Apply(acc, decoded)
