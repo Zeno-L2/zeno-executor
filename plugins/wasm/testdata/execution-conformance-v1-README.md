@@ -75,7 +75,7 @@ Eight vector shapes, distinguished by `shape`:
 
 | Shape | `input_frame_hex` | `module_wasm_hex` | `source_data_hex` | `input` | notes |
 |---|---|---|---|---|---|
-| `call` (kinds 0/1/8) | present | present | present iff kind 8 | present | full pipeline; a kind-8 call runs the contract with the supplied bytes as the frame payload and no deposit |
+| `call` (kinds 0/1/8) | present | present | present iff kind 8 | present | full pipeline; a kind-8 call runs the contract with the supplied bytes as the frame payload and no deposit, and does not run it when their length or hash is not the declared one |
 | `deploy` (kind 8 to `WASM_DEPLOYER`, `DEPLOY` or `UPGRADE`) | absent | present | present | present | code-store seeding, §15 identity; ReturnData = code_hash ‖ CodeHash (§11.3, §12) on a SUCCESS `DEPLOY` or `UPGRADE` only — a rejected upgrade carries no ReturnData and no state diff, and an UNAUTHORIZED one, or a VALIDATION_FAILED one against a deployed contract, carries the target's unchanged receipt.code_hash; `deployer_call` present; a `DEPLOY` reads no state |
 | `ownership` (kind 0 or 8 to `WASM_DEPLOYER`, `TRANSFER_OWNERSHIP`) | absent | absent | present iff kind 8 | present | module absent, input present; a deposit is refunded in full at `outbox_index` 0 on every status |
 | `validation_rejection` (kind 8 `DEPLOY`) | absent | present | present | present | module never runs; `VALIDATION_FAILED` with exactly one cause: the module's validation, its instrumentation, or the metadata |
@@ -353,6 +353,17 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-WITNESS-2` | `storage_len` of a present A and a `StateDiff` overwriting a present D that the run never reads (only the quota step takes its length), with no net growth: `SUCCESS`; A and D take the length-and-hash witness form 2, the two code-hash keys form 1, and the quota key is not in `witness_keys` |
 | `CV-WITNESS-OOG-2` | a `storage_read` of a present A whose base and witness charges are paid but whose value charge is one gas short: `OUT_OF_GAS`; A was looked up but never read, so `witness_keys` holds A in form 2 beside the two code-hash keys |
 | `CV-CHUNKED-CALL-1` | a kind-8 input to a deployed contract: the contract runs with the assembled bytes, one more than `max_call_payload` allows a `CallL2`, as its frame payload and no deposit: `SUCCESS`, and the contract returns the payload's length, its first 4 bytes and its last 16 bytes |
+| `CV-RTL-BLOB-3` | a blob of exactly `MaxResultBlob` (65,536) bytes passes step 0: its bytes are zero, so it does not decode and the status is `RUNTIME_FAULT`, not `RESULT_TOO_LARGE`, with the result-blob charge paid |
+| `CV-RTL-RETURN-2` | `ReturnData` of exactly `max_return_data` (4,096) bytes is `SUCCESS` |
+| `CV-RTL-RESULT-2` | the call of `CV-RTL-RESULT-1` without its deposit: the `ExecutionResult` has exactly `max_execution_result` (32,768) bytes, so `SUCCESS` |
+| `CV-REFUND-1` | a withdrawal of 2^256 - 1001 in the deposit asset and the refund of the whole deposit of 1000 add up to exactly 2^256 - 1, so `SUCCESS` |
+| `CV-REFUND-2` | the call of `CV-REFUND-1` with one unit more: withdrawal and refund add up to 2^256, so step 5a faults, although the balance covers the withdrawal and the cap admits it |
+| `CV-GAS-LAST-1` | a write that leaves the storage quota as it is, under a `plasma_limit` that pays every charge up to step 6 and leaves nothing: `SUCCESS`, `gas_used` equal to `plasma_limit` |
+| `CV-GAS-LAST-2` | a write of a new key, under a `plasma_limit` that pays every charge up to the quota key's at step 6a and leaves nothing: `SUCCESS`, `gas_used` equal to `plasma_limit` |
+| `CV-GAS-LAST-3` | `abort(7)` whose charge takes the last unit of the `plasma_limit`: `REVERT` with `abort_code` 7, not `OUT_OF_GAS` |
+| `CV-GAS-LIMIT-1` | a `plasma_limit` of exactly `max_input_gas` (100,000,000) is admitted: `SUCCESS` |
+| `CV-CHUNKED-CALL-2` | a kind-8 call whose assembled bytes are one fewer than its `total_size`: `VALIDATION_FAILED` at `gas_used` 0, the contract does not run, and `code_hash` is the contract's |
+| `CV-CHUNKED-CALL-3` | a kind-8 call whose assembled bytes do not hash to its `payload_hash`: the same outcome as `CV-CHUNKED-CALL-2` |
 | `CV-MEM-MIN-1` | a deploy of a module declaring 65 initial pages, one above `MaxMemory`, is `VALIDATION_FAILED` |
 | `CV-STRUCT-TYPES-1` | a deploy of a module declaring `MaxTypeCount` + 1 (1,025) function types is `VALIDATION_FAILED` |
 | `CV-STRUCT-TYPEPARAMS-1` | a deploy of a module declaring an unused function type with `MaxTypeParams` + 1 (1,001) parameters is `VALIDATION_FAILED`, though the type section's total stays under `MaxTotalParams` |

@@ -267,9 +267,12 @@ func runVector(t *testing.T, p *Plugin, vec vectorJSON, coldCache bool) runOutco
 			}
 			defer pe.Close()
 		}
-		// A budget below the load charge never reaches the engine, so no blob exists.
+		// A budget below the load charge never reaches the engine, and neither does a kind-8
+		// input with other bytes than it declares, so no blob exists.
+		finalize, chunked := decoded.Args.(codec.ChunkedInputFinalizeArgs)
+		runs := !chunked || declares(finalize, mustHex(t, vec.SourceDataHex))
 		loadCost := loadCostOf(t, raw)
-		if limit := *vec.Input.PlasmaLimit; limit >= loadCost {
+		if limit := *vec.Input.PlasmaLimit; runs && limit >= loadCost {
 			result, err := pe.Run(
 				engine.HostContext{MaxReturnData: codec.MaxReturnData, State: probeAcc, ContractID: mustHash(t, vec.Receipt.ContractID)},
 				mustHash(t, vec.InstrumentedCodeHash), instrumented, mustHex(t, vec.InputFrameHex), limit-loadCost)
