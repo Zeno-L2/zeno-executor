@@ -639,3 +639,31 @@ func TestFollowAfterRestartReportsTheRestOfItsBatches(t *testing.T) {
 		t.Fatalf("events end with batch %d next, want 3", next)
 	}
 }
+
+// TestFollowComesBeforeAnAlignedBatch has Settlement accept another
+// member's batches 0 to 3 (one height each) between the two reads of
+// the accepted entries a start makes: the first finds none, and the
+// second finds batch 2, the id this executor builds next. Its own
+// batches 0 (heights 1..2) and 1 (heights 3..4) are followed first.
+func TestFollowComesBeforeAnAlignedBatch(t *testing.T) {
+	nat := naturalPerMomentum(t)
+	l, cfg, cur, _, _ := pairedRun(t)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	reads := 0
+	cur.onAccepted = func(uint64) {
+		if reads++; reads == 2 {
+			cur.accept(4, othersOf(nat[:4]))
+		}
+	}
+	l = startRun(t, cfg, l.src, &countingDomain{})
+	l.step(variedChain(15), 5+cfg.ConfirmationDepth)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for id, want := range nat[:4] {
+		requireExactRecord(t, cfg, uint64(id), want)
+	}
+	requireRecord(t, cfg, 4, nat[4])
+}

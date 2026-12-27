@@ -287,6 +287,14 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 			}
 			continue
 		}
+		if e != nil && l.checked < id {
+			// Settlement accepted more batches after follow looked, and
+			// some of them stand where this executor still has unmatched
+			// batches of its own. Those come first: batch id starts where
+			// the accepted ones before it end.
+			l.accepted, l.recheck = nil, true
+			continue
+		}
 		l.boundary.align = e != nil
 
 		var (
