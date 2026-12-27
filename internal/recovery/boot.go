@@ -366,6 +366,12 @@ func boot(cfg Config) (Ready, error) {
 		if err := PruneAbove(cfg.Layout, pos, cfg.progress(pos.LastInputSeq)); err != nil {
 			return rdy, err
 		}
+		// A commit that replaces records and was cut short before it
+		// wrote recut.json leaves its snapshot. That can be at the
+		// cursor's own input and momentum, where PruneAbove keeps it.
+		if err := dropRenumbered(cfg.Layout, pos.NextBatchID, pos); err != nil {
+			return rdy, err
+		}
 		height, ok, node, err := ForkParent(cfg, pos)
 		if err != nil {
 			return rdy, err

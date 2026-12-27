@@ -630,6 +630,29 @@ func TestFollowAfterRestartReportsTheRestOfItsBatches(t *testing.T) {
 	}
 }
 
+// TestFollowAfterRestartCommitsBeforeItBuilds is
+// TestFollowAfterRestartReportsTheRestOfItsBatches with heights 5 to 8
+// confirmed and room for two batches above Settlement's nextBatchId. The
+// re-cut takes that room, so it is committed alone and nothing is built.
+func TestFollowAfterRestartCommitsBeforeItBuilds(t *testing.T) {
+	nat := naturalPerMomentum(t)
+	l, cfg, cur, _, _ := pairedRun(t)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	cur.accept(1, othersOf(nat[:1]))
+	cfg.MaxPendingBatches = 2
+	var events followLog
+	events.attach(&cfg)
+	l.src.set(variedChain(15), 8+cfg.ConfirmationDepth)
+	l = startRun(t, cfg, l.src, &countingDomain{})
+	l.waitFor("the re-cut reported", func() bool { return events.has("commit [0 1 2]") && !recutPresent(t, cfg) })
+	requireNoFurtherBatch(t, l, cur, 3)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
 // TestFollowAfterRestartWaitsForTheRestOfAnAcceptedBatch restarts an
 // executor that holds batches 0 (heights 1..2) and 1 (heights 3..4)
 // after Settlement accepted another member's batches 0 (height 1) and 1

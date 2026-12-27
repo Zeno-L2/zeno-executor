@@ -321,9 +321,9 @@ func checkContiguous(w []MomentumRef) error {
 // higher LastInputSeq. A committed snapshot above pos exceeds it on
 // both fields: every commit records at least one batch and a batch
 // never has zero inputs, so LastInputSeq increases across commits as
-// MomentumHeight does. Only a commit that replaces records and holds no
-// further input leaves both as they are, and dropRenumbered removes the
-// snapshots it replaces. Both comparisons are kept so
+// MomentumHeight does. A commit that replaces records and holds no
+// further input can leave one or both as they are; dropRenumbered takes
+// care of its snapshots, in Commit and at boot. Both comparisons are kept so
 // the rule is total over whatever is on disk, since ListSnapshots
 // returns files rather than a commit history, and a file that exceeds
 // pos on one field only is not a valid rollback target under any

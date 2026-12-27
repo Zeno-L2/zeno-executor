@@ -289,6 +289,17 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 			continue
 		}
 
+		if _, emitted := l.follower.LastEmittedIndex(); !emitted && len(l.pending) > 0 {
+			// A re-cut right after the start. Once it is committed, there
+			// may be no room left for a further batch.
+			if err := l.commitStep(); err != nil {
+				return err
+			}
+			if len(l.pending) == 0 {
+				continue
+			}
+		}
+
 		id := l.pos.NextBatchID + uint64(len(l.pending))
 		e, err := l.acceptedFor(id)
 		if errors.Is(err, recovery.ErrHalted) {
@@ -452,16 +463,18 @@ func (l *loop) above() uint64 {
 // a further one, and commits a re-cut that follows from it. It builds
 // nothing. When another member's batches stand in the place of this
 // executor's, none that it holds can be sent before the re-cut, so
-// waiting for room would wait for somebody else. It reports whether
-// there were accepted batches to compare.
+// waiting for room would wait for somebody else. It reports whether it
+// got any further.
 func (l *loop) followWithoutRoom() (bool, error) {
-	if l.checked >= min(l.chainNext, l.pos.NextBatchID) {
+	checked, next := l.checked, l.pos.NextBatchID
+	if checked >= min(l.chainNext, next) {
 		return false, nil
 	}
 	if err := l.follow(); err != nil {
 		return false, err
 	}
-	return true, l.commitStep()
+	moved := l.checked != checked || l.pos.NextBatchID != next
+	return moved, l.commitStep()
 }
 
 // commitStep commits the pending records when the follower is at a safe boundary: it holds no
