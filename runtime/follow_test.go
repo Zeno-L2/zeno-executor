@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -597,5 +598,44 @@ func TestFollowReturnsAnUnreadableRecordUnhalted(t *testing.T) {
 	}
 	if got := nextBatchIDOf(t, cfg); got < 2 {
 		t.Fatalf("cursor NextBatchID = %d after the restart, want at least 2", got)
+	}
+}
+
+// quietAtFive is variedChain(15) with no input of the domain at height 5.
+func quietAtFive() []*nom.DetailedMomentum {
+	return buildShape(1, 15, zeroSalt, func(h uint64) int {
+		if h == 5 {
+			return 0
+		}
+		return varied(h)
+	})
+}
+
+// TestFollowAfterRestartReportsTheRestOfItsBatches restarts an executor
+// that holds batches 0 (heights 1..2) and 1 (heights 3..4) after
+// Settlement accepted another member's batch 0 over height 1. The
+// re-cut leaves batches 1 (height 2) and 2 (heights 3..4), which this
+// executor may have to send. The domain gets no further input, so
+// nothing but the re-cut itself can report them.
+func TestFollowAfterRestartReportsTheRestOfItsBatches(t *testing.T) {
+	nat, paired := naturalPerMomentum(t), naturalPaired(t)
+	l, cfg, cur, _, _ := pairedRun(t)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	cur.accept(1, othersOf(nat[:1]))
+	var events followLog
+	events.attach(&cfg)
+	l = startRun(t, cfg, l.src, &countingDomain{})
+	l.src.set(quietAtFive(), 5+cfg.ConfirmationDepth)
+	l.waitFor("the re-cut reported", func() bool { return events.has("commit [0 1 2]") && !recutPresent(t, cfg) })
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	requireExactRecord(t, cfg, 0, nat[0])
+	requireRecord(t, cfg, 1, nat[1])
+	requireRecord(t, cfg, 2, paired[1])
+	if next := events.requireSendOrder(t); next != 3 {
+		t.Fatalf("events end with batch %d next, want 3", next)
 	}
 }

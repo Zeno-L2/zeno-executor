@@ -426,7 +426,8 @@ func (l *loop) above() uint64 {
 // commitStep commits the pending records when the follower is at a safe boundary: it holds no
 // input it has read but not returned, and the driver holds no carried record — a carried input
 // has already been emitted, so the last emitted index would exceed the last pending record's
-// LastInputSeq. Otherwise the records stay pending and the next boundary commits them; nothing
+// LastInputSeq. A re-cut right after a start has emitted nothing, and commits when it holds every
+// committed input. Otherwise the records stay pending and the next boundary commits them; nothing
 // is lost, since an uncommitted batch's inputs are re-derived after a crash.
 func (l *loop) commitStep() error {
 	if len(l.pending) == 0 {
@@ -437,7 +438,13 @@ func (l *loop) commitStep() error {
 	if !ok {
 		return nil
 	}
-	if emitted, have := l.follower.LastEmittedIndex(); !have || emitted != last.LastInputSeq {
+	emitted, have := l.follower.LastEmittedIndex()
+	if !have {
+		// The follower has emitted nothing since the start, so what is
+		// pending is a re-cut of the committed batches.
+		emitted = l.pos.LastInputSeq
+	}
+	if emitted != last.LastInputSeq {
 		return nil
 	}
 
