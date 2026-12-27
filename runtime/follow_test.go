@@ -13,7 +13,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -601,22 +600,12 @@ func TestFollowReturnsAnUnreadableRecordUnhalted(t *testing.T) {
 	}
 }
 
-// quietAtFive is variedChain(15) with no input of the domain at height 5.
-func quietAtFive() []*nom.DetailedMomentum {
-	return buildShape(1, 15, zeroSalt, func(h uint64) int {
-		if h == 5 {
-			return 0
-		}
-		return varied(h)
-	})
-}
-
 // TestFollowAfterRestartReportsTheRestOfItsBatches restarts an executor
 // that holds batches 0 (heights 1..2) and 1 (heights 3..4) after
 // Settlement accepted another member's batch 0 over height 1. The
 // re-cut leaves batches 1 (height 2) and 2 (heights 3..4), which this
-// executor may have to send. The domain gets no further input, so
-// nothing but the re-cut itself can report them.
+// executor may have to send. The chain does not go on, so nothing but
+// the re-cut itself can report them.
 func TestFollowAfterRestartReportsTheRestOfItsBatches(t *testing.T) {
 	nat, paired := naturalPerMomentum(t), naturalPaired(t)
 	l, cfg, cur, _, _ := pairedRun(t)
@@ -627,17 +616,51 @@ func TestFollowAfterRestartReportsTheRestOfItsBatches(t *testing.T) {
 	var events followLog
 	events.attach(&cfg)
 	l = startRun(t, cfg, l.src, &countingDomain{})
-	l.src.set(quietAtFive(), 5+cfg.ConfirmationDepth)
 	l.waitFor("the re-cut reported", func() bool { return events.has("commit [0 1 2]") && !recutPresent(t, cfg) })
+	l.step(variedChain(15), 5+cfg.ConfirmationDepth)
 	if err := l.stop(); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	requireExactRecord(t, cfg, 0, nat[0])
 	requireRecord(t, cfg, 1, nat[1])
 	requireRecord(t, cfg, 2, paired[1])
-	if next := events.requireSendOrder(t); next != 3 {
-		t.Fatalf("events end with batch %d next, want 3", next)
+	requireRecord(t, cfg, 3, nat[4])
+	if next := events.requireSendOrder(t); next != 4 {
+		t.Fatalf("events end with batch %d next, want 4", next)
 	}
+}
+
+// TestFollowAfterRestartWaitsForTheRestOfAnAcceptedBatch restarts an
+// executor that holds batches 0 (heights 1..2) and 1 (heights 3..4)
+// after Settlement accepted another member's batches 0 (height 1) and 1
+// (heights 2..6). Heights 5 and 6 are not confirmed yet, so the re-cut
+// is not whole and must not be committed.
+func TestFollowAfterRestartWaitsForTheRestOfAnAcceptedBatch(t *testing.T) {
+	foreign := naturalRun(t, variedChain(15), 1, 6)
+	if len(foreign) != 2 {
+		t.Fatalf("natural run made %d batches, want 2", len(foreign))
+	}
+	l, cfg, cur, _, _ := pairedRun(t)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	cur.accept(2, othersOf(foreign))
+	var events followLog
+	events.attach(&cfg)
+	l = startRun(t, cfg, l.src, &countingDomain{})
+	l.waitFor("the accepted batch 0's bundle stored", func() bool { return bundleStored(t, cfg, foreign[0]) })
+	for range 3 {
+		l.settle()
+	}
+	if got := events.snapshot(); len(got) != 1 {
+		t.Fatalf("events = %v, want only the report of the start", got)
+	}
+	l.step(variedChain(15), 6+cfg.ConfirmationDepth)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	requireExactRecord(t, cfg, 0, foreign[0])
+	requireExactRecord(t, cfg, 1, foreign[1])
 }
 
 // TestFollowComesBeforeAnAlignedBatch has Settlement accept another
@@ -673,7 +696,7 @@ func TestFollowComesBeforeAnAlignedBatch(t *testing.T) {
 // above Settlement's nextBatchId, which another member's batch 0 over
 // height 1 made 1. There is no room for a further batch, and following
 // the accepted one must not wait for it: until the re-cut, no batch this
-// executor holds can be sent.
+// executor holds can be sent. It must not build a further one either.
 func TestFollowWithoutRoomForABatch(t *testing.T) {
 	nat, paired := naturalPerMomentum(t), naturalPaired(t)
 	l, cfg, cur, _, _ := pairedRun(t)
@@ -684,9 +707,10 @@ func TestFollowWithoutRoomForABatch(t *testing.T) {
 	cfg.MaxPendingBatches = 1
 	var events followLog
 	events.attach(&cfg)
+	l.src.set(variedChain(15), 8+cfg.ConfirmationDepth)
 	l = startRun(t, cfg, l.src, &countingDomain{})
-	l.src.set(quietAtFive(), 5+cfg.ConfirmationDepth)
 	l.waitFor("the re-cut reported", func() bool { return events.has("commit [0 1 2]") && !recutPresent(t, cfg) })
+	requireNoFurtherBatch(t, l, cur, 3)
 	requireExactRecord(t, cfg, 0, nat[0])
 	requireRecord(t, cfg, 1, nat[1])
 	requireRecord(t, cfg, 2, paired[1])
@@ -695,10 +719,25 @@ func TestFollowWithoutRoomForABatch(t *testing.T) {
 	c1, _ := recordAt(t, cfg, 1)
 	c2, _ := recordAt(t, cfg, 2)
 	cur.accept(3, append(othersOf(nat[:1]), entriesOf([]codec.BatchCommitment{c1, c2})...))
-	l.src.set(quietAtFive(), 6+cfg.ConfirmationDepth)
 	waitNextBatchID(t, cfg, 4)
 	if err := l.stop(); err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+}
+
+// requireNoFurtherBatch lets the run ask for Settlement's nextBatchId
+// three more times and fails unless the cursor's is still next.
+func requireNoFurtherBatch(t *testing.T, l *live, cur *fakeCursor, next uint64) {
+	t.Helper()
+	calls := func() int {
+		cur.mu.Lock()
+		defer cur.mu.Unlock()
+		return cur.calls
+	}
+	base := calls()
+	l.waitFor("three more reads of nextBatchId", func() bool { return calls() >= base+3 })
+	if got := nextBatchIDOf(t, l.cfg); got != next {
+		t.Fatalf("cursor NextBatchID = %d without room for a further batch, want %d", got, next)
 	}
 }
 
@@ -707,15 +746,54 @@ func TestFollowWithoutRoomForABatch(t *testing.T) {
 // executor nothing above Settlement's nextBatchId, so it goes on with
 // its next input.
 func TestFollowMakesRoomForABatch(t *testing.T) {
+	nat := naturalPerMomentum(t)
 	accepted, cfg, _, src := supersededAndFinalized(t)
 	cfg.MaxPendingBatches = 1
 	l := startRun(t, cfg, src, &countingDomain{})
-	src.set(quietAtFive(), 5+cfg.ConfirmationDepth)
 	waitNextBatchID(t, cfg, 1)
 	requireExactRecord(t, cfg, 0, accepted)
-	src.set(quietAtFive(), 6+cfg.ConfirmationDepth)
-	waitNextBatchID(t, cfg, 2)
+	l.step(variedChain(15), 5+cfg.ConfirmationDepth)
 	if err := l.stop(); err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+	requireRecordInputs(t, cfg, 1, nat[4])
+}
+
+// TestRestartsWithoutRoomBuildNothing restarts an executor three times
+// at its limit, with its own batch 0 accepted and further inputs
+// confirmed. Each start compares batch 0 with the accepted entry and
+// must then wait for room.
+func TestRestartsWithoutRoomBuildNothing(t *testing.T) {
+	l, cfg, cur, _, _ := pairedRun(t)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	c0, _ := recordAt(t, cfg, 0)
+	cur.accept(1, entriesOf([]codec.BatchCommitment{c0}))
+	cfg.MaxPendingBatches = 1
+	l.src.set(variedChain(15), 10+cfg.ConfirmationDepth)
+	for range 3 {
+		l = startRun(t, cfg, l.src, &countingDomain{})
+		requireNoFurtherBatch(t, l, cur, 2)
+		if err := l.stop(); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	}
+}
+
+// TestFollowWithoutRoomKeepsTheRetryBudget fails every read of the
+// accepted entries while the reads of nextBatchId before them succeed.
+func TestFollowWithoutRoomKeepsTheRetryBudget(t *testing.T) {
+	nat := naturalPerMomentum(t)
+	l, cfg, cur, _, _ := pairedRun(t)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	cur.accept(1, othersOf(nat[:1]))
+	cur.acceptedErr = errors.New("znnd down")
+	cfg.MaxPendingBatches = 1
+	l = startRun(t, cfg, l.src, &countingDomain{})
+	if err := l.exit(); !errors.Is(err, recovery.ErrSourceUnavailable) || errors.Is(err, recovery.ErrHalted) {
+		t.Fatalf("Run = %v, want ErrSourceUnavailable", err)
 	}
 }

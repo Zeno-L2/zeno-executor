@@ -320,8 +320,10 @@ func checkContiguous(w []MomentumRef) error {
 // pos when its embedded Position has a higher MomentumHeight or a
 // higher LastInputSeq. A committed snapshot above pos exceeds it on
 // both fields: every commit records at least one batch and a batch
-// never has zero inputs, so LastInputSeq strictly increases across
-// commits exactly as MomentumHeight does. Both comparisons are kept so
+// never has zero inputs, so LastInputSeq increases across commits as
+// MomentumHeight does. Only a commit that replaces records and holds no
+// further input leaves both as they are, and dropRenumbered removes the
+// snapshots it replaces. Both comparisons are kept so
 // the rule is total over whatever is on disk, since ListSnapshots
 // returns files rather than a commit history, and a file that exceeds
 // pos on one field only is not a valid rollback target under any
@@ -833,9 +835,10 @@ func (s *ReceiptStore) Get(daHash types.Hash) ([]byte, error) {
 //
 // A window argument that is not itself ascending and contiguous, or a non-empty one that does not
 // end at pos, is an error, returned before anything at all is written. An empty window argument
-// is a path only this package's tests take, since the runtime always commits the follower's own
-// ring; it leaves the recorded window as it was, and the continuity check's cursor fallback
-// absorbs the unanchored result.
+// leaves the recorded window as it was. The runtime passes one for a re-cut it commits at the
+// position committed before, which the recorded window ends at; otherwise it commits the
+// follower's own ring. In any other case the continuity check's cursor fallback absorbs the
+// unanchored result.
 func Commit(cfg Config, store *state.Store, pos Position, records []BatchRecord, window []MomentumRef) error {
 	if err := cfg.validate(0); err != nil {
 		return err

@@ -95,13 +95,13 @@ func TestFollowAfterRestartBeforeTheForeignBatchFinalizes(t *testing.T) {
 
 // TestFollowAfterRestartPastAFinalizedForeignBatchCommitsWithoutAnInput
 // restarts twice. The first restart re-cuts own batches 0 and 1 to the
-// accepted batch and commits it with the next momentum, which has no
-// input of the domain. The second restart has nothing left to follow,
-// and the inputs of the momentum after that form batch 1.
+// accepted batch and commits it, although the chain does not go on. The
+// second restart has nothing left to follow, and the next momentum's
+// inputs form batch 1.
 func TestFollowAfterRestartPastAFinalizedForeignBatchCommitsWithoutAnInput(t *testing.T) {
+	nat := naturalPerMomentum(t)
 	accepted, cfg, _, src := supersededAndFinalized(t)
 	l := startRun(t, cfg, src, &countingDomain{})
-	src.set(quietAtFive(), 5+cfg.ConfirmationDepth)
 	waitNextBatchID(t, cfg, 1)
 	if err := l.stop(); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -110,14 +110,12 @@ func TestFollowAfterRestartPastAFinalizedForeignBatchCommitsWithoutAnInput(t *te
 	requireNoRecord(t, cfg, 1)
 
 	l = startRun(t, cfg, src, &countingDomain{})
-	l.step(quietAtFive(), 6+cfg.ConfirmationDepth)
+	l.step(variedChain(15), 5+cfg.ConfirmationDepth)
 	if err := l.stop(); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	requireExactRecord(t, cfg, 0, accepted)
-	if next, ok := recordAt(t, cfg, 1); !ok || next.PreStateRoot != accepted.PostStateRoot || next.FirstInputSeq <= accepted.LastInputSeq {
-		t.Fatalf("record 1 = %t inputs %d-%d, want the inputs of height 6", ok, next.FirstInputSeq, next.LastInputSeq)
-	}
+	requireRecordInputs(t, cfg, 1, nat[4])
 	if got := nextBatchIDOf(t, cfg); got != 2 {
 		t.Fatalf("cursor NextBatchID = %d, want 2", got)
 	}

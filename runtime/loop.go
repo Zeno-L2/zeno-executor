@@ -248,19 +248,30 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 					}
 					continue
 				}
-				sourceFailures = 0
 				l.chainNext = n
-				// Accepted batches are followed also when there is no
-				// room for a further one: when another member's stand in
-				// the place of this executor's, none that it holds can be
-				// sent before the re-cut.
-				l.boundary.stop = l.above() >= l.cfg.MaxPendingBatches
-				if l.boundary.stop && l.checked >= min(n, l.pos.NextBatchID) {
-					if !sleep(ctx, pollInterval) {
+				if l.above() >= l.cfg.MaxPendingBatches {
+					followed, err := l.followWithoutRoom()
+					if errors.Is(err, errFollowSource) {
+						sourceFailures++
+						if sourceFailures >= policy.SourceAttempts {
+							return fmt.Errorf("%w: accepted-entry source failed %d times in a row: %w", recovery.ErrSourceUnavailable, sourceFailures, err)
+						}
+						if !sleep(ctx, policy.SourceInterval) {
+							return nil
+						}
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					sourceFailures = 0
+					if !followed && !sleep(ctx, pollInterval) {
 						return nil
 					}
 					continue
 				}
+				sourceFailures = 0
+				l.boundary.stop = false
 			}
 		}
 
@@ -437,28 +448,47 @@ func (l *loop) above() uint64 {
 	return total - l.chainNext
 }
 
+// followWithoutRoom follows accepted batches while there is no room for
+// a further one, and commits a re-cut that follows from it. It builds
+// nothing. When another member's batches stand in the place of this
+// executor's, none that it holds can be sent before the re-cut, so
+// waiting for room would wait for somebody else. It reports whether
+// there were accepted batches to compare.
+func (l *loop) followWithoutRoom() (bool, error) {
+	if l.checked >= min(l.chainNext, l.pos.NextBatchID) {
+		return false, nil
+	}
+	if err := l.follow(); err != nil {
+		return false, err
+	}
+	return true, l.commitStep()
+}
+
 // commitStep commits the pending records when the follower is at a safe boundary: it holds no
 // input it has read but not returned, and the driver holds no carried record — a carried input
 // has already been emitted, so the last emitted index would exceed the last pending record's
-// LastInputSeq. A re-cut right after a start has emitted nothing, and commits when it holds every
-// committed input. Otherwise the records stay pending and the next boundary commits them; nothing
+// LastInputSeq. Otherwise the records stay pending and the next boundary commits them; nothing
 // is lost, since an uncommitted batch's inputs are re-derived after a crash.
+//
+// Until the follower has emitted an input, what is pending is a re-cut of committed batches. It
+// commits when it holds every committed input, at the committed position when the follower has no
+// checkpoint of its own yet.
 func (l *loop) commitStep() error {
 	if len(l.pending) == 0 {
 		return nil
 	}
 	last := l.pending[len(l.pending)-1].c
 	cp, ok := l.follower.Checkpoint()
-	if !ok {
-		return nil
-	}
+	recent := l.follower.RecentMomenta()
 	emitted, have := l.follower.LastEmittedIndex()
 	if !have {
-		// The follower has emitted nothing since the start, so what is
-		// pending is a re-cut of the committed batches.
 		emitted = l.pos.LastInputSeq
+		if !ok {
+			cp = ledger.Checkpoint{Height: l.pos.MomentumHeight, Hash: l.pos.MomentumHash, NextOrdinal: l.pos.NextOrdinal, Trail: l.pos.Trail}
+			recent, ok = nil, true
+		}
 	}
-	if emitted != last.LastInputSeq {
+	if !ok || emitted != last.LastInputSeq {
 		return nil
 	}
 
@@ -471,7 +501,6 @@ func (l *loop) commitStep() error {
 		Trail:          cp.Trail,
 		NextBatchID:    last.BatchID + 1,
 	}
-	recent := l.follower.RecentMomenta()
 	window := make([]recovery.MomentumRef, len(recent))
 	for i, m := range recent {
 		window[i] = recovery.MomentumRef{Height: m.Height, Hash: m.Hash}
