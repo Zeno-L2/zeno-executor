@@ -667,3 +667,55 @@ func TestFollowComesBeforeAnAlignedBatch(t *testing.T) {
 	}
 	requireRecord(t, cfg, 4, nat[4])
 }
+
+// TestFollowWithoutRoomForABatch restarts an executor that holds
+// batches 0 (heights 1..2) and 1 (heights 3..4) with room for one batch
+// above Settlement's nextBatchId, which another member's batch 0 over
+// height 1 made 1. There is no room for a further batch, and following
+// the accepted one must not wait for it: until the re-cut, no batch this
+// executor holds can be sent.
+func TestFollowWithoutRoomForABatch(t *testing.T) {
+	nat, paired := naturalPerMomentum(t), naturalPaired(t)
+	l, cfg, cur, _, _ := pairedRun(t)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	cur.accept(1, othersOf(nat[:1]))
+	cfg.MaxPendingBatches = 1
+	var events followLog
+	events.attach(&cfg)
+	l = startRun(t, cfg, l.src, &countingDomain{})
+	l.src.set(quietAtFive(), 5+cfg.ConfirmationDepth)
+	l.waitFor("the re-cut reported", func() bool { return events.has("commit [0 1 2]") && !recutPresent(t, cfg) })
+	requireExactRecord(t, cfg, 0, nat[0])
+	requireRecord(t, cfg, 1, nat[1])
+	requireRecord(t, cfg, 2, paired[1])
+
+	// The rest of its own batches are accepted, so there is room again.
+	c1, _ := recordAt(t, cfg, 1)
+	c2, _ := recordAt(t, cfg, 2)
+	cur.accept(3, append(othersOf(nat[:1]), entriesOf([]codec.BatchCommitment{c1, c2})...))
+	l.src.set(quietAtFive(), 6+cfg.ConfirmationDepth)
+	waitNextBatchID(t, cfg, 4)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+// TestFollowMakesRoomForABatch is TestFollowWithoutRoomForABatch with
+// another member's batch 0 over heights 1 to 4. The re-cut leaves this
+// executor nothing above Settlement's nextBatchId, so it goes on with
+// its next input.
+func TestFollowMakesRoomForABatch(t *testing.T) {
+	accepted, cfg, _, src := supersededAndFinalized(t)
+	cfg.MaxPendingBatches = 1
+	l := startRun(t, cfg, src, &countingDomain{})
+	src.set(quietAtFive(), 5+cfg.ConfirmationDepth)
+	waitNextBatchID(t, cfg, 1)
+	requireExactRecord(t, cfg, 0, accepted)
+	src.set(quietAtFive(), 6+cfg.ConfirmationDepth)
+	waitNextBatchID(t, cfg, 2)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}

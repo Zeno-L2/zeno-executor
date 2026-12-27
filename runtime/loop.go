@@ -49,7 +49,7 @@ var commitInputInterval = 1024
 //
 // stop forces the same boundary as the interval does, at the next checkpoint. The loop sets it
 // while the batches above Settlement's nextBatchId have reached MaxPendingBatches and clears it
-// once the cursor shows room.
+// once the cursor, or a re-cut into fewer batches, shows room.
 //
 // While align is set the loop is building a batch Settlement already accepted, which closes only
 // at its accepted lastInputSeq; a fire could not close it and would only cost a pollInterval
@@ -228,7 +228,9 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 			return nil
 		}
 
-		if l.above() >= l.cfg.MaxPendingBatches {
+		if l.above() < l.cfg.MaxPendingBatches {
+			l.boundary.stop = false
+		} else {
 			if len(l.pending) > 0 {
 				l.boundary.stop = true
 			} else {
@@ -248,13 +250,17 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 				}
 				sourceFailures = 0
 				l.chainNext = n
-				if l.above() >= l.cfg.MaxPendingBatches {
+				// Accepted batches are followed also when there is no
+				// room for a further one: when another member's stand in
+				// the place of this executor's, none that it holds can be
+				// sent before the re-cut.
+				l.boundary.stop = l.above() >= l.cfg.MaxPendingBatches
+				if l.boundary.stop && l.checked >= min(n, l.pos.NextBatchID) {
 					if !sleep(ctx, pollInterval) {
 						return nil
 					}
 					continue
 				}
-				l.boundary.stop = false
 			}
 		}
 
