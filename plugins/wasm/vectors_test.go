@@ -1136,7 +1136,7 @@ func TestGenerateVectors(t *testing.T) {
 
 	specs := spineVectors(t)
 	specs = append(specs, callVectors(t)...)
-	deploySpecs := deployVectors(t)
+	deploySpecs := append(deployVectors(t), acceptedVectors(t)...)
 	unsupported := unsupportedVector()
 	unsupported.SourceAccountBlockHash = sourceHash(unsupported.ID)
 	for _, group := range [][]vectorSpec{specs, deploySpecs} {
@@ -1255,7 +1255,7 @@ func assertChainedRoots(t *testing.T, vectors []vectorJSON, pairs [][2]string) {
 // module bytes, is what stops a hand-edited gas_used or receipt_hex being laundered through a
 // regeneration. Stdlib SHA-256, not the protocol's SHA3-256: this is a repository integrity
 // check, not a consensus value.
-const vectorFileDigest = "4e2f6e9cad036e2d75940aa28d42d7e8e8af96b3fcee632c112ea97af01a8058"
+const vectorFileDigest = "4de64f9228aa98497e577990b595b04e9cedf8531c4f0fa6005135c946186d60"
 
 // TestVectorFileDigest fails loudly if the artifact's bytes changed.
 func TestVectorFileDigest(t *testing.T) {

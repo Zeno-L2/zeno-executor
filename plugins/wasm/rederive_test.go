@@ -5001,6 +5001,166 @@ func checkCVGASLIMIT1(t *testing.T, vec vectorJSON) {
 	}
 }
 
+// returnData asserts SUCCESS and a blob that trips nothing, and returns
+// the ReturnData the vector's ExecutionResult has.
+func returnData(t *testing.T, vec vectorJSON) []byte {
+	t.Helper()
+	checkConditions(t, vec, "SUCCESS", noConditions())
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("%s: DecodeExecutionResult: %v", vec.ID, err)
+	}
+	return er.ReturnData
+}
+
+func requireReturnData(t *testing.T, vec vectorJSON, want []byte) {
+	t.Helper()
+	if got := returnData(t, vec); !bytes.Equal(got, want) {
+		t.Fatalf("%s: ReturnData = %x, want %x", vec.ID, got, want)
+	}
+}
+
+// checkCVLEN1 is the CV-LEN-1 invariant: -1 for "missing", which
+// pre_state does not have, and 0 for "empty", whose value is empty there.
+func checkCVLEN1(t *testing.T, vec vectorJSON) {
+	requireReturnData(t, vec, cat(bytes.Repeat([]byte{0xFF}, 8), make([]byte, 8)))
+	checkModuleHas(t, vec, []byte("missingempty"))
+	contractID := mustHex(t, vec.Receipt.ContractID)
+	if value, ok := vec.PreState[hex.EncodeToString(crypto.Hash(contractID, []byte("empty")))]; !ok || value != "" {
+		t.Fatalf("%s: pre_state has %q, %v for \"empty\", want a value of no bytes", vec.ID, value, ok)
+	}
+	if _, ok := vec.PreState[hex.EncodeToString(crypto.Hash(contractID, []byte("missing")))]; ok {
+		t.Fatalf("%s: pre_state has the key \"missing\"", vec.ID)
+	}
+	one := hx(t, "41 41 41 10 37")
+	checkPathGas(t, vec, 1, 2*module.HostCost(module.HostStorageLen, 0), cat(one, one, hx(t, "42 0B")))
+}
+
+// checkCVREAD8 is the CV-READ-8 invariant: the out buffer is as long as
+// the value, which is returned with the result 8.
+func checkCVREAD8(t *testing.T, vec vectorJSON) {
+	value := requireValue8(t, vec)
+	requireReturnData(t, vec, cat(value, []byte{8, 0, 0, 0, 0, 0, 0, 0}))
+	checkModuleHas(t, vec, cat(constI32(8), []byte{0x10, 0x00})) // out_len, then the call
+	checkPathGas(t, vec, 1, module.HostCost(module.HostStorageRead, 8), hx(t, "41 41 41 41 41 10 37 42 0B"))
+}
+
+// checkCVFRAME4 is the CV-FRAME-4 invariant: ReturnData is 0 and the
+// length of input_frame_hex.
+func checkCVFRAME4(t *testing.T, vec vectorJSON) {
+	want := binary.LittleEndian.AppendUint32(make([]byte, 4), uint32(len(mustHex(t, vec.InputFrameHex))))
+	requireReturnData(t, vec, want)
+	checkPathGas(t, vec, 1, 0, hx(t, "41 20 36 41 20 36 42 0B"))
+}
+
+// checkCVRTLBLOB4 is the CV-RTL-BLOB-4 invariant: run's body is
+// i64.const 0, and the metered gas is all that is charged.
+func checkCVRTLBLOB4(t *testing.T, vec vectorJSON) {
+	checkTrapRow(t, vec, hx(t, "00 42 00 0B"), hx(t, "42 0B"), 0)
+}
+
+// checkCVGASLAST4 is the CV-GAS-LAST-4 invariant: the charge of
+// unreachable ends the budget, and the status is the trap's.
+func checkCVGASLAST4(t *testing.T, vec vectorJSON) {
+	checkTrapRow(t, vec, hx(t, "00 00 0B"), hx(t, "00"), 0)
+	if vec.GasUsed != *vec.Input.PlasmaLimit {
+		t.Fatalf("%s: gas_used = %d, want plasma_limit %d", vec.ID, vec.GasUsed, *vec.Input.PlasmaLimit)
+	}
+}
+
+// checkCVGLOBALS1 is the CV-GLOBALS-1 invariant: three globals, whose
+// charge of 9 each checkPathGas takes from the artifact.
+func checkCVGLOBALS1(t *testing.T, vec vectorJSON) {
+	requireReturnData(t, vec, []byte{5, 0, 0, 0, 0, 0, 0, 0})
+	requireCount(t, vec, 6, 3)
+	if got := loadTableMeter(t).perGlobal; got != 9 {
+		t.Fatalf("%s: per_global = %d, want 9", vec.ID, got)
+	}
+	checkPathGas(t, vec, 1, 0, hx(t, "41 24 41 23 36 41 23 36 42 0B"))
+}
+
+// checkCVOPCODES1 is the CV-OPCODES-1 invariant: no opcode of the gas
+// table is without a case, each case returns the value written down for
+// it, and gas_used is the artifact's price of what the call executes.
+func checkCVOPCODES1(t *testing.T, vec vectorJSON) {
+	cases := opcodeCases()
+	if missing := uncovered(cases); len(missing) != 0 {
+		t.Fatalf("%s: no case for the opcodes %x", vec.ID, missing)
+	}
+	got := returnData(t, vec)
+	for _, c := range cases {
+		if c.dead {
+			continue
+		}
+		if len(got) < 8 {
+			t.Fatalf("%s: ReturnData ends before opcode 0x%02X", vec.ID, c.op)
+		}
+		if value := binary.LittleEndian.Uint64(got); value != c.value {
+			t.Errorf("%s: opcode 0x%02X returns %#x, want %#x", vec.ID, c.op, value, c.value)
+		}
+		got = got[8:]
+	}
+	if len(got) != 0 {
+		t.Fatalf("%s: %d bytes of ReturnData too many", vec.ID, len(got))
+	}
+	checkTraceGas(t, vec, 1, 0, opcodeTrace(cases))
+}
+
+// checkCVCUSTODY12 pins a borrow through every byte of a balance.
+func checkCVCUSTODY12(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	er, assets := custodyRow(t, vec)
+	if len(assets) != 1 {
+		t.Fatalf("CV-CUSTODY-12: custody assets %v, want one", assets)
+	}
+	half := new(big.Int).Lsh(big.NewInt(1), 255)
+	contractID := mustHex(t, vec.Receipt.ContractID)
+	leaf := vec.PreState[hex.EncodeToString(crypto.Hash(contractID, []byte{0x00, 0x06}, mustHex(t, assets[0])))]
+	if new(big.Int).SetBytes(mustHex(t, leaf)).Cmp(half) != 0 {
+		t.Fatalf("CV-CUSTODY-12: pre_state balance %s, want 2^255", leaf)
+	}
+	requireCustodyDiff(t, vec, er, map[string]*big.Int{assets[0]: new(big.Int).Sub(half, big.NewInt(1))})
+	requireCustodyWitness(t, vec, assets, nil)
+}
+
+func checkCVMEMMAX2(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	requireSection(t, vec, 5, hx(t, "01 01 40 40"))
+}
+
+// checkCVEXPORTOTHER1 is the CV-EXPORT-OTHER-1 invariant: one export of
+// each kind beside memory and run, the global an immutable i32 and the
+// table with a maximum.
+func checkCVEXPORTOTHER1(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	requireSection(t, vec, 4, hx(t, "01 70 01 01 01"))
+	requireSection(t, vec, 6, hx(t, "01 7F 00 41 00 0B"))
+	exports := sectionOf(t, vec, 7)
+	for _, want := range [][]byte{cat([]byte("\x05table"), []byte{0x01, 0x00}), cat([]byte("\x0b__heap_base"), []byte{0x03, 0x00}), cat([]byte("\x05again"), []byte{0x00, 0x00})} {
+		if !bytes.Contains(exports, want) {
+			t.Fatalf("%s: the export section has no %q", vec.ID, want)
+		}
+	}
+}
+
+// checkCVQUOTA10 is the CV-QUOTA-10 invariant: no quota leaf before, and
+// one with the bytes bought and nothing used after.
+func checkCVQUOTA10(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	quotaKey, _, _ := quotaLeaf(t, vec)
+	if _, ok := vec.PreState[quotaKey]; ok {
+		t.Fatalf("%s: pre_state has a quota leaf", vec.ID)
+	}
+	er, err := codec.DecodeExecutionResult(mustHex(t, vec.ExecutionResultBlobHex), codec.Phase1RuntimeConfig())
+	if err != nil {
+		t.Fatalf("%s: DecodeExecutionResult: %v", vec.ID, err)
+	}
+	want := hx(t, "00 00 00 00 00 00 10 00 00 00 00 00 00 00 00 00")
+	if len(er.StateDiff) != 1 || hex.EncodeToString(er.StateDiff[0].Key[:]) != quotaKey || !bytes.Equal(er.StateDiff[0].Value, want) {
+		t.Fatalf("%s: StateDiff = %x, want the quota leaf %x alone", vec.ID, er.StateDiff, want)
+	}
+}
+
 // checkDeployerRefund is the shared invariant of the
 // CV-DEPLOYER-REFUND-2 to -5 vectors: a deposit of 7 sent as input kind
 // kind ends in status, and the shape's checks hold its full refund at
@@ -5620,6 +5780,17 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-GAS-LAST-2":                  checkCVGASLAST2,
 	"CV-GAS-LAST-3":                  checkCVGASLAST3,
 	"CV-GAS-LIMIT-1":                 checkCVGASLIMIT1,
+	"CV-LEN-1":                       checkCVLEN1,
+	"CV-READ-8":                      checkCVREAD8,
+	"CV-FRAME-4":                     checkCVFRAME4,
+	"CV-RTL-BLOB-4":                  checkCVRTLBLOB4,
+	"CV-GAS-LAST-4":                  checkCVGASLAST4,
+	"CV-GLOBALS-1":                   checkCVGLOBALS1,
+	"CV-OPCODES-1":                   checkCVOPCODES1,
+	"CV-CUSTODY-12":                  checkCVCUSTODY12,
+	"CV-MEM-MAX-2":                   checkCVMEMMAX2,
+	"CV-EXPORT-OTHER-1":              checkCVEXPORTOTHER1,
+	"CV-QUOTA-10":                    checkCVQUOTA10,
 	"CV-DEPLOYER-REFUND-2":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "UNAUTHORIZED") },
 	"CV-DEPLOYER-REFUND-3":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "VALIDATION_FAILED") },
 	"CV-DEPLOYER-REFUND-4":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "VALIDATION_FAILED") },

@@ -364,6 +364,17 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-GAS-LIMIT-1` | a `plasma_limit` of exactly `max_input_gas` (100,000,000) is admitted: `SUCCESS` |
 | `CV-CHUNKED-CALL-2` | a kind-8 call whose assembled bytes are one fewer than its `total_size`: `VALIDATION_FAILED` at `gas_used` 0, the contract does not run, and `code_hash` is the contract's |
 | `CV-CHUNKED-CALL-3` | a kind-8 call whose assembled bytes do not hash to its `payload_hash`: the same outcome as `CV-CHUNKED-CALL-2` |
+| `CV-LEN-1` | `storage_len` returns `-1` for an absent key and `0` for a key whose value is empty: `SUCCESS`, and `ReturnData` is the two results, little-endian |
+| `CV-READ-8` | `storage_read` into an out buffer of exactly the value's 8 bytes returns 8: `SUCCESS`, and `ReturnData` is the value and the result, little-endian |
+| `CV-FRAME-4` | `run` is called with 0 and the length of the frame: `SUCCESS`, and `ReturnData` is its two parameters, little-endian |
+| `CV-RTL-BLOB-4` | `run` returns `0`, a blob of no bytes: it is not negative, so this is no `REVERT`, and it does not decode, so `RUNTIME_FAULT` at the metered gas |
+| `CV-GAS-LAST-4` | `unreachable` whose charge takes the last unit of the `plasma_limit`: `RUNTIME_FAULT`, not `OUT_OF_GAS`, because the gas counter is 0 and not negative |
+| `CV-GLOBALS-1` | a contract with three globals sets the last to 5 and returns the last and the first: `SUCCESS`, `ReturnData` is 5 and 0, and the load charge has `instantiate.per_global` for each of the three |
+| `CV-OPCODES-1` | a contract with one function for each opcode of the gas table calls all of them but the one of `unreachable`: `SUCCESS`, and `ReturnData` is what each returns, a little-endian `u64` |
+| `CV-CUSTODY-12` | a withdrawal of 1 from a balance of 2^255 leaves 2^255 - 1: the borrow crosses all 32 bytes |
+| `CV-MEM-MAX-2` | a deploy of a module declaring exactly `MaxMemory` (64) initial pages and the same maximum succeeds |
+| `CV-EXPORT-OTHER-1` | a deploy of a module whose table declares a maximum equal to its minimum, and that also exports the table, an immutable `i32` global and `run` under another name, succeeds |
+| `CV-QUOTA-10` | the first BuyStorage of a contract, which has no quota leaf: purchased is the bytes bought and used is 0 |
 | `CV-MEM-MIN-1` | a deploy of a module declaring 65 initial pages, one above `MaxMemory`, is `VALIDATION_FAILED` |
 | `CV-STRUCT-TYPES-1` | a deploy of a module declaring `MaxTypeCount` + 1 (1,025) function types is `VALIDATION_FAILED` |
 | `CV-STRUCT-TYPEPARAMS-1` | a deploy of a module declaring an unused function type with `MaxTypeParams` + 1 (1,001) parameters is `VALIDATION_FAILED`, though the type section's total stays under `MaxTotalParams` |
