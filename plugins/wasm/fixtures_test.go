@@ -65,7 +65,10 @@ type wasmModuleSpec struct {
 	MemoryPages uint32
 	MemoryMax   uint32 // the memory's declared maximum in pages; 0 declares none
 	TableMin    uint32
+	TableMax    uint32 // the table's declared maximum; 0 declares none
 	Globals     uint32
+	ConstGlobal bool   // the globals are immutable
+	RawGlobals  []byte // the global section's payload, in place of Globals
 	Exports     []wasmExport
 	Start       *uint32 // the start function's index; nil emits no start section
 	Elements    []wasmElem
@@ -114,6 +117,10 @@ func buildWasmModule(spec wasmModuleSpec) []byte {
 		tableSec := appendVarU32(nil, 1)        // one table
 		tableSec = append(tableSec, 0x70, 0x00) // funcref, min-only limits
 		tableSec = appendVarU32(tableSec, spec.TableMin)
+		if spec.TableMax > 0 {
+			tableSec = appendVarU32([]byte{0x01, 0x70, 0x01}, spec.TableMin)
+			tableSec = appendVarU32(tableSec, spec.TableMax)
+		}
 		out = append(out, section(4, tableSec)...)
 	}
 
@@ -127,9 +134,17 @@ func buildWasmModule(spec wasmModuleSpec) []byte {
 	if spec.Globals > 0 {
 		globalSec := appendVarU32(nil, spec.Globals)
 		for i := uint32(0); i < spec.Globals; i++ {
-			globalSec = append(globalSec, 0x7F, 0x01, 0x41, 0x00, 0x0B) // mutable i32 = 0
+			mutable := byte(0x01)
+			if spec.ConstGlobal {
+				mutable = 0x00
+			}
+			globalSec = append(globalSec, 0x7F, mutable, 0x41, 0x00, 0x0B) // i32 = 0
 		}
 		out = append(out, section(6, globalSec)...)
+	}
+
+	if spec.RawGlobals != nil {
+		out = append(out, section(6, spec.RawGlobals)...)
 	}
 
 	if len(spec.Exports) > 0 {

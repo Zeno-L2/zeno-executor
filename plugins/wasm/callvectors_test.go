@@ -2079,6 +2079,252 @@ func callVectors(t *testing.T) []vectorSpec {
 		})
 	}
 
+	specs = append(specs, boundaryVectors(t, nextIndex)...)
+	specs = append(specs, interfaceVectors(t, nextIndex)...)
+
+	return specs
+}
+
+// interfaceVectors returns the vectors for what a contract is given: the
+// parameters of run, what the host functions return, its globals and each
+// opcode. It draws their indices from nextIndex.
+func interfaceVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	var specs []vectorSpec
+	add := func(id, purpose string, status codec.Status, build func(idx uint64, v *vectorSpec)) {
+		idx := nextIndex()
+		v := vectorSpec{
+			ID:         id,
+			Purpose:    purpose,
+			Shape:      "call",
+			BatchID:    2,
+			Ctx:        stdCtx(idx),
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
+			ContractID: cid2,
+			WantStatus: status,
+		}
+		build(idx, &v)
+		specs = append(specs, v)
+	}
+	// returning returns a blob with n bytes of ReturnData and the address
+	// they have when the blob is at blobOffset.
+	returning := func(idx uint64, n int) (blob []byte, at uint32) {
+		sentinel := bytes.Repeat([]byte{0xEE}, n)
+		blob = encodeEffects(t, codec.ContractEffects{Version: codec.ExecutionResultVersion, GlobalInputIndex: idx, ReturnData: sentinel})
+		if c := bytes.Count(blob, sentinel); c != 1 {
+			t.Fatalf("the sentinel occurs %d times in the blob, want 1", c)
+		}
+		return blob, blobOffset + uint32(bytes.Index(blob, sentinel))
+	}
+	// store is an instruction that writes what value leaves to at.
+	store := func(op, align byte, at uint32, value ...[]byte) []byte {
+		return cat(constI32(int64(at)), cat(value...), []byte{op, align, 0x00})
+	}
+	const keyOffset = 4096
+	zero := []byte{0x00}
+
+	add("CV-LEN-1", "`storage_len` returns `-1` for an absent key and `0` for a key whose value is empty: `SUCCESS`, and `ReturnData` is the two results, little-endian",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			blob, at := returning(idx, 16)
+			length := func(key, n int64) []byte { return cat(constI32(key), constI32(n), []byte{0x10, 0x00}) }
+			body := cat(store(0x37, 3, at, length(keyOffset, 7)), store(0x37, 3, at+8, length(keyOffset+7, 5)), returnBlobBody(blobOffset, len(blob)))
+			v.Module = buildWasmModule(runModuleSpec([]string{"storage_len"}, 1, zero, body,
+				[]dataSeg{{offset: blobOffset, bytes: blob}, {offset: keyOffset, bytes: []byte("missingempty")}}))
+			v.ExtraPreState = map[domain.Path][]byte{derive(cid2, []byte("empty")): {}}
+		})
+	add("CV-READ-8", "`storage_read` into an out buffer of exactly the value's 8 bytes returns 8: `SUCCESS`, and `ReturnData` is the value and the result, little-endian",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			blob, at := returning(idx, 16)
+			read := readCallPrefix(keyOffset, 6, at, 8)
+			body := cat(store(0x37, 3, at+8, read), returnBlobBody(blobOffset, len(blob)))
+			v.Module = buildWasmModule(runModuleSpec([]string{"storage_read"}, 1, zero, body,
+				[]dataSeg{{offset: blobOffset, bytes: blob}, {offset: keyOffset, bytes: []byte("value8")}}))
+			v.ExtraPreState = map[domain.Path][]byte{derive(cid2, []byte("value8")): {1, 2, 3, 4, 5, 6, 7, 8}}
+		})
+	add("CV-FRAME-4", "`run` is called with 0 and the length of the frame: `SUCCESS`, and `ReturnData` is its two parameters, little-endian",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			blob, at := returning(idx, 8)
+			v.Args = codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, Payload: []byte{0xCA, 0xFE, 0x01}}
+			v.Module = blobModuleBody(blob, cat(store(0x36, 2, at, []byte{0x20, 0x00}), store(0x36, 2, at+4, []byte{0x20, 0x01}), returnBlobBody(blobOffset, len(blob))))
+		})
+	add("CV-RTL-BLOB-4", "`run` returns `0`, a blob of no bytes: it is not negative, so this is no `REVERT`, and it does not decode, so `RUNTIME_FAULT` at the metered gas",
+		codec.StatusRuntimeFault, func(_ uint64, v *vectorSpec) {
+			v.Module = buildWasmModule(runModuleSpec(nil, 1, zero, []byte{0x42, 0x00, 0x0B}, nil))
+		})
+	add("CV-GAS-LAST-4", "`unreachable` whose charge takes the last unit of the `plasma_limit`: `RUNTIME_FAULT`, not `OUT_OF_GAS`, because the gas counter is 0 and not negative",
+		codec.StatusRuntimeFault, func(_ uint64, v *vectorSpec) {
+			v.Module = buildWasmModule(runModuleSpec(nil, 1, zero, []byte{0x00, 0x0B}, nil))
+			v.Args = codec.CallL2Args{TargetContract: cid2, PlasmaLimit: loadCostOf(t, v.Module) + module.InitialMemoryCost(1) + costOf(t, 0x00)}
+		})
+	add("CV-GLOBALS-1", "a contract with three globals sets the last to 5 and returns the last and the first: `SUCCESS`, `ReturnData` is 5 and 0, and the load charge has `instantiate.per_global` for each of the three",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			blob, at := returning(idx, 8)
+			spec := runModuleSpec(nil, 1, zero, cat(constI32(5), []byte{0x24, 0x02},
+				store(0x36, 2, at, []byte{0x23, 0x02}), store(0x36, 2, at+4, []byte{0x23, 0x00}), returnBlobBody(blobOffset, len(blob))),
+				[]dataSeg{{offset: blobOffset, bytes: blob}})
+			spec.Globals = 3
+			v.Module = buildWasmModule(spec)
+		})
+	add("CV-OPCODES-1", "a contract with one function for each opcode of the gas table calls all of them but the one of `unreachable`: `SUCCESS`, and `ReturnData` is what each returns, a little-endian `u64`",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			cases := opcodeCases()
+			blob, at := returning(idx, 8*(len(cases)-1))
+			v.Module = opcodeModule(cases, blob, at)
+		})
+	add("CV-CUSTODY-12", "a withdrawal of 1 from a balance of 2^255 leaves 2^255 - 1: the borrow crosses all 32 bytes",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			v.Module = blobModule(encodeEffects(t, codec.ContractEffects{
+				Version:          codec.ExecutionResultVersion,
+				GlobalInputIndex: idx,
+				Outbox:           []codec.OutboxMessage{withdrawal(idx, 0, testAsset(), 1)},
+			}))
+			v.ExtraPreState = seedCustody(t, cid2, nil, map[codec.AssetID]*big.Int{testAsset(): new(big.Int).Lsh(big.NewInt(1), 255)})
+			v.WithdrawalCaps = capTable{testAsset(): u256(1)}
+		})
+
+	// longKey is a contract that returns what storage_len gives for a key
+	// of n bytes "k".
+	longKey := func(n int) func(idx uint64, v *vectorSpec) {
+		return func(idx uint64, v *vectorSpec) {
+			blob, at := returning(idx, 8)
+			body := cat(store(0x37, 3, at, constI32(keyOffset), constI32(int64(n)), []byte{0x10, 0x00}), returnBlobBody(blobOffset, len(blob)))
+			v.Module = buildWasmModule(runModuleSpec([]string{"storage_len"}, 1, zero, body,
+				[]dataSeg{{offset: blobOffset, bytes: blob}, {offset: keyOffset, bytes: bytes.Repeat([]byte("k"), n)}}))
+			v.ExtraPreState = map[domain.Path][]byte{derive(cid2, bytes.Repeat([]byte("k"), n)): {1, 2, 3, 4, 5}}
+		}
+	}
+	add("CV-LEN-2", "`storage_len` takes a key of exactly `MaxStateKeySize` (32) bytes: `SUCCESS`, and `ReturnData` is the value's length, 5",
+		codec.StatusSuccess, longKey(codec.MaxStateKeySize))
+	add("CV-LEN-3", "`storage_len` traps on a key of 33 bytes: `RUNTIME_FAULT` at the metered gas with the base charge, and the key is not witnessed",
+		codec.StatusRuntimeFault, longKey(codec.MaxStateKeySize+1))
+
+	return specs
+}
+
+// boundaryVectors returns the vectors for the last value each bound
+// admits, and for a kind-8 call whose bytes are not the ones it
+// declares, drawing their indices from nextIndex.
+func boundaryVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
+	t.Helper()
+
+	var specs []vectorSpec
+	add := func(id, purpose string, status codec.Status, build func(idx uint64, v *vectorSpec)) {
+		idx := nextIndex()
+		v := vectorSpec{
+			ID:         id,
+			Purpose:    purpose,
+			Shape:      "call",
+			BatchID:    2,
+			Ctx:        stdCtx(idx),
+			Args:       codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit},
+			ContractID: cid2,
+			WantStatus: status,
+		}
+		build(idx, &v)
+		specs = append(specs, v)
+	}
+	// metered is what a one-page module pays before step 6: ops are the
+	// opcodes its run executes and n is the length of the blob it returns.
+	metered := func(mod []byte, n int, ops ...byte) uint64 {
+		return loadCostOf(t, mod) + module.InitialMemoryCost(1) + costOf(t, ops...) + module.ResultBlobCost(n)
+	}
+
+	add("CV-RTL-BLOB-3", "a blob of exactly `MaxResultBlob` (65,536) bytes passes step 0: its bytes are zero, so it does not decode and the status is `RUNTIME_FAULT`, not `RESULT_TOO_LARGE`, with the result-blob charge paid",
+		codec.StatusRuntimeFault, func(_ uint64, v *vectorSpec) {
+			v.Module = buildWasmModule(runModuleSpec(nil, 2, []byte{0x00}, returnBlobBody(blobOffset, MaxResultBlob), nil))
+		})
+	add("CV-RTL-RETURN-2", "`ReturnData` of exactly `max_return_data` (4,096) bytes is `SUCCESS`",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			v.Module = blobModule(encodeEffects(t, codec.ContractEffects{
+				Version:          codec.ExecutionResultVersion,
+				GlobalInputIndex: idx,
+				ReturnData:       bytes.Repeat([]byte{0xAB}, codec.MaxReturnData),
+			}))
+		})
+	add("CV-RTL-RESULT-2", "the call of `CV-RTL-RESULT-1` without its deposit: the `ExecutionResult` has exactly `max_execution_result` (32,768) bytes, so `SUCCESS`",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			k2Len := int(codec.Phase1RuntimeConfig().MaxExecutionResult) - 122 - 36 - codec.MaxStateValueSize - 36 - (36 + 16)
+			v.Module = blobModule(encodeEffects(t, codec.ContractEffects{
+				Version:          codec.ExecutionResultVersion,
+				GlobalInputIndex: idx,
+				StateDiff: []codec.LocalStateDiffEntry{
+					{LocalKey: []byte("k1"), Value: make([]byte, codec.MaxStateValueSize)},
+					{LocalKey: []byte("k2"), Value: make([]byte, k2Len)},
+				},
+			}))
+			v.ExtraPreState = seeded()
+		})
+
+	// The withdrawal of 2^256 - 1 - deposit + over units beside the refund
+	// of the whole deposit, from a balance and under a cap that cover it.
+	maxU256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	besideRefund := func(over int64) func(idx uint64, v *vectorSpec) {
+		return func(idx uint64, v *vectorSpec) {
+			amount := new(big.Int).Add(maxU256, big.NewInt(over-1000))
+			blob := encodeEffects(t, codec.ContractEffects{
+				Version:          codec.ExecutionResultVersion,
+				GlobalInputIndex: idx,
+				Outbox:           []codec.OutboxMessage{wideWithdrawal(idx, 0, testAsset(), u256FromBig(t, amount))},
+			})
+			v.Args = codec.CallL2Args{TargetContract: cid2, PlasmaLimit: callPlasmaLimit, DepositAsset: testAsset(), DepositAmount: u256(1000)}
+			v.Module = blobModule(blob)
+			v.ExtraPreState = seedCustody(t, cid2, nil, coverBalances(t, blob, testAsset()))
+			v.WithdrawalCaps = capTable{testAsset(): u256FromBig(t, maxU256)}
+		}
+	}
+	add("CV-REFUND-1", "a withdrawal of 2^256 - 1001 in the deposit asset and the refund of the whole deposit of 1000 add up to exactly 2^256 - 1, so `SUCCESS`",
+		codec.StatusSuccess, besideRefund(0))
+	add("CV-REFUND-2", "the call of `CV-REFUND-1` with one unit more: withdrawal and refund add up to 2^256, so step 5a faults, although the balance covers the withdrawal and the cap admits it",
+		codec.StatusRuntimeFault, besideRefund(1))
+
+	key, value := []byte("keyA"), []byte{1, 2, 3, 4}
+	write := func(idx uint64) []byte {
+		return encodeEffects(t, codec.ContractEffects{
+			Version:          codec.ExecutionResultVersion,
+			GlobalInputIndex: idx,
+			StateDiff:        []codec.LocalStateDiffEntry{{LocalKey: key, Value: value}},
+		})
+	}
+	effects := module.EffectCost(module.Effect{Kind: module.EffectStateDiff, Bytes: len(value)}) + module.EffectCost(module.Effect{Kind: module.EffectReturnData})
+	add("CV-GAS-LAST-1", "a write that leaves the storage quota as it is, under a `plasma_limit` that pays every charge up to step 6 and leaves nothing: `SUCCESS`, `gas_used` equal to `plasma_limit`",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			blob := write(idx)
+			v.Module = blobModule(blob)
+			v.Args = codec.CallL2Args{TargetContract: cid2, PlasmaLimit: metered(v.Module, len(blob), 0x42, 0x0B) + effects + module.WitnessKeyCost()}
+			v.ExtraPreState = seedQuota(cid2, map[domain.Path][]byte{derive(cid2, key): {5, 6, 7, 8}}, vectorQuota)
+		})
+	add("CV-GAS-LAST-2", "a write of a new key, under a `plasma_limit` that pays every charge up to the quota key's at step 6a and leaves nothing: `SUCCESS`, `gas_used` equal to `plasma_limit`",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			blob := write(idx)
+			v.Module = blobModule(blob)
+			v.Args = codec.CallL2Args{TargetContract: cid2, PlasmaLimit: metered(v.Module, len(blob), 0x42, 0x0B) + effects + 2*module.WitnessKeyCost()}
+			v.ExtraPreState = seeded()
+		})
+	add("CV-GAS-LAST-3", "`abort(7)` whose charge takes the last unit of the `plasma_limit`: `REVERT` with `abort_code` 7, not `OUT_OF_GAS`",
+		codec.StatusRevert, func(_ uint64, v *vectorSpec) {
+			v.Module = buildWasmModule(runModuleSpec([]string{"abort"}, 1, []byte{0x00}, abortCallBody(7, 0, 0), nil))
+			v.Args = codec.CallL2Args{TargetContract: cid2, PlasmaLimit: metered(v.Module, 0, 0x41, 0x41, 0x41, 0x10, 0x42, 0x0B) + module.HostCost(module.HostAbort, 0)}
+		})
+	add("CV-GAS-LIMIT-1", "a `plasma_limit` of exactly `max_input_gas` (100,000,000) is admitted: `SUCCESS`",
+		codec.StatusSuccess, func(idx uint64, v *vectorSpec) {
+			v.Module = blobModule(segBlob(t, idx))
+			v.Args = codec.CallL2Args{TargetContract: cid2, PlasmaLimit: codec.Phase1RuntimeConfig().MaxInputGas}
+		})
+
+	mismatch := func(edit func(args *codec.ChunkedInputFinalizeArgs)) func(idx uint64, v *vectorSpec) {
+		return func(idx uint64, v *vectorSpec) {
+			ctx, args := chunkedInput(v.Ctx, cid2, []byte{0xCA, 0xFE})
+			edit(&args)
+			v.Ctx, v.Args = ctx, args
+			v.Module = blobModule(segBlob(t, idx))
+		}
+	}
+	add("CV-CHUNKED-CALL-2", "a kind-8 call whose assembled bytes are one fewer than its `total_size`: `VALIDATION_FAILED` at `gas_used` 0, the contract does not run, and `code_hash` is the contract's",
+		codec.StatusValidationFailed, mismatch(func(args *codec.ChunkedInputFinalizeArgs) { args.TotalSize++ }))
+	add("CV-CHUNKED-CALL-3", "a kind-8 call whose assembled bytes do not hash to its `payload_hash`: the same outcome as `CV-CHUNKED-CALL-2`",
+		codec.StatusValidationFailed, mismatch(func(args *codec.ChunkedInputFinalizeArgs) { args.PayloadHash = repeatedHash(0x77) }))
+
 	return specs
 }
 
