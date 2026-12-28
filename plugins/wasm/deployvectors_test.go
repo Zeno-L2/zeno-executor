@@ -92,6 +92,7 @@ var rejectionReasons = map[string]error{
 	"CV-EXPORT-RUNIMPORT-1":   module.ErrRunImported,
 	"CV-INSTR-SIZE-1":         module.ErrInstrumentedTooLarge,
 	"CV-LEB-PADDED-1":         module.ErrNonCanonicalLEB128,
+	"CV-LEB-PADDED-2":         module.ErrNonCanonicalLEB128,
 
 	"CV-STRUCT-FRAMESLOTS-1": module.ErrFrameTooLarge,
 	"CV-STRUCT-FRAMESLOTS-3": module.ErrFrameTooLarge,

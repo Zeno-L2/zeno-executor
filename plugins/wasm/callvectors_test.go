@@ -2183,6 +2183,22 @@ func interfaceVectors(t *testing.T, nextIndex func() uint64) []vectorSpec {
 			v.WithdrawalCaps = capTable{testAsset(): u256(1)}
 		})
 
+	// longKey is a contract that returns what storage_len gives for a key
+	// of n bytes "k".
+	longKey := func(n int) func(idx uint64, v *vectorSpec) {
+		return func(idx uint64, v *vectorSpec) {
+			blob, at := returning(idx, 8)
+			body := cat(store(0x37, 3, at, constI32(keyOffset), constI32(int64(n)), []byte{0x10, 0x00}), returnBlobBody(blobOffset, len(blob)))
+			v.Module = buildWasmModule(runModuleSpec([]string{"storage_len"}, 1, zero, body,
+				[]dataSeg{{offset: blobOffset, bytes: blob}, {offset: keyOffset, bytes: bytes.Repeat([]byte("k"), n)}}))
+			v.ExtraPreState = map[domain.Path][]byte{derive(cid2, bytes.Repeat([]byte("k"), n)): {1, 2, 3, 4, 5}}
+		}
+	}
+	add("CV-LEN-2", "`storage_len` takes a key of exactly `MaxStateKeySize` (32) bytes: `SUCCESS`, and `ReturnData` is the value's length, 5",
+		codec.StatusSuccess, longKey(codec.MaxStateKeySize))
+	add("CV-LEN-3", "`storage_len` traps on a key of 33 bytes: `RUNTIME_FAULT` at the metered gas with the base charge, and the key is not witnessed",
+		codec.StatusRuntimeFault, longKey(codec.MaxStateKeySize+1))
+
 	return specs
 }
 

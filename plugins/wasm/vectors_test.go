@@ -1255,7 +1255,7 @@ func assertChainedRoots(t *testing.T, vectors []vectorJSON, pairs [][2]string) {
 // module bytes, is what stops a hand-edited gas_used or receipt_hex being laundered through a
 // regeneration. Stdlib SHA-256, not the protocol's SHA3-256: this is a repository integrity
 // check, not a consensus value.
-const vectorFileDigest = "4de64f9228aa98497e577990b595b04e9cedf8531c4f0fa6005135c946186d60"
+const vectorFileDigest = "094891bd628cff06d6aa9028af6d8292849556def6ff607b7003b250d262772a"
 
 // TestVectorFileDigest fails loudly if the artifact's bytes changed.
 func TestVectorFileDigest(t *testing.T) {

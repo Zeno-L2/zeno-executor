@@ -1,14 +1,15 @@
 package wasm
 
 import (
+	"math"
 	"testing"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 )
 
-// acceptedVectors returns two deploys at the edge of what a module may
-// declare, and the first BuyStorage of a contract.
+// acceptedVectors returns deploys at the edge of what a module may
+// declare, one integer past it, and the first BuyStorage of a contract.
 func acceptedVectors(t *testing.T) []vectorSpec {
 	t.Helper()
 
@@ -55,6 +56,16 @@ func acceptedVectors(t *testing.T) []vectorSpec {
 		ExtraPreState: map[domain.Path][]byte{derive(quotaCid, keyCodeHash): quotaCodeHash[:]},
 		WantStatus:    codec.StatusSuccess,
 	})
+
+	run := func(body ...byte) wasmModuleSpec { return runModuleSpec(nil, 1, []byte{0x00}, body, nil) }
+	padded := rejectionVector(t, stdCtx(nextIndex()), "CV-LEB-PADDED-2", "a deploy of a module whose only defect is `run`'s `i64.const 63` written in two bytes (`BF 00`) is `VALIDATION_FAILED`: one byte (`3F`) holds it with its sign bit, and the rule of `CV-LEB-PADDED-1` is the same for signed integers",
+		run(0x42, 0xBF, 0x00, 0x0B), run(0x42, 0x3F, 0x0B))
+	padded.BatchID = 3
+	specs = append(specs, padded)
+	succeed("CV-LEB-WIDE-1", "a deploy of a module with two `i64` globals that start at `-2^63` and `2^63 - 1`, integers of ten bytes, succeeds",
+		func(s *wasmModuleSpec) {
+			s.RawGlobals = cat([]byte{0x02, 0x7E, 0x01}, constI64(math.MinInt64), []byte{0x0B, 0x7E, 0x00}, constI64(math.MaxInt64), []byte{0x0B})
+		})
 
 	return specs
 }

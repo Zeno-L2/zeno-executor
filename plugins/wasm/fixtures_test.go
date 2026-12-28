@@ -67,7 +67,8 @@ type wasmModuleSpec struct {
 	TableMin    uint32
 	TableMax    uint32 // the table's declared maximum; 0 declares none
 	Globals     uint32
-	ConstGlobal bool // the globals are immutable
+	ConstGlobal bool   // the globals are immutable
+	RawGlobals  []byte // the global section's payload, in place of Globals
 	Exports     []wasmExport
 	Start       *uint32 // the start function's index; nil emits no start section
 	Elements    []wasmElem
@@ -140,6 +141,10 @@ func buildWasmModule(spec wasmModuleSpec) []byte {
 			globalSec = append(globalSec, 0x7F, mutable, 0x41, 0x00, 0x0B) // i32 = 0
 		}
 		out = append(out, section(6, globalSec)...)
+	}
+
+	if spec.RawGlobals != nil {
+		out = append(out, section(6, spec.RawGlobals)...)
 	}
 
 	if len(spec.Exports) > 0 {

@@ -5036,6 +5036,31 @@ func checkCVLEN1(t *testing.T, vec vectorJSON) {
 	checkPathGas(t, vec, 1, 2*module.HostCost(module.HostStorageLen, 0), cat(one, one, hx(t, "42 0B")))
 }
 
+// checkCVLEN2 and checkCVLEN3 are the CV-LEN-2 and -3 invariants: the
+// key_len of the call, and a leaf for that key in pre_state either way.
+func checkCVLEN2(t *testing.T, vec vectorJSON) {
+	requireLongKey(t, vec, 32)
+	requireReturnData(t, vec, []byte{5, 0, 0, 0, 0, 0, 0, 0})
+	checkPathGas(t, vec, 1, module.HostCost(module.HostStorageLen, 0), hx(t, "41 41 41 10 37 42 0B"))
+}
+
+func checkCVLEN3(t *testing.T, vec vectorJSON) {
+	requireLongKey(t, vec, 33)
+	checkTrapRow(t, vec, cat(constI32(33), []byte{0x10, 0x00}), hx(t, "41 41 41 10 37 42 0B"), module.HostCost(module.HostStorageLen, 0))
+	if len(vec.WitnessKeys) != 2 {
+		t.Fatalf("%s: witness_keys has %d entries, want the two runtime keys", vec.ID, len(vec.WitnessKeys))
+	}
+}
+
+func requireLongKey(t *testing.T, vec vectorJSON, n int) {
+	t.Helper()
+	checkModuleHas(t, vec, cat(constI32(int64(n)), []byte{0x10, 0x00}))
+	key := crypto.Hash(mustHex(t, vec.Receipt.ContractID), bytes.Repeat([]byte("k"), n))
+	if value := vec.PreState[hex.EncodeToString(key)]; value != "0102030405" {
+		t.Fatalf("%s: pre_state has %q for the key of %d bytes, want 5 bytes", vec.ID, value, n)
+	}
+}
+
 // checkCVREAD8 is the CV-READ-8 invariant: the out buffer is as long as
 // the value, which is returned with the result 8.
 func checkCVREAD8(t *testing.T, vec vectorJSON) {
@@ -5087,6 +5112,7 @@ func checkCVOPCODES1(t *testing.T, vec vectorJSON) {
 	if missing := uncovered(cases); len(missing) != 0 {
 		t.Fatalf("%s: no case for the opcodes %x", vec.ID, missing)
 	}
+	requireCount(t, vec, 3, 127)
 	got := returnData(t, vec)
 	for _, c := range cases {
 		if c.dead {
@@ -5141,6 +5167,23 @@ func checkCVEXPORTOTHER1(t *testing.T, vec vectorJSON) {
 			t.Fatalf("%s: the export section has no %q", vec.ID, want)
 		}
 	}
+}
+
+// checkCVLEBPADDED2 is the CV-LEB-PADDED-2 invariant: the module is valid
+// once 63 is written in one byte.
+func checkCVLEBPADDED2(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "VALIDATION_FAILED")
+	raw := mustHex(t, vec.ModuleWasmHex)
+	padded := hx(t, "0A 07 01 05 00 42 BF 00 0B")
+	if !bytes.HasSuffix(raw, padded) {
+		t.Fatalf("%s: module does not end with the padded code section %x", vec.ID, padded)
+	}
+	requireValid(t, vec, append(append([]byte{}, raw[:len(raw)-len(padded)]...), hx(t, "0A 06 01 04 00 42 3F 0B")...))
+}
+
+func checkCVLEBWIDE1(t *testing.T, vec vectorJSON) {
+	requireStatus(t, vec, "SUCCESS")
+	requireSection(t, vec, 6, hx(t, "02 7E 01 42 80 80 80 80 80 80 80 80 80 7F 0B 7E 00 42 FF FF FF FF FF FF FF FF FF 00 0B"))
 }
 
 // checkCVQUOTA10 is the CV-QUOTA-10 invariant: no quota leaf before, and
@@ -5781,6 +5824,8 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-GAS-LAST-3":                  checkCVGASLAST3,
 	"CV-GAS-LIMIT-1":                 checkCVGASLIMIT1,
 	"CV-LEN-1":                       checkCVLEN1,
+	"CV-LEN-2":                       checkCVLEN2,
+	"CV-LEN-3":                       checkCVLEN3,
 	"CV-READ-8":                      checkCVREAD8,
 	"CV-FRAME-4":                     checkCVFRAME4,
 	"CV-RTL-BLOB-4":                  checkCVRTLBLOB4,
@@ -5791,6 +5836,8 @@ var namedInvariants = map[string]func(t *testing.T, vec vectorJSON){
 	"CV-MEM-MAX-2":                   checkCVMEMMAX2,
 	"CV-EXPORT-OTHER-1":              checkCVEXPORTOTHER1,
 	"CV-QUOTA-10":                    checkCVQUOTA10,
+	"CV-LEB-PADDED-2":                checkCVLEBPADDED2,
+	"CV-LEB-WIDE-1":                  checkCVLEBWIDE1,
 	"CV-DEPLOYER-REFUND-2":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "UNAUTHORIZED") },
 	"CV-DEPLOYER-REFUND-3":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "VALIDATION_FAILED") },
 	"CV-DEPLOYER-REFUND-4":           func(t *testing.T, vec vectorJSON) { checkDeployerRefund(t, vec, 0, "VALIDATION_FAILED") },

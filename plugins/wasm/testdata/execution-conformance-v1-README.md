@@ -365,6 +365,8 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-CHUNKED-CALL-2` | a kind-8 call whose assembled bytes are one fewer than its `total_size`: `VALIDATION_FAILED` at `gas_used` 0, the contract does not run, and `code_hash` is the contract's |
 | `CV-CHUNKED-CALL-3` | a kind-8 call whose assembled bytes do not hash to its `payload_hash`: the same outcome as `CV-CHUNKED-CALL-2` |
 | `CV-LEN-1` | `storage_len` returns `-1` for an absent key and `0` for a key whose value is empty: `SUCCESS`, and `ReturnData` is the two results, little-endian |
+| `CV-LEN-2` | `storage_len` takes a key of exactly `MaxStateKeySize` (32) bytes: `SUCCESS`, and `ReturnData` is the value's length, 5 |
+| `CV-LEN-3` | `storage_len` traps on a key of 33 bytes: `RUNTIME_FAULT` at the metered gas with the base charge, and the key is not witnessed |
 | `CV-READ-8` | `storage_read` into an out buffer of exactly the value's 8 bytes returns 8: `SUCCESS`, and `ReturnData` is the value and the result, little-endian |
 | `CV-FRAME-4` | `run` is called with 0 and the length of the frame: `SUCCESS`, and `ReturnData` is its two parameters, little-endian |
 | `CV-RTL-BLOB-4` | `run` returns `0`, a blob of no bytes: it is not negative, so this is no `REVERT`, and it does not decode, so `RUNTIME_FAULT` at the metered gas |
@@ -375,6 +377,8 @@ Vector IDs are stable names; gaps in numbering are intentional.
 | `CV-MEM-MAX-2` | a deploy of a module declaring exactly `MaxMemory` (64) initial pages and the same maximum succeeds |
 | `CV-EXPORT-OTHER-1` | a deploy of a module whose table declares a maximum equal to its minimum, and that also exports the table, an immutable `i32` global and `run` under another name, succeeds |
 | `CV-QUOTA-10` | the first BuyStorage of a contract, which has no quota leaf: purchased is the bytes bought and used is 0 |
+| `CV-LEB-PADDED-2` | a deploy of a module whose only defect is `run`'s `i64.const 63` written in two bytes (`BF 00`) is `VALIDATION_FAILED`: one byte (`3F`) holds it with its sign bit, and the rule of `CV-LEB-PADDED-1` is the same for signed integers |
+| `CV-LEB-WIDE-1` | a deploy of a module with two `i64` globals that start at `-2^63` and `2^63 - 1`, integers of ten bytes, succeeds |
 | `CV-MEM-MIN-1` | a deploy of a module declaring 65 initial pages, one above `MaxMemory`, is `VALIDATION_FAILED` |
 | `CV-STRUCT-TYPES-1` | a deploy of a module declaring `MaxTypeCount` + 1 (1,025) function types is `VALIDATION_FAILED` |
 | `CV-STRUCT-TYPEPARAMS-1` | a deploy of a module declaring an unused function type with `MaxTypeParams` + 1 (1,001) parameters is `VALIDATION_FAILED`, though the type section's total stays under `MaxTotalParams` |

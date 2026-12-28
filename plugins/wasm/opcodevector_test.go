@@ -59,8 +59,12 @@ func integerOps[U uint32 | uint64, S int32 | int64](a, b U, size int) []uint64 {
 func opcodeCases() []opcodeCase {
 	var cases []opcodeCase
 	add := func(op byte, value uint64, body []byte, trace ...meterStep) {
+		// Three operands on top of the value make it the frame's highest
+		// point, so the CodeHash shows what the opcode does to the height.
+		body = cat(body, constI64(0), constI64(0), constI64(0), []byte{0x1A, 0x1A, 0x1A})
 		steps := append([]meterStep{enter(opcodeLocals)}, trace...)
-		cases = append(cases, opcodeCase{op: op, body: body, trace: append(steps, meterStep{op: 0x0B}), value: value})
+		steps = append(steps, ops(0x42, 0x42, 0x42, 0x1A, 0x1A, 0x1A, 0x0B)...)
+		cases = append(cases, opcodeCase{op: op, body: body, trace: steps, value: value})
 	}
 	const widen = 0xAD // i64.extend_i32_u
 
@@ -161,8 +165,13 @@ func opcodeCases() []opcodeCase {
 	return cases
 }
 
+// opcodeFunctions is how many functions the module has: the first one the
+// instrumenter adds, which every charge calls, then has the index 127, the
+// last that one byte of LEB128 holds.
+const opcodeFunctions = 127
+
 // opcodeModule returns the module of cases: run is function 0 and the
-// cases follow it. run stores the value of each case it calls, 8 bytes
+// cases follow it, then functions nothing calls. run stores the value of each case it calls, 8 bytes
 // each, from at on, and returns blob.
 func opcodeModule(cases []opcodeCase, blob []byte, at uint32) []byte {
 	var body []byte
@@ -183,6 +192,9 @@ func opcodeModule(cases []opcodeCase, blob []byte, at uint32) []byte {
 	spec.Types = append(spec.Types, wasmFuncType{Results: []byte{0x7E}})
 	for _, c := range cases {
 		spec.Funcs = append(spec.Funcs, wasmFunc{TypeIdx: 1, Locals: []byte{0x01, opcodeLocals, 0x7E}, Body: append(c.body[:len(c.body):len(c.body)], 0x0B)})
+	}
+	for len(spec.Funcs) < opcodeFunctions {
+		spec.Funcs = append(spec.Funcs, wasmFunc{TypeIdx: 1, Locals: []byte{0x00}, Body: []byte{0x42, 0x00, 0x0B}})
 	}
 	spec.Globals = 2
 	spec.TableMin = 1
