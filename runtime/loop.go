@@ -120,8 +120,13 @@ type loop struct {
 	pending []built
 
 	// checked is the lowest id among this executor's own batches that
-	// the run has not matched against Settlement's accepted entry.
-	checked uint64
+	// the run has not matched against Settlement's accepted entry. first
+	// is the lowest id there is a record of, where that began.
+	checked, first uint64
+	// unfit is set when the run halts because an accepted batch does not
+	// fit this executor's, or a record it needs to follow one is missing or
+	// damaged.
+	unfit bool
 	// heightRead is the consumed momentum height at which follow last
 	// read nextBatchId. idle is set when the last pass built no batch.
 	heightRead uint64
@@ -204,7 +209,8 @@ func (l *loop) build(rdy recovery.Ready) error {
 	return nil
 }
 
-func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
+func (l *loop) run(ctx context.Context, rdy recovery.Ready) (err error) {
+	defer func() { err = l.unlessReplaced(ctx, err) }()
 	l.anchor, l.haveAnchor, l.verify = rdy.Anchor, rdy.HaveAnchor, rdy.VerifyAnchor
 	if err := l.build(rdy); err != nil {
 		rdy.Store.Close()
@@ -212,10 +218,11 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 	}
 	defer func() { l.store.Close() }()
 
-	l.checked = l.pos.NextBatchID
+	l.first = l.pos.NextBatchID
 	if rdy.HaveRecords {
-		l.checked = rdy.FirstRecord
+		l.first = rdy.FirstRecord
 	}
+	l.checked = l.first
 
 	if err := l.reportRecovered(rdy); err != nil {
 		return err
@@ -447,6 +454,7 @@ func (l *loop) withdrawals(c codec.BatchCommitment) ([]batch.Withdrawal, error) 
 // misaligned halts the domain: the rebuilt batch id does not reproduce Settlement's accepted
 // entry, or the input stream cannot end a batch where the entry does.
 func (l *loop) misaligned(id uint64, cause error) error {
+	l.unfit = true
 	return halt(fmt.Errorf("batch %d does not reproduce Settlement's accepted entry: %w: stop the executor, remove %s and re-sync; a re-sync that halts here again means this build does not reproduce the accepted batches", id, cause, l.rcfg.Layout.Root))
 }
 
@@ -619,6 +627,79 @@ func (l *loop) checkAnchor(b batch.Batch) error {
 	return halt(fmt.Errorf("batch %d has no record at the finalized anchor's input %d", b.Commitment.BatchID, seq))
 }
 
+// unlessReplaced is the last look before the domain halts because an accepted batch does not fit
+// this executor's. The run compares each batch with Settlement's entry once. A reorg above the
+// height the follower has consumed can replace an entry after that, and the follower sees nothing
+// of it. The next start compares from the first record on and follows what is there now, so the
+// error does not halt then. It leaves the remedy of err out, which is to remove the directory.
+//
+// A read of Settlement gets the source policy's attempts. When they run out, or the file system
+// fails to read a record, it is open whether to halt: the run ends, and the next one finds out.
+func (l *loop) unlessReplaced(ctx context.Context, err error) error {
+	if !l.unfit || !errors.Is(err, recovery.ErrHalted) {
+		return err
+	}
+	policy := l.cfg.Retry.WithDefaults()
+	read := func(id uint64) ([]*definition.BatchEntry, error) {
+		for attempt := 1; ; attempt++ {
+			_, entries, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, id)
+			if err == nil {
+				return entries, nil
+			}
+			if errors.Is(err, recovery.ErrHalted) || attempt >= policy.SourceAttempts || !sleep(ctx, policy.SourceInterval) {
+				return nil, sourceErr(err)
+			}
+		}
+	}
+	same, rerr := l.stillAccepted(l.first, l.checked, read)
+	if next := l.pos.NextBatchID + uint64(len(l.pending)); rerr == nil && same && len(l.accepted) > 0 {
+		// The entry for the batch the run was to build next.
+		was, now := l.accepted[0], []*definition.BatchEntry(nil)
+		now, rerr = read(next)
+		same = len(now) > 0 && now[0].FirstInputSeq == was.FirstInputSeq && now[0].LastInputSeq == was.LastInputSeq &&
+			now[0].DaHash == was.DaHash && now[0].PostStateRoot == was.PostStateRoot
+	}
+	switch {
+	case errors.Is(rerr, recovery.ErrHalted):
+		return err
+	case errors.Is(rerr, errFollowSource):
+		return fmt.Errorf("%w: an accepted batch does not fit this executor's, and those before it could not be read again: %w", recovery.ErrSourceUnavailable, rerr)
+	case rerr != nil:
+		return fmt.Errorf("an accepted batch does not fit this executor's, and those before it could not be compared again: %w", rerr)
+	case same:
+		return err
+	}
+	return errReplaced
+}
+
+// errReplaced ends a run whose batches Settlement no longer holds. It does not halt.
+var errReplaced = errors.New("runtime: a reorg replaced accepted batches this run had read; the next start follows the ones there are now")
+
+// stillAccepted reports whether this executor's batches from up to, but not including, end are the
+// ones Settlement holds. read returns the entries from a batch id on.
+func (l *loop) stillAccepted(from, end uint64, read func(id uint64) ([]*definition.BatchEntry, error)) (bool, error) {
+	for id := from; id < end; {
+		entries, err := read(id)
+		if err != nil {
+			return false, err
+		}
+		if len(entries) == 0 {
+			return false, nil
+		}
+		for _, e := range entries[:min(uint64(len(entries)), end-id)] {
+			b, err := l.ownBatch(id)
+			if err != nil {
+				return false, err
+			}
+			if settlement.EntryMatches(e, b.c) != nil {
+				return false, nil
+			}
+			id++
+		}
+	}
+	return true, nil
+}
+
 // cursorText names the committed cursor for a halt message.
 func (l *loop) cursorText() string {
 	if l.pos.MomentumHeight == 0 {
@@ -743,6 +824,7 @@ func (l *loop) follow() error {
 // resync halts the domain with the re-sync remedy: the records a re-cut
 // needs are not on disk as it needs them.
 func (l *loop) resync(format string, args ...any) error {
+	l.unfit = true
 	return halt(fmt.Errorf("%s: stop the executor, remove %s and re-sync", fmt.Sprintf(format, args...), l.rcfg.Layout.Root))
 }
 

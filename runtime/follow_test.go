@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
@@ -818,5 +819,217 @@ func TestFollowWithoutRoomKeepsTheRetryBudget(t *testing.T) {
 	l = startRun(t, cfg, l.src, &countingDomain{})
 	if err := l.exit(); !errors.Is(err, recovery.ErrSourceUnavailable) || errors.Is(err, recovery.ErrHalted) {
 		t.Fatalf("Run = %v, want ErrSourceUnavailable", err)
+	}
+}
+
+// TestWaitingForRoomForgetsAFailedRead fails every second read of
+// nextBatchId of an executor without room. No two in a row fail, so its
+// budget of two never runs out.
+func TestWaitingForRoomForgetsAFailedRead(t *testing.T) {
+	l, cfg, cur, _, _ := pairedRun(t)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	cfg.MaxPendingBatches = 1
+	base := cur.calls
+	cur.errOn = func(call int) error {
+		if (call-base)%2 == 1 {
+			return errors.New("znnd down")
+		}
+		return nil
+	}
+	l = startRun(t, cfg, l.src, &countingDomain{})
+	requireNoFurtherBatch(t, l, cur, 2)
+	requireNoFurtherBatch(t, l, cur, 2)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+// supervised answers as the supervisor does, from what cur has: the highest
+// nextBatchId it has seen, and an outage for an empty answer below it.
+type supervised struct {
+	*fakeCursor
+	mark atomic.Uint64
+}
+
+func (s *supervised) seen(next uint64) uint64 {
+	if next > s.mark.Load() {
+		s.mark.Store(next)
+	}
+	return s.mark.Load()
+}
+
+func (s *supervised) NextBatchID(domainID uint32) (uint64, error) {
+	next, err := s.fakeCursor.NextBatchID(domainID)
+	return s.seen(next), err
+}
+
+func (s *supervised) AcceptedEntries(domainID uint32, from uint64) (uint64, []*definition.BatchEntry, error) {
+	next, entries, err := s.fakeCursor.AcceptedEntries(domainID, from)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(entries) == 0 && from < s.seen(next) {
+		return 0, nil, fmt.Errorf("batch %d is below the observed nextBatchId, and the node reports %d", from, next)
+	}
+	return s.seen(next), entries, nil
+}
+
+// ownAccepted is a stopped executor whose own batches 0 (heights 1..2) and
+// 1 (heights 3..4) are accepted.
+func ownAccepted(t *testing.T) (*live, Config, *fakeCursor) {
+	t.Helper()
+	l, cfg, cur, _, _ := pairedRun(t)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	c0, _ := recordAt(t, cfg, 0)
+	c1, _ := recordAt(t, cfg, 1)
+	own := entriesOf([]codec.BatchCommitment{c0, c1})
+	for _, e := range own {
+		e.ExecutorPillar = cfg.PillarName
+	}
+	cur.accept(2, own)
+	cfg.Cursor = &supervised{fakeCursor: cur}
+	return l, cfg, cur
+}
+
+// TestAReorgAheadOfTheExecutorDoesNotHalt starts an executor behind the
+// confirmed height. Once it has compared its batches with the accepted ones,
+// a reorg replaces the momenta those were accepted at. It has consumed none
+// of them, so it rolls nothing back. Another member's batches of one height
+// each are accepted there. Whenever the first of them comes that does not
+// fit, the run ends, and the next start follows them.
+func TestAReorgAheadOfTheExecutorDoesNotHalt(t *testing.T) {
+	nat := naturalPerMomentum(t)
+	for _, tc := range []struct {
+		name  string
+		first int  // how many are accepted at once
+		built bool // after this executor has built batch 2
+	}{
+		{"one is where it builds next", 3, false},
+		{"one is where it has built", 2, true},
+		{"fewer than before at first", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, cfg, cur := ownAccepted(t)
+			reads := 0
+			cur.onAccepted = func(uint64) {
+				if reads++; reads == 2 {
+					cur.accept(uint64(tc.first), othersOf(nat[:tc.first]))
+				}
+			}
+			l.src.set(variedChain(15), 5+cfg.ConfirmationDepth)
+			l = startRun(t, cfg, l.src, &countingDomain{})
+			if tc.built {
+				waitNextBatchID(t, cfg, 3)
+				cur.accept(4, othersOf(nat[:4]))
+				l.src.set(variedChain(15), 6+cfg.ConfirmationDepth)
+			}
+			if err := l.exit(); !errors.Is(err, errReplaced) {
+				t.Fatalf("Run = %v, want errReplaced", err)
+			}
+			cur.accept(4, othersOf(nat[:4]))
+			l = startRun(t, cfg, l.src, &countingDomain{})
+			l.waitFor("the accepted batches", func() bool {
+				c, ok := recordAt(t, cfg, 3)
+				return ok && c.LastInputSeq == nat[3].LastInputSeq && !recutPresent(t, cfg)
+			})
+			if err := l.stop(); err != nil {
+				t.Fatalf("Run after it: %v", err)
+			}
+			for id, want := range nat[:4] {
+				requireExactRecord(t, cfg, uint64(id), want)
+			}
+		})
+	}
+}
+
+// TestAReorgUnderTheAcceptedBatchDoesNotHalt syncs a new executor, and
+// replaces the momenta from height 5 on, with the inputs there and the
+// batches over them, while it holds the entries accepted before.
+func TestAReorgUnderTheAcceptedBatchDoesNotHalt(t *testing.T) {
+	nat := naturalPerMomentum(t)
+	other := buildShape(1, 15, saltFrom(5, 1), func(h uint64) int {
+		if h < 5 {
+			return varied(h)
+		}
+		return 1
+	})
+	natOther := naturalRun(t, other, ceilingsTo(8, 1)...)
+	src := &chainSource{}
+	cfg, cur, _ := resyncConfig(t, src, nat[:6], 0)
+	src.set(variedChain(15), 6+cfg.ConfirmationDepth)
+	var once sync.Once
+	cfg.OnProgress = func(input uint64) {
+		if input >= nat[2].LastInputSeq {
+			once.Do(func() {
+				src.set(other, 8+cfg.ConfirmationDepth)
+				cur.accept(6, othersOf(natOther[:6]))
+			})
+		}
+	}
+	l := startRun(t, cfg, src, &countingDomain{})
+	if err := l.exit(); !errors.Is(err, errReplaced) {
+		t.Fatalf("Run = %v, want errReplaced", err)
+	}
+	l = startRun(t, cfg, src, &countingDomain{})
+	waitNextBatchID(t, cfg, 7)
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run after it: %v", err)
+	}
+	for id, want := range natOther[:6] {
+		requireExactRecord(t, cfg, uint64(id), want)
+	}
+}
+
+// TestAnAcceptedBatchThatNeverFitsHalts has no reorg: the first batch is
+// still the accepted one when the second does not fit. A read of the first
+// that fails now and then changes nothing. When it fails for good, or the
+// record cannot be read, there is no reason to halt, and none to go on.
+func TestAnAcceptedBatchThatNeverFitsHalts(t *testing.T) {
+	nat := naturalPerMomentum(t)
+	for _, tc := range []struct {
+		name  string
+		fails int // reads of the accepted entries after the first
+		lost  bool
+		want  error
+	}{
+		{"read again", 0, false, recovery.ErrHalted},
+		{"one read fails", 1, false, recovery.ErrHalted},
+		{"every read fails", 1000, false, recovery.ErrSourceUnavailable},
+		{"the record cannot be read", 0, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, cfg, cur := ownAccepted(t)
+			entries := append([]*definition.BatchEntry{cur.entries[0]}, othersOf(nat[1:2])...)
+			entries[1].ExecutorPillar = cfg.PillarName
+			cur.accept(2, entries)
+			record := filepath.Join(layoutOf(t, cfg).Batches, "00000000000000000000.json")
+			reads := 0
+			cur.onAccepted = func(uint64) {
+				reads++
+				cur.mu.Lock()
+				defer cur.mu.Unlock()
+				cur.acceptedErr = nil
+				if reads > 1 && reads <= 1+tc.fails {
+					cur.acceptedErr = errors.New("znnd down")
+				}
+				if reads == 2 && tc.lost {
+					if err := errors.Join(os.Remove(record), os.Mkdir(record, 0o700)); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			l = startRun(t, cfg, l.src, &countingDomain{})
+			err := l.exit()
+			switch {
+			case errors.Is(tc.want, recovery.ErrHalted):
+				haltNames(t, err, "batch 1", layoutOf(t, cfg).Root)
+			case err == nil || errors.Is(err, recovery.ErrHalted) || tc.want != nil && !errors.Is(err, tc.want):
+				t.Fatalf("Run = %v, want %v and no halt", err, tc.want)
+			}
+		})
 	}
 }

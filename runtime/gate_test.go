@@ -18,6 +18,7 @@ type fakeCursor struct {
 	next  uint64
 	err   error
 	calls int
+	errOn func(call int) error // the error of each call, when set
 
 	// entries is indexed by batchId. perCall caps the entries one AcceptedEntries call returns
 	// (0 means 64). onAccepted, when set, runs with the requested batchId before each answer.
@@ -56,6 +57,9 @@ func (f *fakeCursor) NextBatchID(uint32) (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	if f.errOn != nil {
+		return f.next, f.errOn(f.calls)
+	}
 	return f.next, f.err
 }
 
