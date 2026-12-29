@@ -93,25 +93,21 @@ func TestFollowAfterRestartBeforeTheForeignBatchFinalizes(t *testing.T) {
 	requireExactRecord(t, cfg, 0, accepted)
 }
 
-// TestFollowAfterRestartPastAFinalizedForeignBatchCommitsWithTheNextInput
-// restarts twice. The first restart stores the accepted bundle and
-// leaves own record 0 in place, because the re-cut commits only with
-// the next input. The second restart repeats the re-cut and commits it
-// with that input.
-func TestFollowAfterRestartPastAFinalizedForeignBatchCommitsWithTheNextInput(t *testing.T) {
-	nat, paired := naturalPerMomentum(t), naturalPaired(t)
+// TestFollowAfterRestartPastAFinalizedForeignBatchCommitsWithoutAnInput
+// restarts twice. The first restart re-cuts own batches 0 and 1 to the
+// accepted batch and commits it, although the chain does not go on. The
+// second restart has nothing left to follow, and the next momentum's
+// inputs form batch 1.
+func TestFollowAfterRestartPastAFinalizedForeignBatchCommitsWithoutAnInput(t *testing.T) {
+	nat := naturalPerMomentum(t)
 	accepted, cfg, _, src := supersededAndFinalized(t)
 	l := startRun(t, cfg, src, &countingDomain{})
-	l.waitFor("the accepted batch 0's bundle stored", func() bool { return bundleStored(t, cfg, accepted) })
+	waitNextBatchID(t, cfg, 1)
 	if err := l.stop(); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if c0, ok := recordAt(t, cfg, 0); !ok || c0.LastInputSeq != paired[0].LastInputSeq {
-		t.Fatalf("record 0 = %t ending at input %d, want own batch 0 ending at %d", ok, c0.LastInputSeq, paired[0].LastInputSeq)
-	}
-	if got := nextBatchIDOf(t, cfg); got != 2 {
-		t.Fatalf("cursor NextBatchID = %d, want 2", got)
-	}
+	requireExactRecord(t, cfg, 0, accepted)
+	requireNoRecord(t, cfg, 1)
 
 	l = startRun(t, cfg, src, &countingDomain{})
 	l.step(variedChain(15), 5+cfg.ConfirmationDepth)

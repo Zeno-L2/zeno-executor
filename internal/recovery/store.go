@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -320,8 +321,10 @@ func checkContiguous(w []MomentumRef) error {
 // pos when its embedded Position has a higher MomentumHeight or a
 // higher LastInputSeq. A committed snapshot above pos exceeds it on
 // both fields: every commit records at least one batch and a batch
-// never has zero inputs, so LastInputSeq strictly increases across
-// commits exactly as MomentumHeight does. Both comparisons are kept so
+// never has zero inputs, so LastInputSeq increases across commits as
+// MomentumHeight does. A commit that replaces records and holds no
+// further input can leave one or both as they are; dropRenumbered takes
+// care of its snapshots, in Commit and at boot. Both comparisons are kept so
 // the rule is total over whatever is on disk, since ListSnapshots
 // returns files rather than a commit history, and a file that exceeds
 // pos on one field only is not a valid rollback target under any
@@ -549,9 +552,13 @@ func readPruneMark(l Layout) (below uint64, ok bool, err error) {
 // anchor.LastInputSeq, calling progress, when non-nil, after each
 // pruneStep removals. Before it deletes any, it raises pruned.json to
 // anchor.LastInputSeq; it never lowers it. A failure to write
-// pruned.json is logged and prune deletes nothing. A file it fails to
-// remove is logged and left. Removals are not synced: one a power loss
-// undoes is repeated at the next boot.
+// pruned.json is logged and prune deletes nothing. Removals are not
+// synced, and a power loss may undo some.
+//
+// The next boot deletes what is left, but not when the finalized anchor is
+// above its position by then. The loop reads every record from the lowest
+// on in that case and halts at one that is missing. So prune deletes from
+// the lowest id up, and ends at a file it fails to remove, which it logs.
 func prune(l Layout, anchor Anchor, ids []uint64, progress func()) error {
 	if len(ids) == 0 {
 		return nil
@@ -566,9 +573,11 @@ func prune(l Layout, anchor Anchor, ids []uint64, progress func()) error {
 			return nil
 		}
 	}
+	slices.Sort(ids)
 	for i, id := range ids {
 		if err := os.Remove(batchPath(l, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("recovery: prune finalized batch record %s: %v", filepath.Base(batchPath(l, id)), err)
+			log.Printf("recovery: prune finalized batch record %s: %v; %d records left", filepath.Base(batchPath(l, id)), err, len(ids)-i)
+			return nil
 		}
 		if progress != nil && (i+1)%pruneStep == 0 {
 			progress()
@@ -833,9 +842,10 @@ func (s *ReceiptStore) Get(daHash types.Hash) ([]byte, error) {
 //
 // A window argument that is not itself ascending and contiguous, or a non-empty one that does not
 // end at pos, is an error, returned before anything at all is written. An empty window argument
-// is a path only this package's tests take, since the runtime always commits the follower's own
-// ring; it leaves the recorded window as it was, and the continuity check's cursor fallback
-// absorbs the unanchored result.
+// leaves the recorded window as it was. The runtime passes one for a re-cut it commits at the
+// position committed before, which the recorded window ends at; otherwise it commits the
+// follower's own ring. In any other case the continuity check's cursor fallback absorbs the
+// unanchored result.
 func Commit(cfg Config, store *state.Store, pos Position, records []BatchRecord, window []MomentumRef) error {
 	if err := cfg.validate(0); err != nil {
 		return err

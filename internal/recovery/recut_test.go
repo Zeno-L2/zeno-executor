@@ -441,3 +441,23 @@ func TestBootIgnoresAJournalOverANewerCursor(t *testing.T) {
 		t.Fatalf("recorded window = %v, %v, want one ending at 10", got, err)
 	}
 }
+
+// TestBootDropsTheSnapshotOfAnUnfinishedRecut leaves the snapshot of a
+// commit that numbered the batches anew at the cursor's own position and
+// was cut short before recut.json. A rollback must not find it once the
+// cursor has moved on.
+func TestBootDropsTheSnapshotOfAnUnfinishedRecut(t *testing.T) {
+	f := newReplaceFixture(t)
+	orphan := f.posA
+	orphan.NextBatchID++
+	writeSnapshotAt(t, f.cfg, orphan, 5, f.cfg.STFSpecHash)
+	if snaps, err := listPositioned(f.cfg.Layout); err != nil || len(snaps) != 2 {
+		t.Fatalf("%d snapshots, %v, want A's and the unfinished one", len(snaps), err)
+	}
+	rdy := mustBoot(t, f.cfg)
+	rdy.Store.Close()
+	snaps, err := listPositioned(f.cfg.Layout)
+	if err != nil || len(snaps) != 1 || snaps[0].pos != f.posA {
+		t.Fatalf("snapshots after boot = %+v, %v, want only A's", snaps, err)
+	}
+}
