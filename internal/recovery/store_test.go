@@ -1663,3 +1663,40 @@ func TestReadAtMost(t *testing.T) {
 		})
 	}
 }
+
+// TestPruneCutShortLeavesNoHole looks at what is left after each removal of
+// a prune, whose ids come in the order of the directory listing, and after
+// one that fails.
+func TestPruneCutShortLeavesNoHole(t *testing.T) {
+	defer func(n int) { pruneStep = n }(pruneStep)
+	pruneStep = 1
+	for _, stuck := range []bool{false, true} {
+		l := testConfig(t, 4).Layout
+		for id := range uint64(9) {
+			if err := writeJSON(batchPath(l, id), BatchRecord{BatchID: id}, readFileMode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if stuck { // a directory with a file in it cannot be removed
+			if err := errors.Join(os.Remove(batchPath(l, 4)), os.MkdirAll(filepath.Join(batchPath(l, 4), "x"), 0o700)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		removed := uint64(0)
+		left := func() {
+			t.Helper()
+			for id := range uint64(9) {
+				if _, err := os.Stat(batchPath(l, id)); (err == nil) != (id >= removed) {
+					t.Errorf("record %d after %d removals: %v", id, removed, err)
+				}
+			}
+		}
+		if err := prune(l, Anchor{LastInputSeq: 7}, []uint64{3, 0, 6, 1, 5, 4, 2}, func() { removed++; left() }); err != nil {
+			t.Fatal(err)
+		}
+		if want := map[bool]uint64{false: 7, true: 4}[stuck]; removed != want {
+			t.Errorf("%d removals, want %d", removed, want)
+		}
+		left()
+	}
+}
