@@ -362,6 +362,18 @@ type Chain struct {
 	// for about a day. Poll is their only user.
 	configs   *configTimeline
 	cfgWindow uint64
+	// read is the confirmed momentum of the last poll that read
+	// Settlement, zero until then. belowLog is when to log next that
+	// the node is below it, zero while it is not. Poll is their only
+	// user.
+	read     momentumRef
+	belowLog time.Time
+}
+
+// momentumRef names one momentum.
+type momentumRef struct {
+	height uint64
+	hash   types.Hash
 }
 
 // refusal is the pending batch the budget refused and the pending cost
@@ -399,6 +411,12 @@ type batchState struct {
 	// entryHeight the confirmed height that entry was read at. Both
 	// are set for verified batches only.
 	finalizeAt, entryHeight uint64
+	// in is a momentum whose Settlement state the batch was checked
+	// against. It holds a verified batch's entry, and a pending batch's
+	// inputs. While the chain has it, that state is the same. Heights
+	// never fall from one verified batch to the next, nor from one
+	// pending batch to the next.
+	in momentumRef
 	// held is the batch's cost as checkBatch counts it.
 	held int64
 	// sends is each input's send hash in record order, copied.
@@ -500,6 +518,12 @@ type poll struct {
 	accepted bool
 }
 
+// momentum returns the confirmed momentum the poll reads at.
+func (p *poll) momentum() momentumRef {
+	_, _, hash := p.view.Momentum()
+	return momentumRef{height: p.h, hash: hash}
+}
+
 // NewChain returns an engine at genesis with status SYNCING.
 func NewChain(cfg ChainConfig) *Chain {
 	if cfg.Logf == nil {
@@ -578,12 +602,14 @@ func (c *Chain) emit(kind batchEventKind, want expect, sends []types.Hash) {
 	}
 }
 
-// retract drops batch id and every pending batch above it, then
-// retracts the same batches in the index and reports each as removed.
+// retract drops batch id and every batch above it, then retracts the
+// same batches in the index and reports each as removed.
 func (c *Chain) retract(id uint64, reason string) error {
+	latest := c.latestNext()
 	c.mu.Lock()
 	dropped := slices.Clone(c.batches[id-c.base():])
 	c.batches = c.batches[:id-c.base()]
+	c.nVerified = min(c.nVerified, len(c.batches))
 	fallback := "genesis"
 	if n := len(c.batches); n > 0 {
 		fallback = fmt.Sprint(c.base() + uint64(n) - 1)
@@ -591,10 +617,18 @@ func (c *Chain) retract(id uint64, reason string) error {
 		fallback = fmt.Sprint(c.finalized.BatchID)
 	}
 	c.mu.Unlock()
-	c.cfg.Logf("gateway: domain %d: pending batch %d retracted with every pending batch above it (%s); pending falls back to %s", c.cfg.DomainID, id, reason, fallback)
+	if id < latest {
+		c.cfg.Logf("gateway: WARN: domain %d: accepted batch %d retracted with every batch above it (%s); latest falls back to %s", c.cfg.DomainID, id, reason, fallback)
+	} else {
+		c.cfg.Logf("gateway: domain %d: pending batch %d retracted with every pending batch above it (%s); pending falls back to %s", c.cfg.DomainID, id, reason, fallback)
+	}
 	err := c.indexRetract(id)
 	for _, b := range dropped {
-		c.emit(evRemoved, b.want, b.sends)
+		kind := evRemoved
+		if b.want.batchID < latest {
+			kind = evTakenBack
+		}
+		c.emit(kind, b.want, b.sends)
 	}
 	return err
 }
@@ -663,8 +697,12 @@ func (p *poll) block(reason string) {
 
 // Poll reads Settlement at the confirmed height and the executor's
 // directory once, and advances, finalizes, retracts and checks
-// batches. It returns a Settlement error, a finalize error, a snapshot
-// error, or a file read error other than a missing or unreadable file.
+// batches. A reorg that replaced the momentum the last poll read at
+// first takes back what rests on it, as takeBack describes. While the
+// node's confirmed height is below that momentum, a poll cannot tell
+// a reorg from a node that lags, and it changes nothing. It returns a
+// Settlement error, a finalize error, a snapshot error, or a file read
+// error other than a missing or unreadable file.
 // A Settlement read that does not answer within readTimeout, or before
 // ctx ends, returns as a Settlement error wrapping errNoAnswer. Every
 // batch completed before the error stays published, and a snapshot or
@@ -703,7 +741,13 @@ func (c *Chain) Poll(ctx context.Context) error {
 	c.mu.Lock()
 	c.view = view
 	c.mu.Unlock()
+	if c.below(h) {
+		return nil
+	}
 	tv := timedView{ctx: ctx, timeout: c.readTimeout, view: view}
+	if err := c.takeBack(tv, h); err != nil {
+		return fmt.Errorf("gateway: domain %d: settlement: %w", id, err)
+	}
 	cur, err := tv.InputSequenceCursor(id)
 	if err != nil {
 		return fmt.Errorf("gateway: domain %d: settlement: %w", id, err)
@@ -772,6 +816,128 @@ func (c *Chain) Poll(ctx context.Context) error {
 	c.lastBlocked = p.blocked
 	c.warnPreStateMismatch(p)
 	return errors.Join(recErr, snapErr, pendingErr)
+}
+
+// The engine logs that the node is below the last poll's momentum once
+// that has lasted belowLogAfter, and again every belowLogInterval.
+const (
+	belowLogAfter    = time.Minute
+	belowLogInterval = 10 * time.Minute
+)
+
+// below reports whether the node's confirmed height h is below the
+// momentum the last poll read at. Once that has lasted belowLogAfter
+// the domain is SYNCING.
+func (c *Chain) below(h uint64) bool {
+	if h >= c.read.height {
+		c.belowLog = time.Time{}
+		return false
+	}
+	now := c.now()
+	if c.belowLog.IsZero() {
+		c.belowLog = now.Add(belowLogAfter)
+	}
+	if !now.Before(c.belowLog) {
+		c.belowLog = now.Add(belowLogInterval)
+		c.setStatus(StatusSyncing)
+		c.cfg.Logf("gateway: WARN: domain %d: the node's confirmed height is %d, but the gateway has read Settlement at %d; the domain does not move until the node is there again; status SYNCING. If a wrong node answered at that height, restart the gateway", c.cfg.DomainID, h, c.read.height)
+	}
+	return true
+}
+
+// takeBack takes back what rests on a replaced momentum when the last
+// poll's is no longer in the chain of v, the view at height h, which a
+// reorg deeper than confirmationDepth causes. It retracts from the
+// first batch that was checked against a replaced momentum, accepted
+// ones included, so that the poll checks again whatever Settlement
+// holds now. It drops the per-input records, the runtimeConfig
+// timeline, the domain record and the refused pending record, and in
+// the index what sends are bound to and every batch above the held
+// ones, which a boot leaves there. An index that holds a retracted
+// batch as finalized makes the domain INCONSISTENT. After an error the
+// next poll begins again.
+func (c *Chain) takeBack(v timedView, h uint64) error {
+	_, _, hash := v.Momentum()
+	last, now := c.read, momentumRef{height: h, hash: hash}
+	ok := last.height == 0 || last == now
+	if !ok {
+		var err error
+		if ok, err = c.inChain(v.ctx, last); err != nil {
+			return err
+		}
+	}
+	if ok {
+		c.read = now
+		return nil
+	}
+
+	first, err := c.firstReplaced(v.ctx, 0, c.nVerified)
+	if err == nil && first == c.nVerified {
+		first, err = c.firstReplaced(v.ctx, c.nVerified, len(c.batches))
+	}
+	if err != nil {
+		return err
+	}
+	c.cfg.Logf("gateway: WARN: domain %d: a reorg deeper than confirmationDepth replaced the momentum %s at height %d, which the gateway had read Settlement at", c.cfg.DomainID, last.hash, last.height)
+	c.admitted, c.configs, c.foreign, c.recordAt = admittedRun{}, nil, nil, time.Time{}
+	if first < c.nVerified {
+		c.setStatus(StatusSyncing)
+	}
+	id := c.base() + uint64(first)
+	if first < len(c.batches) {
+		err := c.retract(id, "a reorg replaced the momentum it was checked against")
+		if errors.Is(err, errIndexConflict) {
+			c.markInconsistent(id, err)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if c.cfg.Index != nil {
+		if err := c.indexErr(id, c.cfg.Index.takeBack(id)); err != nil {
+			return err
+		}
+	}
+	c.read = now
+	return nil
+}
+
+// firstReplaced returns the index of the first of batches[lo:hi], all
+// verified or all pending, that a reorg may have changed, or hi. While
+// the chain has the momentum of one batch, it has those of the batches
+// below it too, so it halves the range and reads one momentum in each
+// step.
+func (c *Chain) firstReplaced(ctx context.Context, lo, hi int) (int, error) {
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		ok, err := c.inChain(ctx, c.batches[mid].in)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, nil
+}
+
+// inChain reads the momentum at m's height and reports whether it is m,
+// which the engine has read Settlement at.
+func (c *Chain) inChain(ctx context.Context, m momentumRef) (bool, error) {
+	v, err := withDeadline(ctx, c.readTimeout, func() (SettlementView, error) {
+		return c.cfg.Settlement.At(m.height)
+	})
+	if errors.Is(err, settlement.ErrNoStateRoot) {
+		return false, nil // m has one
+	}
+	if err != nil {
+		return false, err
+	}
+	_, _, hash := v.Momentum()
+	return hash == m.hash, nil
 }
 
 // refreshRecord reads the domain record for the chain-info method when
@@ -917,6 +1083,7 @@ func (c *Chain) accept(p *poll, id uint64) (stop bool, err error) {
 			b := &c.batches[c.nVerified]
 			b.finalizeAt = e.FinalizeAtHeight
 			b.entryHeight = p.h
+			b.in = p.momentum()
 			c.nVerified++
 			pw, ps := b.want, b.sends
 			c.mu.Unlock()
@@ -973,11 +1140,18 @@ func (c *Chain) accept(p *poll, id uint64) (stop bool, err error) {
 		return true, nil
 	}
 
-	start, read, r, err := c.acceptedInputs(p, id, e)
+	start, read, in, err := c.acceptedInputs(p, id, e)
 	if err != nil {
 		return false, fmt.Errorf("gateway: domain %d: batch %d: %w", dom, id, err)
 	}
-	rc, err := c.configsFor(p, start, r)
+	// The entry is the one of the poll's momentum, and in was read later.
+	// Both are of one chain when it still has the poll's.
+	if ok, err := c.inChain(p.ctx, p.momentum()); err != nil {
+		return false, fmt.Errorf("gateway: domain %d: batch %d: %w", dom, id, err)
+	} else if !ok {
+		return false, fmt.Errorf("gateway: domain %d: batch %d: the node replaced the momentum at height %d during the poll", dom, id, p.h)
+	}
+	rc, err := c.configsFor(p, start, in.height)
 	if err != nil {
 		if errors.Is(err, errConfigRefused) {
 			c.markInconsistent(id, err)
@@ -1004,9 +1178,14 @@ func (c *Chain) accept(p *poll, id uint64) (stop bool, err error) {
 		}
 		return false, err
 	}
-	c.mu.Lock()
 	sends := sendsOf(ck.inputs)
-	c.batches = append(c.batches, batchState{want: want, version: ck.version, diff: ck.diff, finalizeAt: e.FinalizeAtHeight, entryHeight: p.h, held: ck.held, sends: sends})
+	c.mu.Lock()
+	// The batches below were accepted no later than this one, also those
+	// that a later poll found accepted.
+	for i := c.nVerified - 1; i >= 0 && c.batches[i].in.height > in.height; i-- {
+		c.batches[i].in = in
+	}
+	c.batches = append(c.batches, batchState{want: want, version: ck.version, diff: ck.diff, finalizeAt: e.FinalizeAtHeight, entryHeight: p.h, in: in, held: ck.held, sends: sends})
 	c.nVerified++
 	c.mu.Unlock()
 	c.emit(evLatest, want, sends)
@@ -1245,7 +1424,7 @@ func (c *Chain) pending(p *poll) error {
 				c.senderWait = nil
 				sends := sendsOf(ck.inputs)
 				c.mu.Lock()
-				c.batches = append(c.batches, batchState{want: want, version: ck.version, diff: ck.diff, held: ck.held, sends: sends})
+				c.batches = append(c.batches, batchState{want: want, version: ck.version, diff: ck.diff, in: p.momentum(), held: ck.held, sends: sends})
 				c.mu.Unlock()
 				c.emit(evPending, want, sends)
 				continue

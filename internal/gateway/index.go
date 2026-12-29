@@ -32,7 +32,7 @@ const (
 	pfxDAHash    = "B/"  // daHash
 	pfxInput     = "n/"  // g
 	pfxSendHash  = "s/"  // sendHash, first writer wins
-	pfxSender    = "S/"  // sendHash: sender(20) ‖ bound input hash(32), kept for good
+	pfxSender    = "S/"  // sendHash: sender(20) ‖ bound input hash(32), kept until takeBack
 	pfxKind      = "k/"  // kind(1) g
 	pfxSenderIdx = "a/"  // sender(20) g
 	pfxContract  = "c/"  // contractId(32) g
@@ -580,8 +580,8 @@ func (x *Index) deployKeys(put func(k, v []byte), putFirst func(k, v []byte) err
 }
 
 // sender returns the L1 sender of send h once inputData, the input
-// data of a record that names h, is bound to it. The index keeps, for
-// good, h's sender and the hash of the input data the sender source
+// data of a record that names h, is bound to it. The index keeps, until
+// takeBack, h's sender and the hash of the input data the sender source
 // last bound to h. Input data with that hash is not read again. Any
 // other input data, or a kept value that holds a sender alone, is
 // bound by the sender source, and a successful bind replaces the kept
@@ -688,6 +688,38 @@ func (x *Index) retract(id uint64) error {
 		batch.Delete([]byte(keyMarker))
 	} else {
 		batch.Put([]byte(keyMarker), be64(id-1))
+	}
+	return x.db.Write(&batch, syncWrite)
+}
+
+// takeBack deletes batch id and every indexed batch above it, except
+// those the index holds as finalized, and every kept sender: the input
+// a send made can be another one on another chain.
+func (x *Index) takeBack(id uint64) error {
+	f, hasF, err := x.live().finalized()
+	if err != nil {
+		return err
+	}
+	if hasF && id <= f {
+		id = f + 1
+	}
+	if err := x.retract(id); err != nil {
+		return err
+	}
+	it := x.db.NewIterator(util.BytesPrefix([]byte(pfxSender)), nil)
+	defer it.Release()
+	var batch leveldb.Batch
+	for it.Next() {
+		batch.Delete(it.Key())
+		if batch.Len() == 1<<12 {
+			if err := x.db.Write(&batch, syncWrite); err != nil {
+				return err
+			}
+			batch.Reset()
+		}
+	}
+	if err := it.Error(); err != nil {
+		return err
 	}
 	return x.db.Write(&batch, syncWrite)
 }
