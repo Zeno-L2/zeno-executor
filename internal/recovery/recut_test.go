@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"syscall"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/types"
@@ -160,6 +161,86 @@ func TestReplacingCommitSyncsSnapshotsAfterDroppingRenumbered(t *testing.T) {
 	}
 	if !syncedAfterDrop {
 		t.Fatal("snapshots/ was not synced after the renumbered snapshot was removed")
+	}
+}
+
+// TestBootSyncsSnapshotsAfterAnEarlierFailedSync stops a replacing commit
+// after its records, then fails the sync that follows the removal of the
+// renumbered snapshot. The next boot finds nothing to remove and still has
+// to sync.
+func TestBootSyncsSnapshotsAfterAnEarlierFailedSync(t *testing.T) {
+	f := newReplaceFixture(t)
+	boom := errors.New("write stopped")
+	afterReplacedRecord = func(uint64) error { return boom }
+	t.Cleanup(func() { afterReplacedRecord = func(uint64) error { return nil } })
+	if err := f.commitB(t); !errors.Is(err, boom) {
+		t.Fatalf("Commit B = %v, want the hook's error", err)
+	}
+	f.c.store.Close()
+
+	saved := syncDir
+	t.Cleanup(func() { syncDir = saved })
+	syncDir = func(dir string) error {
+		if dir == f.cfg.Layout.Snapshots && !slices.Contains(snapshotHeights(t, f.cfg.Layout), 5) {
+			return &os.PathError{Op: "sync", Path: dir, Err: syscall.EIO}
+		}
+		return saved(dir)
+	}
+	if _, err := Boot(f.cfg); !errors.Is(err, syscall.EIO) || errors.Is(err, ErrHalted) {
+		t.Fatalf("Boot = %v, want the disk's error and no halt", err)
+	}
+	if slices.Contains(snapshotHeights(t, f.cfg.Layout), 5) {
+		t.Fatal("setup: the renumbered snapshot is still there")
+	}
+
+	synced := false
+	syncDir = func(dir string) error {
+		synced = synced || dir == f.cfg.Layout.Snapshots
+		return saved(dir)
+	}
+	if rdy := mustBoot(t, f.cfg); rdy.Position != f.posB {
+		t.Fatalf("Position = %+v, want B's", rdy.Position)
+	}
+	if !synced {
+		t.Fatal("snapshots/ was not synced after the removal")
+	}
+}
+
+// TestBootSyncsTheJournalBeforeItFinishesTheCommit fails the directory sync
+// after recut.json was renamed. The next boot finds the journal and must
+// not write a record before the journal is durable: without it, the cursor
+// would go with records of another numbering.
+func TestBootSyncsTheJournalBeforeItFinishesTheCommit(t *testing.T) {
+	f := newReplaceFixture(t)
+	// A domain that has booted before has its meta.json, whose write syncs
+	// the domain directory too.
+	if err := OpenMeta(f.cfg.Layout, Meta{DomainID: f.cfg.DomainID, ExecutorID: f.cfg.ExecutorID}); err != nil {
+		t.Fatal(err)
+	}
+	saved := syncDir
+	t.Cleanup(func() { syncDir = saved })
+	syncDir = func(dir string) error {
+		if _, err := os.Lstat(f.cfg.Layout.Recut); err == nil && dir == f.cfg.Layout.Root {
+			return &os.PathError{Op: "sync", Path: dir, Err: syscall.EIO}
+		}
+		return saved(dir)
+	}
+	if err := f.commitB(t); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("Commit B = %v, want EIO", err)
+	}
+	f.c.store.Close()
+
+	var order []string
+	syncDir = func(dir string) error {
+		order = append(order, filepath.Base(dir))
+		return saved(dir)
+	}
+	if rdy := mustBoot(t, f.cfg); rdy.Position != f.posB {
+		t.Fatalf("Position = %+v, want B's", rdy.Position)
+	}
+	root, batches := slices.Index(order, filepath.Base(f.cfg.Layout.Root)), slices.Index(order, filepath.Base(f.cfg.Layout.Batches))
+	if root < 0 || batches < 0 || root > batches {
+		t.Fatalf("directories synced in the order %q, want the domain directory before batches/", order)
 	}
 }
 

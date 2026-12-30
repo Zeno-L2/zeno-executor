@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/zenon-network/go-zenon/chain/nom"
@@ -237,13 +238,21 @@ func halted(format string, args ...any) error {
 }
 
 // asHalt makes err wrap ErrHalted unless it already does, or unless
-// it wraps ErrSourceUnavailable or ErrBundleRead, which it returns
-// unchanged: neither is a consistency fault.
+// it wraps ErrSourceUnavailable or ErrBundleRead or is a disk failure,
+// which it returns unchanged: none is a consistency fault.
 func asHalt(err error) error {
-	if err == nil || errors.Is(err, ErrHalted) || errors.Is(err, ErrSourceUnavailable) || errors.Is(err, ErrBundleRead) {
+	if err == nil || errors.Is(err, ErrHalted) || errors.Is(err, ErrSourceUnavailable) || errors.Is(err, ErrBundleRead) || DiskFailed(err) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrHalted, err)
+}
+
+// DiskFailed reports whether err is that of a full or failing disk, or of
+// a file system that the kernel made read-only after such a failure. It is
+// no consistency fault: the files of the domain directory are as the last
+// completed step left them, and a later run goes on from the last commit.
+func DiskFailed(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS)
 }
 
 // tmpPrefix starts the name of the temporary file writeFileAtomic
@@ -302,7 +311,9 @@ func enter(state string) { log.Printf("recovery: %s", state) }
 // error wrapping ErrHalted. A source still unavailable through its
 // retry budget returns an error wrapping ErrSourceUnavailable instead.
 // A bundle the file system fails to read or stat returns an error
-// wrapping ErrBundleRead instead.
+// wrapping ErrBundleRead instead, and the error of a full or failing disk
+// (DiskFailed) is returned unhalted, except that a snapshot it needs and
+// cannot read is a halt.
 func Boot(cfg Config) (Ready, error) {
 	if err := cfg.validate(needDomain | needMomenta | needAnchors | needBundles | needAccepted); err != nil {
 		return Ready{}, err
@@ -323,6 +334,14 @@ func boot(cfg Config) (Ready, error) {
 
 	enter("BOOT")
 	if err := OpenMeta(cfg.Layout, Meta{DomainID: cfg.DomainID, ExecutorID: cfg.ExecutorID}); err != nil {
+		return rdy, err
+	}
+
+	// An earlier run may have written recut.json, the cursor of a rollback
+	// or pruned.json and failed to sync the domain directory. What that
+	// write lets this boot replace or remove must stay until the write is
+	// durable.
+	if err := syncDir(cfg.Layout.Root); err != nil {
 		return rdy, err
 	}
 

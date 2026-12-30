@@ -289,7 +289,8 @@ type applied struct {
 //     replays from the last commit as it does after a cap-read error.
 //
 //   - Every other non-source error is a halt: a Domain.DecodeInput/Domain.Apply error, an encode
-//     error, ErrDAHashMismatch, ErrEffectsInvariant, ErrUnbatchable.
+//     error, ErrDAHashMismatch, ErrEffectsInvariant, ErrUnbatchable. A Domain.Apply error that
+//     recovery.DiskFailed reports ends the run instead, as ErrStore does.
 //
 // Outside a reorg discard, a cap-read error or a store error, the
 // store always equals the last returned batch's PostStateRoot: cap and

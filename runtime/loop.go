@@ -137,8 +137,11 @@ type loop struct {
 	verify     bool
 }
 
+// halt makes err wrap recovery.ErrHalted unless it already does or is a
+// disk failure, as of a write to the domain's module store. The run ends
+// on that one unhalted, as on a failed recovery.Commit.
 func halt(err error) error {
-	if err == nil || errors.Is(err, recovery.ErrHalted) {
+	if err == nil || errors.Is(err, recovery.ErrHalted) || recovery.DiskFailed(err) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", recovery.ErrHalted, err)

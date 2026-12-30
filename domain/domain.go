@@ -152,11 +152,11 @@ type Domain interface {
 	//
 	// Apply's error return is never a consensus outcome. An error from in's InputContext.Caps is
 	// returned wrapped with %w, so the runtime can tell a cap-source outage, which restarts the
-	// worker, from a halt; every other error halts the binary. Every deterministic execution
-	// outcome, including every failure status, MUST be returned as Effects with a nil error,
-	// since the runtime discards Effects entirely on a non-nil error and a domain's own
-	// failure-path effects (e.g. a refund owed independently of the failure) would be lost with
-	// it.
+	// worker, from a halt, and so is the error of a full or failing disk; every other error halts
+	// the binary. Every deterministic execution outcome, including every failure status, MUST be
+	// returned as Effects with a nil error, since the runtime discards Effects entirely on a
+	// non-nil error and a domain's own failure-path effects (e.g. a refund owed independently of
+	// the failure) would be lost with it.
 	//
 	// Read-and-write local-store carve-out: Apply MAY read a local content-addressed store,
 	// provided every entry it reads is verified against a hash obtained from state or from the
