@@ -300,6 +300,10 @@ func (s *RemoteSource) fetch(ctx context.Context, batchID uint64, daHash, receip
 	attempted := false
 	for _, f := range files {
 		if f.have {
+			// An earlier fetch may have failed to sync the name.
+			if err := syncDirectory(f.dir); err != nil {
+				return err
+			}
 			continue
 		}
 		start := s.first
@@ -431,8 +435,9 @@ func (s *RemoteSource) download(ctx context.Context, i int, seg string, daHash t
 	return syncDirectory(dir)
 }
 
-// syncDirectory fsyncs dir, which makes a rename inside it durable.
-func syncDirectory(dir string) error {
+// syncDirectory fsyncs dir, which makes a rename inside it durable. Tests
+// set it to fail.
+var syncDirectory = func(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return &cacheFault{op: "sync directory", dir: dir, err: err}

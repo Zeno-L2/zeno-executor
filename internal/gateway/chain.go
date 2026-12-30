@@ -619,20 +619,25 @@ func (c *Chain) index() *Index {
 }
 
 // indexView returns a view of the domain's index, or a -32002 error
-// while the boot has not finished.
+// while the boot has not finished or the index is shut.
 func (c *Chain) indexView() (*indexView, error) {
 	x := c.index()
 	if x == nil {
 		return nil, &rpcError{codeNotAvailable, fmt.Sprintf("domain %d: the gateway has not finished booting; retry later", c.cfg.DomainID)}
 	}
-	return x.view()
+	v, err := x.view()
+	if errors.Is(err, errIndexShut) {
+		return nil, &rpcError{codeNotAvailable, fmt.Sprintf("domain %d: the gateway's index is shut after a disk error; retry later", c.cfg.DomainID)}
+	}
+	return v, err
 }
 
 // notBooted reports whether err is indexView's error for a chain whose
-// boot has not finished.
+// boot has not finished or whose index is shut. A search over every domain
+// goes on after it.
 func notBooted(err error) bool {
 	var re *rpcError
-	return errors.As(err, &re) && re.Code == codeNotAvailable && strings.HasSuffix(re.Message, "has not finished booting; retry later")
+	return errors.As(err, &re) && re.Code == codeNotAvailable && (strings.HasSuffix(re.Message, "has not finished booting; retry later") || strings.HasSuffix(re.Message, "index is shut after a disk error; retry later"))
 }
 
 // remote reports whether the domain's source is a REMOTE one.
@@ -669,13 +674,19 @@ func (p *poll) block(reason string) {
 // ctx ends, returns as a Settlement error wrapping errNoAnswer. Every
 // batch completed before the error stays published, and a snapshot or
 // pending pass error returns after the poll publishes its status. An
-// index write or L1 sender read error also returns as an error. Poll
-// also refreshes the cached domain record; a failed record read
+// index write or L1 sender read error also returns as an error, and the
+// next Poll opens the index again after a failed write, or returns why it
+// cannot. Poll also refreshes the cached domain record; a failed record read
 // returns after the poll publishes its status, like a snapshot error.
 func (c *Chain) Poll(ctx context.Context) error {
 	if c.boot != nil {
 		if err := c.boot(ctx); err != nil {
 			return err
+		}
+	}
+	if c.cfg.Index != nil {
+		if err := c.cfg.Index.repair(); err != nil {
+			return fmt.Errorf("gateway: domain %d: %w", c.cfg.DomainID, err)
 		}
 	}
 	if c.inconsistent() {

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -889,6 +890,44 @@ func TestRemoteCacheFaultIsNotAnUpstreamFault(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireHead(t, rc, 4, 2, StatusOK)
+}
+
+// TestRemoteSyncsTheNameOfACachedFile fails the directory sync after the
+// one download into bundles/ or receipts/. The next poll finds the file
+// and has to sync its name before the batch counts as held.
+func TestRemoteSyncsTheNameOfACachedFile(t *testing.T) {
+	for _, dir := range []string{"bundles", "receipts"} {
+		t.Run(dir, func(t *testing.T) {
+			up := newHonestUpstream(t)
+			storage := t.TempDir()
+			rc, _, _ := openRemote(t, storage, up.remoteSettle(0), up.url)
+			saved := syncDirectory
+			t.Cleanup(func() { syncDirectory = saved })
+			failed, synced := false, false
+			syncDirectory = func(path string) error {
+				if filepath.Base(path) == dir {
+					if !failed {
+						failed = true
+						return &cacheFault{op: "sync directory", dir: path, err: syscall.EIO}
+					}
+					synced = true
+				}
+				return saved(path)
+			}
+			if err := rc.Poll(context.Background()); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("Poll = %v, want EIO", err)
+			}
+			if err := rc.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if h := rc.Head(); h.Latest == nil || h.Latest.BatchID != 0 {
+				t.Fatalf("latest = %+v, want batch 0", h.Latest)
+			}
+			if !synced {
+				t.Fatalf("batch 0 is held, but %s/ was never synced", dir)
+			}
+		})
+	}
 }
 
 // slowBundles proxies the honest gateway and, for the bundles whose

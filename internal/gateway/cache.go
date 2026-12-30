@@ -307,6 +307,9 @@ func (c *Chain) Close() error {
 	return errors.Join(idxErr, finalErr)
 }
 
+// openSnapshot is state.OpenSnapshot. Tests set it to fail a read.
+var openSnapshot = state.OpenSnapshot
+
 // openFinal opens the finalized state for domainID and returns the
 // batch it holds, nil at genesis. Each Settlement read it makes
 // fails after timeout or when ctx ends. rec is the record OpenChain
@@ -355,6 +358,9 @@ func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settl
 	if errors.Is(err, state.ErrSnapshotFormat) {
 		return discard(err.Error())
 	}
+	if diskFailed(err) {
+		return nil, nil, diskErr(storagePath, domainID, err)
+	}
 	if err != nil {
 		return discard(fmt.Sprintf("the snapshot directory cannot be read: %v", err))
 	}
@@ -390,7 +396,10 @@ func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settl
 	if err := guardCache(cacheRoot); err != nil {
 		return nil, nil, fmt.Errorf("gateway: domain %d: %w", domainID, err)
 	}
-	store, err := state.OpenSnapshot(p.snapshots, info.Name, rec.StfSpecHash)
+	store, err := openSnapshot(p.snapshots, info.Name, rec.StfSpecHash)
+	if diskFailed(err) {
+		return nil, nil, diskErr(storagePath, domainID, err)
+	}
 	if err != nil {
 		return discard(err.Error())
 	}
