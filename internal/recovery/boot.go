@@ -353,6 +353,12 @@ func boot(cfg Config) (Ready, error) {
 	if err != nil {
 		return rdy, err
 	}
+	// An earlier run may have written the cursor of a rollback or
+	// pruned.json and failed to sync the domain directory. What that write
+	// lets this boot remove must stay until the write is durable.
+	if err := syncDir(cfg.Layout.Root); err != nil {
+		return rdy, err
+	}
 	removeStaleTemps(cfg.Layout, cfg.progress(pos.LastInputSeq))
 	for _, h := range cfg.RollbackReorg {
 		if !found || h != pos.MomentumHash {

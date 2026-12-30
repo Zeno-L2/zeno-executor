@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -612,6 +613,74 @@ func TestBootBundleStatFailureIsNotAHalt(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustBoot(t, cfg)
+}
+
+// TestBootSyncsWhatAFailedSyncLeft fails the sync of the domain directory
+// that follows the cursor of a rollback, or pruned.json. The next boot
+// must not remove what that file replaced before the directory is synced.
+func TestBootSyncsWhatAFailedSyncLeft(t *testing.T) {
+	saved := syncDir
+	t.Cleanup(func() { syncDir = saved })
+	// next boots once more, and fails when gone is true at a sync that
+	// comes before the first one of the domain directory.
+	next := func(t *testing.T, cfg Config, gone func() bool) {
+		t.Helper()
+		synced := false
+		syncDir = func(dir string) error {
+			synced = synced || dir == cfg.Layout.Root
+			if !synced && gone() {
+				t.Errorf("%s is synced and the old state is gone, but the domain directory is not synced", filepath.Base(dir))
+			}
+			return saved(dir)
+		}
+		mustBoot(t, cfg).Store.Close()
+		syncDir = saved
+		if !synced || !gone() {
+			t.Fatalf("setup: domain directory synced %v, old state gone %v", synced, gone())
+		}
+	}
+
+	t.Run("cursor", func(t *testing.T) {
+		cfg := buildTree(t, 4, 8)
+		cfg.Momenta = newChainSource(12, 0)
+		mustBoot(t, cfg).Store.Close()
+		src := newChainSource(12, 0)
+		src.rewrite(6, 1)
+		cfg.Momenta = src
+		cfg.RollbackReorg = []types.Hash{canonHash(8, 0)}
+		syncDir = func(dir string) error {
+			if cur, _, err := ReadCursor(cfg.Layout); err == nil && cur.MomentumHeight < 8 && dir == cfg.Layout.Root {
+				return &os.PathError{Op: "sync", Path: dir, Err: syscall.EIO}
+			}
+			return saved(dir)
+		}
+		if _, err := Boot(cfg); !errors.Is(err, syscall.EIO) || errors.Is(err, ErrHalted) {
+			t.Fatalf("Boot = %v, want the disk's error and no halt", err)
+		}
+		next(t, cfg, func() bool { return !slices.Contains(snapshotHeights(t, cfg.Layout), 8) })
+	})
+	t.Run("pruned.json", func(t *testing.T) {
+		cfg := buildTree(t, 4, 6)
+		cfg.Momenta = newChainSource(12, 0)
+		mustBoot(t, cfg).Store.Close()
+		cur, _, err := ReadCursor(cfg.Layout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Anchors = &fakeAnchors{have: true, anchor: Anchor{PostStateRoot: cur.PostStateRoot, LastInputSeq: cur.LastInputSeq}}
+		before := len(recordIDs(t, cfg.Layout))
+		syncDir = func(dir string) error {
+			if _, err := os.Lstat(cfg.Layout.Pruned); err == nil && dir == cfg.Layout.Root {
+				return &os.PathError{Op: "sync", Path: dir, Err: syscall.ENOSPC}
+			}
+			return saved(dir)
+		}
+		mustBoot(t, cfg).Store.Close()
+		if n := len(recordIDs(t, cfg.Layout)); n != before {
+			t.Fatalf("setup: %d of %d records left", n, before)
+		}
+		next(t, cfg, func() bool { return len(recordIDs(t, cfg.Layout)) < before })
+	})
 }
 
 // TestBootDiskFailureIsNotAHalt boots what a commit that stopped before

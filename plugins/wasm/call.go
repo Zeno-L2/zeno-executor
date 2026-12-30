@@ -273,8 +273,8 @@ func decodeShape(b []byte) (module.Shape, bool) {
 	}, true
 }
 
-// storeShape derives instrumented's Shape and writes its entry under codeHash. An error is a
-// halt.
+// storeShape derives instrumented's Shape and writes its entry under codeHash. An error ends the
+// run, as a halt unless the disk failed.
 func (p *Plugin) storeShape(codeHash types.Hash, instrumented []byte) (module.Shape, error) {
 	shape, err := module.ShapeOf(instrumented)
 	if err != nil {
