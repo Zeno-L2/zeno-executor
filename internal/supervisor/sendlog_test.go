@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -270,6 +271,45 @@ func TestSendLogTornTail(t *testing.T) {
 		}
 		if _, ok := l.Last(); ok {
 			t.Fatal("Last is ok on an empty log")
+		}
+	})
+}
+
+// TestSendLogSyncsWhatItReads opens a log whose last line an earlier
+// process may have written and not synced.
+func TestSendLogSyncsWhatItReads(t *testing.T) {
+	defer func(f func(*os.File) error) { syncFile = f }(syncFile)
+	r := logRec(1, 1, 0x01)
+	for name, content := range map[string]string{
+		"complete lines": logLines(r),
+		"a torn line":    logLines(r) + `{"version":1,"domainId":1,"meth`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			captureLog(t)
+			path := newLogPath(t)
+			writeLog(t, path, content)
+			var synced []string
+			syncFile = func(f *os.File) error {
+				if fi, err := f.Stat(); err != nil || fi.IsDir() {
+					return err
+				}
+				synced = append(synced, f.Name()+": "+readLog(t, path))
+				return nil
+			}
+			l := mustOpenLog(t, path)
+			defer l.Close()
+			if want := []string{path + ": " + logLines(r)}; !slices.Equal(synced, want) {
+				t.Fatalf("synced %q, want %q", synced, want)
+			}
+		})
+	}
+
+	t.Run("a failed sync", func(t *testing.T) {
+		path := newLogPath(t)
+		writeLog(t, path, logLines(r))
+		syncFile = func(*os.File) error { return errors.New("no space left") }
+		if _, err := openSendLog(path); err == nil || !strings.Contains(err.Error(), "no space left") {
+			t.Fatalf("err = %v, want the failed sync", err)
 		}
 	})
 }

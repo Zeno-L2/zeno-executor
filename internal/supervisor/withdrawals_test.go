@@ -347,6 +347,32 @@ func allocDuring(f func()) uint64 {
 	return after.TotalAlloc - before.TotalAlloc
 }
 
+// TestWithdrawalStoreRemoveWithoutASync fails the directory sync after the
+// file is deleted. The store must not go on as if it had the file: every
+// read of it would fail until the executor restarts.
+func TestWithdrawalStoreRemoveWithoutASync(t *testing.T) {
+	s := testStore(t, 1)
+	if err := s.Put(sampleBatch(t, 1, 2)); err != nil {
+		t.Fatal(err)
+	}
+	saved := syncFile
+	t.Cleanup(func() { syncFile = saved })
+	syncFile = func(f *os.File) error { return &os.PathError{Op: "sync", Path: f.Name(), Err: syscall.EIO} }
+	if err := s.Remove(2); err != nil {
+		t.Fatalf("Remove = %v, want nil: the file is gone", err)
+	}
+	syncFile = saved
+	if _, ok, err := s.Batch(2); ok || err != nil {
+		t.Fatalf("Batch(2) = (_, %v, %v), want not found", ok, err)
+	}
+	if id, ok := s.lowestVerified(10, nil); ok {
+		t.Fatalf("the store still names batch %d", id)
+	}
+	if err := s.Remove(2); err != nil {
+		t.Fatalf("a second Remove = %v", err)
+	}
+}
+
 // TestWithdrawalStoreBoundsDecodeMemory opens a file of the largest
 // size the store reads, whose withdrawals array holds as many empty
 // elements as fit. The decode refuses it at the entry count, so the

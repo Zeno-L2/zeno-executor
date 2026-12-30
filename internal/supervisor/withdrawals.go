@@ -353,17 +353,23 @@ func (s *withdrawalStore) lowestVerified(limit uint64, skip map[uint64]bool) (ui
 	return id, found
 }
 
-// Remove deletes batchID's file. An absent file counts as removed.
+// Remove deletes batchID's file. An absent file counts as removed. A failed
+// sync of the directory is only logged: the file is gone, and one that a
+// loss of power brings back is checked again at the next boot.
 func (s *withdrawalStore) Remove(batchID uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := os.Remove(s.path(batchID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := syncDir(s.dir); err != nil {
-		return err
+	err := syncDir(s.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return err // the directory is gone
 	}
 	delete(s.ids, batchID)
+	if err != nil {
+		log.Printf("supervisor: domain %d WARN: withdrawal store: batch %d's file is removed, and a loss of power can bring it back: %v", s.domainID, batchID, err)
+	}
 	return nil
 }
 
