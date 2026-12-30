@@ -1034,7 +1034,7 @@ func TestRelayRestart(t *testing.T) {
 		}
 		lg := &memLog{}
 		lg.Sent(r)
-		h.node.put(&nom.AccountBlock{Height: 4, Hash: types.Hash{0x04}, Data: []byte{1}})
+		h.confirmed(&nom.AccountBlock{Height: 4, Hash: types.Hash{0x04}, Data: []byte{1}})
 		h.sub.resume(lg, nil, nil)
 		h.step()
 		h.wantPublished(0)

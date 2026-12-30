@@ -10,8 +10,10 @@ import (
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/dp"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 	"github.com/zenon-network/go-zenon/wallet"
 
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/znnd"
 )
 
@@ -157,25 +159,86 @@ func recordHoldsData(r SendRecord) bool {
 	return r.DataHex != "" && types.NewHash(recordData(r)) == r.DataHash
 }
 
-// ownSend confirms old, a block the node reports at r's height, is the
-// block the executor signed for r: its hash is the hash of its content,
-// it is from kp.Address, signed under kp.Public, and it carries r's
-// data and previous hash.
-func ownSend(kp *wallet.KeyPair, r SendRecord, old *nom.AccountBlock) error {
-	switch {
-	case !recordHoldsData(r):
-		return fmt.Errorf("%w: the record of send %s holds no data that hashes to %s", errForeignSend, r.Hash, r.DataHash)
-	case old.ComputeHash() != old.Hash:
-		return fmt.Errorf("%w: block %s does not hash to its hash", errForeignSend, old.Hash)
-	case old.Address != kp.Address:
-		return fmt.Errorf("%w: block %s is from %s", errForeignSend, old.Hash, old.Address)
-	case types.NewHash(old.Data) != r.DataHash:
-		return fmt.Errorf("%w: block %s carries data that does not hash to the recorded %s", errForeignSend, old.Hash, r.DataHash)
-	case old.PreviousHash.String() != r.PreviousHex:
-		return fmt.Errorf("%w: block %s follows %s, not the recorded %s", errForeignSend, old.Hash, old.PreviousHash, r.PreviousHex)
+// sendRecordOf returns the record of b when it is a send of the
+// supervisor: signed by kp, from kp.Address to the Settlement contract with
+// no amount, with the data of a batch, a relay or a release this build can
+// read. ok is false for every other block.
+func sendRecordOf(kp *wallet.KeyPair, b *nom.AccountBlock) (r SendRecord, ok bool) {
+	if b.BlockType != nom.BlockTypeUserSend || b.ToAddress != types.SettlementContract || b.Amount == nil || b.Amount.Sign() != 0 || ownBlock(kp, b) != nil {
+		return SendRecord{}, false
 	}
-	if ok, err := wallet.VerifySignature(kp.Public, old.Hash.Bytes(), old.Signature); !ok || err != nil {
-		return fmt.Errorf("%w: block %s is not signed by the executor key", errForeignSend, old.Hash)
+	m, err := definition.ABISettlement.MethodById(b.Data)
+	if err != nil {
+		return SendRecord{}, false
+	}
+	r = SendRecord{Method: m.Name, Height: b.Height, Hash: b.Hash, DataHash: types.NewHash(b.Data), DataHex: hex.EncodeToString(b.Data), PreviousHex: b.PreviousHash.String()}
+	switch m.Name {
+	case definition.SettlementSubmitBatchMethodName:
+		var p struct{ Commitment []byte }
+		if err := definition.ABISettlement.UnpackMethod(&p, m.Name, b.Data); err != nil {
+			return SendRecord{}, false
+		}
+		c, err := codec.DecodeBatchCommitment(p.Commitment)
+		if err != nil {
+			return SendRecord{}, false
+		}
+		r.DomainID, r.BatchID = c.DomainID, c.BatchID
+	case definition.SettlementRelayMessageMethodName:
+		var p struct {
+			DomainId       uint32
+			BatchId        uint64
+			Message        []byte
+			InclusionProof []byte
+		}
+		if err := definition.ABISettlement.UnpackMethod(&p, m.Name, b.Data); err != nil {
+			return SendRecord{}, false
+		}
+		out, err := codec.DecodeOutboxMessage(p.Message)
+		if err != nil {
+			return SendRecord{}, false
+		}
+		r.DomainID, r.BatchID = p.DomainId, p.BatchId
+		r.OutboxID = codec.OutboxID(p.DomainId, p.BatchId, out.InputIndex, out.OutboxIndex)
+	case definition.SettlementReleaseWithdrawalsMethodName:
+		if err := definition.ABISettlement.UnpackMethod(&r.DomainID, m.Name, b.Data); err != nil {
+			return SendRecord{}, false
+		}
+	default:
+		return SendRecord{}, false
+	}
+	return r, true
+}
+
+// ownBlock confirms kp signed b: its hash is the hash of its content, and
+// it is from kp.Address, signed under kp.Public.
+func ownBlock(kp *wallet.KeyPair, b *nom.AccountBlock) error {
+	switch {
+	case b.ComputeHash() != b.Hash:
+		return fmt.Errorf("%w: block %s does not hash to its hash", errForeignSend, b.Hash)
+	case b.Address != kp.Address:
+		return fmt.Errorf("%w: block %s is from %s", errForeignSend, b.Hash, b.Address)
+	}
+	if ok, err := wallet.VerifySignature(kp.Public, b.Hash.Bytes(), b.Signature); !ok || err != nil {
+		return fmt.Errorf("%w: block %s is not signed by the executor key", errForeignSend, b.Hash)
+	}
+	return nil
+}
+
+// ownSend confirms old, a block the node reports at r's height, is the
+// block the executor signed for r: ownBlock confirms it, and it carries
+// r's data and previous hash.
+func ownSend(kp *wallet.KeyPair, r SendRecord, old *nom.AccountBlock) error {
+	if !recordHoldsData(r) {
+		return fmt.Errorf("%w: the record of send %s holds no data that hashes to %s", errForeignSend, r.Hash, r.DataHash)
+	}
+	if err := ownBlock(kp, old); err != nil {
+		return err
+	}
+	if types.NewHash(old.Data) != r.DataHash {
+		return fmt.Errorf("%w: block %s carries data that does not hash to the recorded %s", errForeignSend, old.Hash, r.DataHash)
+	}
+	if old.PreviousHash.String() != r.PreviousHex {
+		return fmt.Errorf("%w: block %s follows %s, not the recorded %s", errForeignSend, old.Hash, old.PreviousHash, r.PreviousHex)
 	}
 	return nil
 }
