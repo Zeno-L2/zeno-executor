@@ -166,6 +166,9 @@ func openChainWith(ctx context.Context, storagePath string, d DomainConfig, s Se
 	idx, err := openIndex(storagePath, d.DomainID, senders)
 	if err == nil {
 		bad, err = reconcileIndex(ctx, idx, d.DomainID, start, s, src, readTimeout, logf)
+		if diskFailed(err) {
+			err = diskErr(storagePath, d.DomainID, err)
+		}
 	}
 	if errors.Is(err, errIndexDamaged) {
 		if idx != nil {

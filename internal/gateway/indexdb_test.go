@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -30,6 +31,7 @@ type fullDisk struct {
 type diskFault struct {
 	err  atomic.Pointer[os.PathError]
 	sync bool // fail the fsync and not the write
+	read bool // fail each read of a table instead
 	n    atomic.Int64
 
 	wrote atomic.Int64 // bytes
@@ -42,7 +44,7 @@ func (f *diskFault) set(errno syscall.Errno, n int64) {
 
 func (f *diskFault) next(sync bool) error {
 	err := f.err.Load()
-	if err == nil || sync != f.sync || f.n.Load() == 0 {
+	if err == nil || f.read || sync != f.sync || f.n.Load() == 0 {
 		return nil
 	}
 	f.n.Add(-1)
@@ -55,6 +57,13 @@ func (d fullDisk) Create(fd storage.FileDesc) (storage.Writer, error) {
 		return nil, err
 	}
 	return fullDiskFile{w, d.fail}, nil
+}
+
+func (d fullDisk) Open(fd storage.FileDesc) (storage.Reader, error) {
+	if err := d.fail.err.Load(); err != nil && d.fail.read && fd.Type == storage.TypeTable {
+		return nil, err
+	}
+	return d.Storage.Open(fd)
 }
 
 type fullDiskFile struct {
@@ -238,6 +247,21 @@ func TestBootKeepsTheCacheOnADiskFailure(t *testing.T) {
 				t.Fatalf("OpenChain = %v, want %v", err, errno)
 			}
 		}
+		fault.set(0, 0)
+		kept(t, k)
+	})
+	t.Run("table", func(t *testing.T) {
+		k := newKeepSetup(t)
+		b, _ := k.reopen(t) // the journal becomes a table
+		closeChain(t, b)
+		fault := onFullDisk(t, false)
+		fault.read = true
+		fault.set(syscall.EIO, -1)
+		err := boot(k)
+		if !errors.Is(err, syscall.EIO) || !strings.Contains(err.Error(), "the cache is kept") {
+			t.Fatalf("OpenChain = %v, want EIO and what to do", err)
+		}
+		fault.read = false
 		fault.set(0, 0)
 		kept(t, k)
 	})
