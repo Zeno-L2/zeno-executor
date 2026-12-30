@@ -337,6 +337,14 @@ func boot(cfg Config) (Ready, error) {
 		return rdy, err
 	}
 
+	// An earlier run may have written recut.json, the cursor of a rollback
+	// or pruned.json and failed to sync the domain directory. What that
+	// write lets this boot replace or remove must stay until the write is
+	// durable.
+	if err := syncDir(cfg.Layout.Root); err != nil {
+		return rdy, err
+	}
+
 	var j recutJournal
 	recut, err := readJSON(cfg.Layout.Recut, maxRecutSize, &j)
 	if err != nil {
@@ -351,12 +359,6 @@ func boot(cfg Config) (Ready, error) {
 	enter("LOAD_SNAPSHOT")
 	pos, found, err := ReadCursor(cfg.Layout)
 	if err != nil {
-		return rdy, err
-	}
-	// An earlier run may have written the cursor of a rollback or
-	// pruned.json and failed to sync the domain directory. What that write
-	// lets this boot remove must stay until the write is durable.
-	if err := syncDir(cfg.Layout.Root); err != nil {
 		return rdy, err
 	}
 	removeStaleTemps(cfg.Layout, cfg.progress(pos.LastInputSeq))
