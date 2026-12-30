@@ -121,10 +121,12 @@ func openSendLog(path string) (*fileLog, error) {
 		if err := l.f.Truncate(int64(end)); err != nil {
 			return fail(err)
 		}
-		if err := l.f.Sync(); err != nil {
-			return fail(err)
-		}
 		log.Printf("supervisor: WARN: submission log %s: dropped an incomplete last line of %d bytes", path, len(data)-end)
+	}
+	// A process that was killed between a line's write and its fsync leaves
+	// a complete line that is not durable. A rotation would keep it so.
+	if err := syncFile(l.f); err != nil {
+		return fail(err)
 	}
 	if err := syncDir(filepath.Dir(path)); err != nil {
 		return fail(err)
@@ -224,6 +226,10 @@ func decodeSendRecord(line []byte) (r SendRecord, unreadable error, err error) {
 	return ll.SendRecord, nil, nil
 }
 
+// syncFile fsyncs f. It is a variable so this package's tests can observe
+// each sync.
+var syncFile = func(f *os.File) error { return f.Sync() }
+
 // syncDir fsyncs dir itself, which makes a file created or renamed inside it durable.
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
@@ -240,7 +246,7 @@ func (l *fileLog) append(r SendRecord) error {
 	if err == nil {
 		b = append(b, '\n')
 		if _, err = l.f.Write(b); err == nil {
-			err = l.f.Sync()
+			err = syncFile(l.f)
 		}
 	}
 	if err != nil {
