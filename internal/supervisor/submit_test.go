@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1123,6 +1125,721 @@ func foreignKeyPair(t *testing.T) *wallet.KeyPair {
 	return &wallet.KeyPair{Public: pub, Private: priv, Address: types.PubKeyToAddress(pub)}
 }
 
+// forget makes the submitter take its latest send for dropped, as a node
+// that has not seen it yet does.
+func (h *submitHarness) forget() {
+	h.t.Helper()
+	h.node.frontierFn = func(int) *nom.AccountBlock { return nil }
+	h.step()
+	h.node.frontierFn = nil
+	if r, _ := h.last(); r.Outcome != OutcomeDropped {
+		h.t.Fatalf("outcome = %q, want dropped", r.Outcome)
+	}
+}
+
+// confirmed puts b on the node's account chain, held by a momentum.
+func (h *submitHarness) confirmed(b *nom.AccountBlock) {
+	h.node.put(b)
+	h.node.statuses[b.Hash] = znnd.SendStatus{Block: b}
+}
+
+// behind makes the node know no momentum with a send while f runs.
+func (h *submitHarness) behind(f func()) {
+	h.node.status = func(types.Hash) (znnd.SendStatus, error) { return znnd.SendStatus{}, nil }
+	f()
+	h.node.status = nil
+}
+
+// drop makes domain d's worker hold no batch.
+func (h *submitHarness) drop(d uint32) {
+	st := h.st(d)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.commitments = nil
+}
+
+// TestSubmitFollowsAForgottenSend has the submitter forget a send that the
+// node still pools. It must not build on it before it follows it again.
+func TestSubmitFollowsAForgottenSend(t *testing.T) {
+	// start forgets domain 1's batch 0, which its worker retracts, and
+	// makes domain 2's batch 0 the next to send.
+	start := func(t *testing.T) (*submitHarness, SendRecord, codec.BatchCommitment) {
+		t.Helper()
+		h := newSubmitHarness(t, 1, 2)
+		h.node.momentum = testMomentum(3, 1000)
+		h.hold(1, 0)
+		h.step()
+		h.wantPublished(1)
+		r, _ := h.last()
+		h.forget()
+		h.drop(1)
+		return h, r, h.hold(2, 0)
+	}
+
+	t.Run("and re-prices it", func(t *testing.T) {
+		h, r, c2 := start(t)
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(1)
+		if got, _ := h.last(); got != r {
+			t.Fatalf("Last = %+v, want the first record %+v", got, r)
+		}
+		if p := h.sub.pending[laneBatch]; p == nil || p.r != r || p.slot != 0 {
+			t.Fatalf("pending = %+v, want the first send for domain 1", p)
+		}
+		if u := h.unresolved(1); u == nil || !u.retracted {
+			t.Fatalf("unresolved = %+v, want it marked retracted", u)
+		}
+		if !h.logHas("following send " + r.Hash.String() + " at account height 1 again") {
+			t.Fatalf("log = %q, want the line", h.out.String())
+		}
+		h.step()
+		h.wantPublished(2)
+		b := h.lastBlock()
+		if b.Height != 1 || types.NewHash(b.Data) != r.DataHash || b.FusedPlasma != 31500 {
+			t.Fatalf("published height %d fused %d, want the first send at the new price", b.Height, b.FusedPlasma)
+		}
+		h.reject(1, b, 0)
+		h.step()
+		h.step()
+		h.wantPublished(3)
+		if want := packSubmit(t, c2); !bytes.Equal(h.lastBlock().Data, want) {
+			t.Fatal("domain 2's batch was not sent next")
+		}
+	})
+
+	t.Run("a batch its worker still holds", func(t *testing.T) {
+		h := newSubmitHarness(t, 1, 2)
+		h.hold(1, 0)
+		h.step()
+		h.forget()
+		h.hold(2, 0)
+		h.step() // domain 1 waits out its backoff
+		h.wantPublished(1)
+		if u := h.unresolved(1); u == nil || u.batchID != 0 || u.retracted {
+			t.Fatalf("unresolved = %+v, want batch 0, not retracted", u)
+		}
+	})
+
+	t.Run("the lowest first", func(t *testing.T) {
+		h, r, _ := start(t)
+		// Domain 3's block stands above it, as after an executor that
+		// built on it.
+		first := h.lastBlock()
+		c := h.commitment(2, 7, 80)
+		above := signSend(testKeyPair(t), h.node.momentum, packSubmit(t, c), 21000, 2, first.Hash)
+		h.node.put(above)
+		h.step()
+		if p := h.sub.pending[laneBatch]; p == nil || p.r != r {
+			t.Fatalf("pending = %+v, want the lower send", p)
+		}
+		h.wantPublished(1)
+	})
+
+	t.Run("a relay and a release", func(t *testing.T) {
+		for _, release := range []bool{false, true} {
+			h, _ := newRelayHarness(t, 1, twoMsgs()...)
+			if release {
+				h = newSubmitHarness(t, 1)
+				h.setTip(1, 1)
+				h.setMark(1, 1)
+				h.queue[1] = 1
+			}
+			h.step()
+			h.wantPublished(1)
+			r, _ := h.last()
+			if (r.Method == definition.SettlementReleaseWithdrawalsMethodName) != release {
+				t.Fatalf("sent %s", r.Method)
+			}
+			h.forget()
+			h.hold(1, 1) // the batch lane finds it
+			h.step()
+			h.wantPublished(1)
+			if p := h.sub.pending[laneWithdrawal]; p == nil || p.r != r {
+				t.Fatalf("pending = %+v, want %+v", p, r)
+			}
+			h.step()
+			h.wantPublished(2)
+			if b := h.lastBlock(); b.Height != 2 || b.PreviousHash != r.Hash {
+				t.Fatalf("the batch is at height %d after %s, want it on the followed send", b.Height, b.PreviousHash)
+			}
+		}
+	})
+
+	t.Run("the withdrawal lane finds a batch", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.step()
+		r, _ := h.last()
+		h.forget()
+		h.queue[1] = 1
+		h.step() // the batch waits out its backoff
+		h.wantPublished(1)
+		if p := h.sub.pending[laneBatch]; p == nil || p.r != r {
+			t.Fatalf("pending = %+v, want the batch's send", p)
+		}
+	})
+
+	t.Run("not while its lane follows another", func(t *testing.T) {
+		h, r, _ := start(t)
+		h.queue[2] = 1
+		h.sub.pending[laneBatch] = &pendingSend{slot: 1, r: SendRecord{DomainID: 2, Method: definition.SettlementSubmitBatchMethodName, BatchID: 9, Height: 9, Hash: types.Hash{0x09}, DataHash: types.Hash{0x09}}}
+		h.node.status = func(hash types.Hash) (znnd.SendStatus, error) {
+			if hash == (types.Hash{0x09}) {
+				return znnd.SendStatus{}, errors.New("node down")
+			}
+			return znnd.SendStatus{}, nil
+		}
+		h.sub.pick(context.Background(), h.sub.pending)
+		if h.sub.pending[laneBatch].r.Hash == r.Hash || h.sub.pending[laneWithdrawal] != nil {
+			t.Fatalf("pending = %+v", h.sub.pending)
+		}
+	})
+
+	t.Run("not one it abandoned", func(t *testing.T) {
+		h := newSubmitHarness(t, 1, 2)
+		h.hold(1, 0)
+		h.step()
+		b := h.lastBlock()
+		h.node.statuses[b.Hash] = znnd.SendStatus{Block: b, Received: true, ReceiveHeight: 90}
+		h.tipErr[1] = fmt.Errorf("%w: bad", recovery.ErrHalted)
+		h.step()
+		if r, _ := h.last(); r.Outcome != OutcomeAbandoned {
+			t.Fatalf("outcome = %q, want abandoned", r.Outcome)
+		}
+		delete(h.node.statuses, b.Hash) // a reorg puts it back into the pool
+		h.hold(2, 0)
+		h.step()
+		h.wantPublished(2)
+		if got := h.lastBlock(); got.Height != 2 || got.PreviousHash != b.Hash {
+			t.Fatalf("published height %d after %s, want it on the abandoned send", got.Height, got.PreviousHash)
+		}
+	})
+
+	t.Run("one of a domain that is not configured", func(t *testing.T) {
+		h := newSubmitHarness(t, 2)
+		c := commitmentFor(1, harnessExecutor, 0, 10)
+		b := signSend(testKeyPair(t), h.node.momentum, packSubmit(t, c), 21000, 1, types.ZeroHash)
+		h.node.put(b)
+		h.hold(2, 0)
+		h.step()
+		h.wantPublished(0)
+		if p := h.sub.pending[laneBatch]; p == nil || p.slot != -1 || p.r.Hash != b.Hash {
+			t.Fatalf("pending = %+v, want the send of domain 1 without a slot", p)
+		}
+		h.tips[1] = settlement.Tip{Height: 100, NextBatchID: 0}
+		h.node.statuses[b.Hash] = znnd.SendStatus{Block: b, Received: true, ReceiveHeight: 90}
+		h.step()
+		h.step()
+		h.wantPublished(1)
+	})
+
+	t.Run("nor again one of such a domain that it abandoned", func(t *testing.T) {
+		h := newSubmitHarness(t, 2)
+		b := signSend(testKeyPair(t), h.node.momentum, packSubmit(t, commitmentFor(1, harnessExecutor, 0, 10)), 21000, 1, types.ZeroHash)
+		h.node.put(b)
+		h.hold(2, 0)
+		h.step()
+		h.tipErr[1] = fmt.Errorf("%w: bad", recovery.ErrHalted)
+		h.node.statuses[b.Hash] = znnd.SendStatus{Block: b, Received: true, ReceiveHeight: 90}
+		h.step()
+		if r, _ := h.last(); r.Outcome != OutcomeAbandoned {
+			t.Fatalf("outcome = %q, want abandoned", r.Outcome)
+		}
+		delete(h.node.statuses, b.Hash)
+		h.step()
+		h.wantPublished(1)
+	})
+
+	t.Run("the withdrawal pass of the same step leaves its lane alone", func(t *testing.T) {
+		h, _ := newRelayHarness(t, 1, twoMsgs()...)
+		h.step()
+		h.wantPublished(1)
+		r, _ := h.last()
+		h.forget()
+		h.advance(time.Hour) // the relay's backoff is over
+		h.hold(1, 1)
+		h.step()
+		h.wantPublished(1)
+		if p := h.sub.pending[laneWithdrawal]; p == nil || p.r != r {
+			t.Fatalf("pending = %+v, want %+v", p, r)
+		}
+	})
+
+	t.Run("one below a followed send that waits", func(t *testing.T) {
+		h, _ := newRelayHarness(t, 1, twoMsgs()...)
+		h.node.momentum = testMomentum(3, 1000)
+		h.step()
+		relay, _ := h.last()
+		h.sub.pending[laneWithdrawal] = nil
+		for _, m := range twoMsgs() { // another member registered them, so no relay is built
+			h.processed[relayIDOf(1, 0, m)] = true
+		}
+		// The batch above it pays the price that follows.
+		above := signSend(testKeyPair(t), h.node.momentum, packSubmit(t, h.hold(1, 1)), 40000, 2, relay.Hash)
+		h.node.put(above)
+		batch, ok := sendRecordOf(testKeyPair(t), above)
+		if !ok {
+			t.Fatal("the batch's send has no record")
+		}
+		h.sub.follow(batch, nil)
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		if p := h.sub.pending[laneWithdrawal]; p == nil || p.r != relay {
+			t.Fatalf("pending = %+v, want the relay below the batch", p)
+		}
+		if p := h.sub.pending[laneBatch]; p == nil || p.r != batch {
+			t.Fatalf("pending = %+v, want the batch still", p)
+		}
+		h.step()
+		h.wantPublished(2)
+		if b := h.lastBlock(); b.Height != relay.Height || types.NewHash(b.Data) != relay.DataHash {
+			t.Fatalf("published height %d, want the relay at the new price", b.Height)
+		}
+	})
+
+	t.Run("a batch below a followed release, before another batch is sent", func(t *testing.T) {
+		h, r, _ := start(t) // domain 2's batch is ready
+		above := signSend(testKeyPair(t), h.node.momentum, packRelease(t, 1), 40000, 2, r.Hash)
+		h.node.put(above)
+		release, ok := sendRecordOf(testKeyPair(t), above)
+		if !ok {
+			t.Fatal("the release has no record")
+		}
+		h.sub.follow(release, nil)
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(1)
+		if p := h.sub.pending[laneBatch]; p == nil || p.r != r {
+			t.Fatalf("pending = %+v, want domain 1's batch below the release", p)
+		}
+	})
+
+	t.Run("not one whose receive was read", func(t *testing.T) {
+		h, _ := newRelayHarness(t, 1, twoMsgs()...)
+		h.step()
+		b := h.lastBlock()
+		h.receiveSend(b)
+		h.step() // rejected
+		for range 4 {
+			h.advance(time.Hour)
+			h.behind(h.step)
+			h.wantPublished(1)
+			if h.sub.pending[laneWithdrawal] != nil || !h.logHas("whose receive was read in momentum") {
+				t.Fatalf("pending = %+v, log = %q", h.sub.pending[laneWithdrawal], h.out.String())
+			}
+		}
+		if rr := h.sub.relayRetry[1]; rr == nil || rr.rejections != 1 {
+			t.Fatalf("relayRetry = %+v, want one rejection", rr)
+		}
+		h.step()
+		h.wantPublished(2)
+	})
+
+	t.Run("nor builds it again", func(t *testing.T) {
+		h, _ := newRelayHarness(t, 1, twoMsgs()...)
+		h.step()
+		b := h.lastBlock()
+		h.receiveSend(b)
+		h.step() // rejected
+		h.advance(time.Hour)
+		h.node.frontierFn = func(int) *nom.AccountBlock { return nil }
+		h.step()
+		h.wantPublished(1)
+		if h.sub.pending[laneWithdrawal] != nil || !h.logHas("below send "+b.Hash.String()) {
+			t.Fatalf("pending = %+v, log = %q", h.sub.pending[laneWithdrawal], h.out.String())
+		}
+	})
+
+	t.Run("nor adopts it", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		h.step()
+		b := h.lastBlock()
+		h.reject(1, b, 0)
+		h.step()
+		h.sub.retry[1].dropped = b.Height // a node that was behind took a copy for dropped
+		h.advance(time.Hour)
+		h.step()
+		h.wantPublished(2)
+		if got := h.lastBlock(); got.Height != 2 {
+			t.Fatalf("height = %d, want a new send at 2", got.Height)
+		}
+	})
+
+	t.Run("but one that a deeper reorg took back", func(t *testing.T) {
+		h := newSubmitHarness(t, 1, 2)
+		h.node.momentum = testMomentum(3, 1000)
+		h.hold(1, 0)
+		h.step()
+		r, _ := h.last()
+		b := h.lastBlock()
+		h.reject(1, b, 0)
+		h.step()
+		delete(h.node.statuses, b.Hash)
+		h.drop(1)
+		h.hold(2, 0)
+		at := uint64(0)
+		for _, v := range h.sub.settled {
+			at = v
+		}
+		h.atMomentum(3, 1500, at+h.sub.threshold()-1)
+		h.step()
+		h.wantPublished(1)
+		if h.sub.pending[laneBatch] != nil {
+			t.Fatalf("pending = %+v, want none yet", h.sub.pending[laneBatch])
+		}
+		h.atMomentum(3, 1500, at+h.sub.threshold())
+		h.step()
+		if p := h.sub.pending[laneBatch]; p == nil || p.r != r {
+			t.Fatalf("pending = %+v, want the send again", p)
+		}
+		h.step()
+		h.wantPublished(2)
+		if got := h.lastBlock(); got.Height != b.Height || got.FusedPlasma != 31500 {
+			t.Fatalf("published height %d fused %d, want the send at the new price", got.Height, got.FusedPlasma)
+		}
+	})
+
+	// rejectedRelay has a relay that was re-priced and then rejected, and
+	// returns its two blocks.
+	rejectedRelay := func(t *testing.T) (h *submitHarness, first, second *nom.AccountBlock) {
+		h, _ = newRelayHarness(t, 1, twoMsgs()...)
+		h.node.momentum = testMomentum(3, 1000)
+		h.step()
+		first = h.lastBlock()
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(2)
+		second = h.lastBlock()
+		h.receiveSend(second)
+		h.step()
+		return h, first, second
+	}
+	oneRejection := func(t *testing.T, h *submitHarness) {
+		t.Helper()
+		if rr := h.sub.relayRetry[1]; rr == nil || rr.rejections != 1 {
+			t.Fatalf("relayRetry = %+v, want one rejection", rr)
+		}
+	}
+
+	t.Run("a copy that another node still pools counts nothing", func(t *testing.T) {
+		h, first, _ := rejectedRelay(t)
+		h.advance(time.Hour)
+		h.node.frontierFn = func(int) *nom.AccountBlock { return first }
+		h.step()
+		h.node.frontierFn = nil
+		if p := h.sub.pending[laneWithdrawal]; p == nil || p.r.Hash != first.Hash {
+			t.Fatalf("pending = %+v, want the copy", p)
+		}
+		h.step()
+		if h.sub.pending[laneWithdrawal] != nil || !h.logHas("send "+first.Hash.String()+" finished rejected before") {
+			t.Fatalf("pending = %+v, log = %q", h.sub.pending[laneWithdrawal], h.out.String())
+		}
+		if r, _ := h.last(); r.Hash != first.Hash || r.Outcome != OutcomeRejected {
+			t.Fatalf("Last = %+v, want the copy rejected", r)
+		}
+		oneRejection(t, h)
+		h.node.frontierFn = func(int) *nom.AccountBlock { return first }
+		h.step()
+		h.wantPublished(2)
+		if h.sub.pending[laneWithdrawal] != nil {
+			t.Fatalf("pending = %+v, want the copy refused", h.sub.pending[laneWithdrawal])
+		}
+	})
+
+	t.Run("a momentum of another node counts nothing", func(t *testing.T) {
+		h, _, second := rejectedRelay(t)
+		h.atMomentum(1, 0, h.sub.settled[second.Hash]+h.sub.threshold())
+		h.advance(time.Hour)
+		h.behind(h.step)
+		h.step()
+		if !h.logHas("send " + second.Hash.String() + " finished rejected before") {
+			t.Fatalf("log = %q", h.out.String())
+		}
+		oneRejection(t, h)
+	})
+
+	t.Run("a batch that is read again clears nothing", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		c := h.hold(1, 0)
+		h.step()
+		b := h.lastBlock()
+		h.accept(c, b)
+		h.step()
+		h.sub.follow(SendRecord{DomainID: 1, Method: definition.SettlementSubmitBatchMethodName, Height: b.Height, Hash: b.Hash, DataHash: types.NewHash(b.Data)}, nil)
+		h.sub.retry[1] = &retryState{batchID: 1, rejections: 2}
+		h.step()
+		if h.sub.pending[laneBatch] != nil || h.unresolved(1) != nil {
+			t.Fatalf("pending = %+v, unresolved = %+v, want neither", h.sub.pending[laneBatch], h.unresolved(1))
+		}
+		if rs := h.sub.retry[1]; rs == nil || rs.rejections != 2 {
+			t.Fatalf("retry = %+v, want batch 1's left alone", rs)
+		}
+	})
+
+	t.Run("a receive at another height counts", func(t *testing.T) {
+		h, _, second := rejectedRelay(t)
+		at := h.sub.settled[second.Hash]
+		r, ok := sendRecordOf(testKeyPair(t), second)
+		if !ok {
+			t.Fatal("the relay has no record")
+		}
+		h.sub.follow(r, nil)
+		h.node.statuses[second.Hash] = znnd.SendStatus{Block: second, Received: true, ReceiveHeight: at + 1}
+		h.step()
+		if rr := h.sub.relayRetry[1]; rr == nil || rr.rejections != 2 {
+			t.Fatalf("relayRetry = %+v, want two rejections", rr)
+		}
+	})
+
+	t.Run("nor the block its replacement did not reach", func(t *testing.T) {
+		h := newSubmitHarness(t, 1, 2)
+		h.node.momentum = testMomentum(3, 1000)
+		h.hold(1, 0)
+		h.step()
+		first := h.lastBlock()
+		h.node.publish = func(*nom.AccountBlock) error { return errors.New("refused") }
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.node.publish = nil
+		if r, _ := h.last(); r.Hash == first.Hash {
+			t.Fatal("the send was not replaced")
+		}
+		h.node.put(first)
+		h.reject(1, first, 0)
+		h.step()
+		if r, _ := h.last(); r.Outcome != OutcomeRejected {
+			t.Fatalf("outcome = %q, want rejected", r.Outcome)
+		}
+		n := len(h.node.published)
+		h.hold(2, 0)
+		h.behind(h.step)
+		h.wantPublished(n)
+		if h.sub.pending[laneBatch] != nil {
+			t.Fatalf("pending = %+v, want none", h.sub.pending[laneBatch])
+		}
+	})
+
+	t.Run("nor one of a domain that is not configured", func(t *testing.T) {
+		h := newSubmitHarness(t, 2)
+		b := signSend(testKeyPair(t), h.node.momentum, packSubmit(t, commitmentFor(1, harnessExecutor, 0, 10)), 21000, 1, types.ZeroHash)
+		h.node.put(b)
+		h.hold(2, 0)
+		h.step()
+		h.tips[1] = settlement.Tip{Height: 100, NextBatchID: 0}
+		h.node.statuses[b.Hash] = znnd.SendStatus{Block: b, Received: true, ReceiveHeight: 90}
+		h.behind(func() {})
+		h.sub.check(h.sub.pending[laneBatch])
+		if r, _ := h.last(); r.Outcome != OutcomeRejected {
+			t.Fatalf("outcome = %q, want rejected", r.Outcome)
+		}
+		h.behind(h.step)
+		h.wantPublished(0)
+		if h.sub.pending[laneBatch] != nil {
+			t.Fatalf("pending = %+v, want none", h.sub.pending[laneBatch])
+		}
+	})
+
+	t.Run("a height the node has no block for", func(t *testing.T) {
+		h, r, _ := start(t)
+		h.node.put(signSend(testKeyPair(t), h.node.momentum, []byte{1}, 21000, 2, r.Hash))
+		h.node.atHeight = func(types.Address, uint64) (*nom.AccountBlock, error) { return nil, nil }
+		h.step()
+		h.wantPublished(1)
+		if h.sub.pending[laneBatch] != nil || !h.logHas("no block at height 1") {
+			t.Fatalf("pending = %+v, log = %q", h.sub.pending[laneBatch], h.out.String())
+		}
+	})
+
+	t.Run("the adoption's read reached another node", func(t *testing.T) {
+		h := newSubmitHarness(t, 1, 2)
+		h.node.momentum = testMomentum(3, 1000)
+		low := signSend(testKeyPair(t), h.node.momentum, packSubmit(t, h.commitment(2, 7, 80)), 21000, 1, types.ZeroHash)
+		h.node.put(low)
+		h.hold(1, 0)
+		h.sub.retry[1] = &retryState{batchID: 0, dropped: 1}
+		h.node.frontierFn = func(call int) *nom.AccountBlock {
+			if call == 2 {
+				return nil
+			}
+			return low
+		}
+		h.step()
+		h.wantPublished(0)
+	})
+
+	t.Run("another block at the frontier's height", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		h.hold(1, 0)
+		kp := testKeyPair(t)
+		one := signSend(kp, h.node.momentum, []byte{1}, 21000, 1, types.ZeroHash)
+		other := signSend(kp, h.node.momentum, []byte{2}, 21000, 1, types.ZeroHash)
+		h.node.frontierFn = func(call int) *nom.AccountBlock {
+			if call == 1 {
+				return one
+			}
+			return other
+		}
+		h.step()
+		h.wantPublished(0)
+		if !h.logHas("at height 1 changed from " + one.Hash.String() + " to " + other.Hash.String()) {
+			t.Fatalf("log = %q", h.out.String())
+		}
+	})
+
+	builds := map[string]func(h *submitHarness, low *nom.AccountBlock){
+		"a momentum holds it": func(h *submitHarness, low *nom.AccountBlock) {
+			h.node.statuses[low.Hash] = znnd.SendStatus{Block: low}
+		},
+		"another key signed it": func(h *submitHarness, low *nom.AccountBlock) {
+			f := low.Copy()
+			f.Signature = foreignKeyPair(h.t).Sign(f.Hash.Bytes())
+			h.node.put(f)
+		},
+	}
+	for name, edit := range builds {
+		t.Run("not when "+name, func(t *testing.T) {
+			h, _, c2 := start(t)
+			edit(h, h.lastBlock())
+			h.step()
+			h.wantPublished(2)
+			if b := h.lastBlock(); b.Height != 2 || !bytes.Equal(b.Data, packSubmit(t, c2)) {
+				t.Fatalf("published height %d, want domain 2's batch above it", b.Height)
+			}
+		})
+	}
+
+	for _, height := range []uint64{1, 2} {
+		t.Run(fmt.Sprintf("a read that fails at height %d", height), func(t *testing.T) {
+			h, _, _ := start(t)
+			first := h.lastBlock()
+			h.node.put(signSend(testKeyPair(t), h.node.momentum, []byte{1}, 21000, 2, first.Hash))
+			h.node.status = func(hash types.Hash) (znnd.SendStatus, error) {
+				if hash == h.node.blocks[height].Hash {
+					return znnd.SendStatus{}, errors.New("node down")
+				}
+				return znnd.SendStatus{}, nil
+			}
+			h.step()
+			h.wantPublished(1)
+			if h.sub.pending[laneBatch] != nil || !h.logHas("node down") {
+				t.Fatalf("pending = %+v, log = %q", h.sub.pending[laneBatch], h.out.String())
+			}
+		})
+	}
+
+	t.Run("a frontier that moves before the build", func(t *testing.T) {
+		for _, release := range []bool{false, true} {
+			h := newSubmitHarness(t, 1)
+			if release {
+				h.queue[1] = 1
+			} else {
+				h.hold(1, 0)
+			}
+			b := signSend(testKeyPair(t), h.node.momentum, packSubmit(t, commitmentFor(1, harnessExecutor, 3, 9)), 21000, 1, types.ZeroHash)
+			h.node.blocks[1] = b
+			h.node.frontierFn = func(call int) *nom.AccountBlock {
+				if call == 1 {
+					return nil
+				}
+				return b
+			}
+			h.step()
+			h.wantPublished(0)
+			if !h.logHas("moved from height 0 to 1 while building") {
+				t.Fatalf("log = %q", h.out.String())
+			}
+		}
+	})
+
+	t.Run("the log cannot be written", func(t *testing.T) {
+		h, r, _ := start(t)
+		h.sub.log = &failingSends{memLog: h.sub.log.(*memLog)}
+		h.step()
+		h.step()
+		h.wantPublished(1)
+		if h.sub.pending[laneBatch] != nil || !h.logHas("nothing is sent until the executor restarts") {
+			t.Fatalf("pending = %+v, want none after %s, log = %q", h.sub.pending[laneBatch], r.Hash, h.out.String())
+		}
+	})
+}
+
+// failingSends is a log that cannot record a send.
+type failingSends struct{ *memLog }
+
+func (failingSends) Sent(SendRecord) error { return errors.New("disk full") }
+
+func TestSendRecordOf(t *testing.T) {
+	kp := testKeyPair(t)
+	m := testMomentum(3, 1000)
+	c := commitmentFor(7, harnessExecutor, 5, 10)
+	msg := twoMsgs()[0]
+	enc, err := msg.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack := func(name string, args ...any) []byte {
+		data, err := definition.ABISettlement.PackMethod(name, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	relay := pack(definition.SettlementRelayMessageMethodName, uint32(7), uint64(5), enc, []byte{})
+	for name, tc := range map[string]struct {
+		data []byte
+		want SendRecord
+	}{
+		"batch":   {packSubmit(t, c), SendRecord{DomainID: 7, BatchID: 5, Method: definition.SettlementSubmitBatchMethodName}},
+		"relay":   {relay, SendRecord{DomainID: 7, BatchID: 5, Method: definition.SettlementRelayMessageMethodName, OutboxID: codec.OutboxID(7, 5, msg.InputIndex, msg.OutboxIndex)}},
+		"release": {pack(definition.SettlementReleaseWithdrawalsMethodName, uint32(7)), SendRecord{DomainID: 7, Method: definition.SettlementReleaseWithdrawalsMethodName}},
+	} {
+		b := signSend(kp, m, tc.data, 21000, 3, types.Hash{0x33})
+		want := tc.want
+		want.Height, want.Hash, want.DataHash = 3, b.Hash, types.NewHash(tc.data)
+		want.DataHex, want.PreviousHex = hex.EncodeToString(tc.data), types.Hash{0x33}.String()
+		if r, ok := sendRecordOf(kp, b); !ok || r != want {
+			t.Errorf("%s: record = %+v, %v; want %+v", name, r, ok, want)
+		}
+	}
+	resign := func(b *nom.AccountBlock) *nom.AccountBlock {
+		b.Hash = b.ComputeHash()
+		b.Signature = kp.Sign(b.Hash.Bytes())
+		return b
+	}
+	for name, edit := range map[string]func(b *nom.AccountBlock) *nom.AccountBlock{
+		"another key": func(b *nom.AccountBlock) *nom.AccountBlock {
+			b.Signature = foreignKeyPair(t).Sign(b.Hash.Bytes())
+			return b
+		},
+		"another hash":        func(b *nom.AccountBlock) *nom.AccountBlock { b.Hash = types.Hash{0x01}; return b },
+		"another address":     func(b *nom.AccountBlock) *nom.AccountBlock { b.Address = types.Address{0x09}; return resign(b) },
+		"another destination": func(b *nom.AccountBlock) *nom.AccountBlock { b.ToAddress = types.TokenContract; return resign(b) },
+		"an amount":           func(b *nom.AccountBlock) *nom.AccountBlock { b.Amount = big.NewInt(1); return resign(b) },
+		"no amount":           func(b *nom.AccountBlock) *nom.AccountBlock { b.Amount = nil; return b },
+		"a receive":           func(b *nom.AccountBlock) *nom.AccountBlock { b.BlockType = nom.BlockTypeUserReceive; return resign(b) },
+		"no method":           func(b *nom.AccountBlock) *nom.AccountBlock { b.Data = []byte{1, 2}; return resign(b) },
+		"another method": func(b *nom.AccountBlock) *nom.AccountBlock {
+			b.Data = pack(definition.SettlementBuyStorageMethodName, uint32(7), types.Hash{1}, uint64(1))
+			return resign(b)
+		},
+		"an unreadable commitment": func(b *nom.AccountBlock) *nom.AccountBlock {
+			b.Data = pack(definition.SettlementSubmitBatchMethodName, []byte{1})
+			return resign(b)
+		},
+		"an unreadable message": func(b *nom.AccountBlock) *nom.AccountBlock {
+			b.Data = pack(definition.SettlementRelayMessageMethodName, uint32(7), uint64(5), []byte{1}, []byte{})
+			return resign(b)
+		},
+		"cut arguments": func(b *nom.AccountBlock) *nom.AccountBlock { b.Data = b.Data[:20]; return resign(b) },
+	} {
+		if r, ok := sendRecordOf(kp, edit(signSend(kp, m, packSubmit(t, c), 21000, 3, types.Hash{0x33}))); ok {
+			t.Errorf("%s: record = %+v, want none", name, r)
+		}
+	}
+}
+
 func TestSubmitRepricesUnderpricedSend(t *testing.T) {
 	// start returns a harness with batch 0 published as b0 at fusion
 	// price 1000.
@@ -1541,13 +2258,14 @@ func TestSubmitAbandoned(t *testing.T) {
 	if st := h.sup.SubmitterStatus(); st.Last == nil || st.Last.Outcome != OutcomeAbandoned || st.Last.Hash != b.Hash {
 		t.Fatalf("SubmitterStatus.Last = %+v, want the send abandoned", st.Last)
 	}
-	checks := h.node.statusCount(b.Hash)
 
 	h.step()
 	h.wantPublished(2)
 	if r, _ := h.last(); r.DomainID != 2 {
 		t.Fatalf("next send for domain %d, want 2", r.DomainID)
 	}
+	// The build above it asked whether the node still pools it.
+	checks := h.node.statusCount(b.Hash)
 	h.step()
 	h.step()
 	if got := h.node.statusCount(b.Hash); got != checks {
@@ -1663,6 +2381,10 @@ func (f *resolveFixture) mustResolve(want sendCheck) {
 		f.t.Fatalf("resolveSend frontier = %+v, want it set exactly for an unconfirmed send", got.Frontier)
 	}
 	got.Frontier = nil
+	if received := got.Received != (types.Hash{}); received != (got.ReceiveHeight != 0) || received && want.Unconfirmed {
+		f.t.Fatalf("resolveSend received = %s in momentum %d, unconfirmed %v", got.Received, got.ReceiveHeight, want.Unconfirmed)
+	}
+	got.Received, got.ReceiveHeight = types.Hash{}, 0
 	if got != want {
 		f.t.Fatalf("resolveSend = %+v, want %+v", got, want)
 	}
@@ -2862,7 +3584,7 @@ func TestResumeDroppedSendIsAdopted(t *testing.T) {
 		b, r := restoredSend(c2, 0xb2, packSubmit(t, c2))
 		lg := &memLog{}
 		lg.Sent(r)
-		h.node.put(&nom.AccountBlock{Height: 4, Hash: types.Hash{0x04}, Data: []byte{1}})
+		h.confirmed(&nom.AccountBlock{Height: 4, Hash: types.Hash{0x04}, Data: []byte{1}})
 		h.sub.resume(lg, nil, nil)
 		h.step()
 		h.wantPublished(0)

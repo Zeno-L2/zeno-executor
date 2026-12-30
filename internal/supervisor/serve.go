@@ -177,6 +177,10 @@ type workerState struct {
 	// A later owed comparison replaces an earlier one: the state-root chain covers every
 	// commitment that is not compared.
 	owed *codec.BatchCommitment
+	// kept holds the reports, with their withdrawals, of batches whose
+	// verified file has another outbox root, made while Settlement could
+	// not be read. retryUnverified checks and stores them.
+	kept map[uint64]StoredBatch
 	// recheck is a batch Settlement accepted from this executor after
 	// the worker retracted it: checkTip compares the next report of it
 	// with the accepted entry. nil when none.

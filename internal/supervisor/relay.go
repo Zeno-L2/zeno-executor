@@ -341,6 +341,13 @@ func (u *submitter) sendWithdrawal(ctx context.Context, i int, r SendRecord, dat
 	d := sl.w.DomainID
 	release := r.Method == definition.SettlementReleaseWithdrawalsMethodName
 
+	f, ends, err := u.followForgotten()
+	if err != nil {
+		u.outage(err)
+	}
+	if ends || err != nil {
+		return true
+	}
 	b, err := buildSend(s.src.Node, s.key, s.cfg.NetworkName, data)
 	if err != nil {
 		if errors.Is(err, errInsufficientPlasma) {
@@ -364,6 +371,9 @@ func (u *submitter) sendWithdrawal(ctx context.Context, i int, r SendRecord, dat
 	u.mu.Lock()
 	u.plasmaText = ""
 	u.mu.Unlock()
+	if u.frontierMoved(f, b) {
+		return true
+	}
 	if o := u.pending[laneBatch]; o != nil && b.Height <= o.r.Height {
 		u.laneFrontier(b, o)
 		return true

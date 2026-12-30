@@ -25,6 +25,7 @@ const (
 	compareHandOff                       // compare with the stored hand-off
 	unverifiedHandOff                    // Settlement unreadable: store unverified
 	discardHandOff                       // another member's accepted batch made the batch wrong: its withdrawals are read and dropped
+	keepHandOff                          // Settlement unreadable over a verified file of another root: keep the report in memory
 )
 
 const (
@@ -95,8 +96,9 @@ func storeError(what string, err error) error {
 // file. A batch below it with no such file is verified against
 // Settlement's accepted entry, or stored unverified when Settlement
 // cannot be read. A file of another outbox root holds another batch's
-// withdrawals: the entry decides, a failed read keeps the file and
-// leaves the report owed, and the verified report replaces the file.
+// withdrawals: the entry decides, a failed read keeps the file, leaves
+// the report owed and keeps it with its withdrawals for retryUnverified,
+// and the verified report replaces the file.
 func openHandOff(c codec.BatchCommitment, committed bool, w WorkerConfig, executor types.Address, src Sources, st *workerState) (*handOff, error) {
 	if err := checkCommitment(c, w, executor); err != nil {
 		return nil, err
@@ -160,7 +162,7 @@ func openHandOff(c codec.BatchCommitment, committed bool, w WorkerConfig, execut
 			st.owed = &c
 			st.mu.Unlock()
 			log.Printf("supervisor: domain %d WARN: batch %d: report differs from the stored withdrawals and Settlement cannot be read: %s; the file is kept and the report is compared again", c.DomainID, c.BatchID, redactEndpointErr(st.rawURL, err))
-			h.mode = discardHandOff
+			h.mode = keepHandOff
 			return h, nil
 		}
 		log.Printf("supervisor: domain %d WARN: batch %d withdrawals stored unverified: Settlement read: %s; the supervisor checks them once Settlement answers", c.DomainID, c.BatchID, redactEndpointErr(st.rawURL, err))
@@ -273,6 +275,9 @@ func (h *handOff) close(st *workerState) error {
 		}
 	case discardHandOff:
 		return nil
+	case keepHandOff:
+		keepReport(StoredBatch{DomainID: c.DomainID, BatchID: c.BatchID, Withdrawals: h.got}, st)
+		return nil
 	case compareHandOff:
 		var cause error
 		if len(h.got) != len(h.stored) {
@@ -301,6 +306,10 @@ func (h *handOff) close(st *workerState) error {
 			return storeError(fmt.Sprintf("write batch %d", c.BatchID), err)
 		}
 	}
+	// This report takes the place of one kept for the same batch.
+	st.mu.Lock()
+	delete(st.kept, c.BatchID)
+	st.mu.Unlock()
 
 	if h.mode == unverifiedHandOff || h.mode == compareHandOff && !h.storedVerified {
 		return nil
@@ -428,11 +437,51 @@ func checkTotals(sums map[codec.AssetID]*big.Int, summary codec.AssetFlowSummary
 	return fmt.Errorf("asset %x: withdrawals sum to %s, the batch has no withdrawalDebit for it", extra[0][:], sums[extra[0]])
 }
 
-// retryUnverified checks the domain's lowest unverified stored batch
-// against Settlement's accepted entry when the schedule says a retry is
-// due. A mismatch or an entry that cannot be read at all is a
-// consistency fault. Any other failure is recorded on the schedule and
-// the batch stays unverified. serve calls it before a request frame's
+// keepReport keeps b, a reported batch that retryUnverified has yet to
+// check, in memory: the store holds a verified file for its batchId. A
+// Retract leaves it, as Settlement accepted the batch, and a later report
+// of the batch takes its place. The kept batches hold at most
+// ipc.MaxHandOffWithdrawals withdrawals together, and one above that is
+// dropped. A restart of the supervisor restarts the worker, which reports
+// its unfinalized batches again.
+func keepReport(b StoredBatch, st *workerState) {
+	st.mu.Lock()
+	n := len(b.Withdrawals)
+	for id, k := range st.kept {
+		if id != b.BatchID {
+			n += len(k.Withdrawals)
+		}
+	}
+	fits := n <= ipc.MaxHandOffWithdrawals
+	if fits {
+		if st.kept == nil {
+			st.kept = make(map[uint64]StoredBatch)
+		}
+		st.kept[b.BatchID] = b
+	}
+	st.mu.Unlock()
+	if !fits {
+		log.Printf("supervisor: domain %d WARN: batch %d: too many withdrawals wait for Settlement to answer; this report's are dropped, and the worker reports them again when it restarts before the batch is final", b.DomainID, b.BatchID)
+	}
+}
+
+// lowestKept returns the kept batch with the lowest BatchID.
+func lowestKept(st *workerState) (b StoredBatch, ok bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for id, k := range st.kept {
+		if !ok || id < b.BatchID {
+			b, ok = k, true
+		}
+	}
+	return b, ok
+}
+
+// retryUnverified checks the domain's lowest unverified stored batch, or
+// the lowest kept one when that is lower, against Settlement's accepted
+// entry when the schedule says a retry is due. A mismatch or an entry
+// that cannot be read at all is a consistency fault. Any other failure
+// is recorded on the schedule and the batch stays unverified. serve calls it before a request frame's
 // reply. The submitter goroutine also reads and removes verified
 // batches; the store's own lock serialises the calls. The caller holds
 // no lock.
@@ -445,6 +494,14 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 	}
 
 	id, found := st.withdrawals.lowestUnverified()
+	b, kept := lowestKept(st)
+	which := "stored"
+	if kept && found && id < b.BatchID {
+		kept = false
+	}
+	if kept {
+		id, found, which = b.BatchID, true, "kept"
+	}
 	if !found {
 		return nil
 	}
@@ -461,7 +518,7 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 			done = &r
 		default:
 			st.mu.Unlock()
-			recordRetryFailure(w.DomainID, id, errors.New("Settlement read still running"), st)
+			recordRetryFailure(w.DomainID, id, which, errors.New("Settlement read still running"), st)
 			return nil
 		}
 	}
@@ -477,18 +534,21 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 			if errors.Is(err, recovery.ErrHalted) {
 				return fault(st, fmt.Errorf("%w: domain %d batch %d has no readable accepted entry: %w", ErrInconsistent, w.DomainID, id, err))
 			}
-			recordRetryFailure(w.DomainID, id, err, st)
+			recordRetryFailure(w.DomainID, id, which, err, st)
 			return nil
 		}
 	}
 
-	b, ok, err := st.withdrawals.Batch(id)
-	if err != nil {
-		recordRetryFailure(w.DomainID, id, err, st)
-		return nil
-	}
-	if !ok {
-		return nil
+	if !kept {
+		stored, ok, err := st.withdrawals.Batch(id)
+		if err != nil {
+			recordRetryFailure(w.DomainID, id, which, err, st)
+			return nil
+		}
+		if !ok {
+			return nil
+		}
+		b = stored
 	}
 	ref, err := referenceOf(e)
 	if err == nil {
@@ -502,20 +562,27 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 				if errors.Is(ferr, recovery.ErrHalted) {
 					return fault(st, fmt.Errorf("%w: domain %d batch %d: Settlement read for the accepted batches below it: %w", ErrInconsistent, w.DomainID, id, ferr))
 				}
-				recordRetryFailure(w.DomainID, id, ferr, st)
+				recordRetryFailure(w.DomainID, id, which, ferr, st)
 				return nil
 			}
 			stale = recut
 		}
 		if !stale {
-			return fault(st, fmt.Errorf("%w: domain %d batch %d stored withdrawals differ from Settlement's accepted entry: %w", ErrInconsistent, w.DomainID, id, err))
+			return fault(st, fmt.Errorf("%w: domain %d batch %d %s withdrawals differ from Settlement's accepted entry: %w", ErrInconsistent, w.DomainID, id, which, err))
 		}
-		if rerr := st.withdrawals.Remove(id); rerr != nil {
-			recordRetryFailure(w.DomainID, id, rerr, st)
-			return nil
+		if kept {
+			log.Printf("supervisor: domain %d batch %d: the report kept while Settlement could not be read is not Settlement's accepted batch (%v); another member's batch was accepted at or below it; it is dropped", w.DomainID, id, err)
+		} else {
+			if rerr := st.withdrawals.Remove(id); rerr != nil {
+				recordRetryFailure(w.DomainID, id, which, rerr, st)
+				return nil
+			}
+			log.Printf("supervisor: domain %d batch %d: stored unverified withdrawals are not those of Settlement's accepted batch (%v); another member's batch was accepted at or below it; the file is removed", w.DomainID, id, err)
 		}
-		log.Printf("supervisor: domain %d batch %d: stored unverified withdrawals are not those of Settlement's accepted batch (%v); another member's batch was accepted at or below it; the file is removed", w.DomainID, id, err)
 		st.mu.Lock()
+		if kept {
+			delete(st.kept, id)
+		}
 		st.verify.delay = st.verify.base
 		st.verify.after = time.Now().Add(st.verify.base)
 		st.verify.failing = false
@@ -524,11 +591,14 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 	}
 	b.Verified, b.OutboxRoot = true, e.OutboxRoot
 	if err := st.withdrawals.Put(b); err != nil {
-		recordRetryFailure(w.DomainID, id, err, st)
+		recordRetryFailure(w.DomainID, id, which, err, st)
 		return nil
 	}
 
 	st.mu.Lock()
+	if kept {
+		delete(st.kept, id)
+	}
 	st.verify.delay = st.verify.base
 	st.verify.after = time.Now().Add(st.verify.base)
 	st.verify.failing = false
@@ -537,8 +607,9 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 }
 
 // recordRetryFailure doubles the retry wait up to the cap, pushes the
-// next retry out by it and logs the first failure of a run.
-func recordRetryFailure(domainID uint32, batchID uint64, err error, st *workerState) {
+// next retry out by it and logs the first failure of a run. which says
+// whether the withdrawals are the stored or the kept ones.
+func recordRetryFailure(domainID uint32, batchID uint64, which string, err error, st *workerState) {
 	st.mu.Lock()
 	v := &st.verify
 	v.delay = min(2*v.delay, v.max)
@@ -548,7 +619,7 @@ func recordRetryFailure(domainID uint32, batchID uint64, err error, st *workerSt
 	delay := v.delay
 	st.mu.Unlock()
 	if first {
-		log.Printf("supervisor: domain %d WARN: batch %d stored withdrawals still unverified: %s; retrying in %s", domainID, batchID, redactEndpointErr(st.rawURL, err), delay)
+		log.Printf("supervisor: domain %d WARN: batch %d %s withdrawals still unverified: %s; retrying in %s", domainID, batchID, which, redactEndpointErr(st.rawURL, err), delay)
 	}
 }
 

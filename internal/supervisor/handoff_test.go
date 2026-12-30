@@ -608,6 +608,134 @@ func TestHandOffBelowTheMarkUnderAnotherPillar(t *testing.T) {
 		h.finish()
 	})
 
+	// kept is verifiedFile once f was reported while Settlement could not
+	// be read.
+	kept := func(t *testing.T) (*cursorHarness, codec.BatchCommitment, []ipc.Withdrawal, codec.BatchCommitment, []ipc.Withdrawal) {
+		h, c, cws, f, fws := verifiedFile(t)
+		holdRetries(h.st, true)
+		h.chain.set(func(ch *chainFake) { ch.entryErr = errors.New("node down") })
+		h.send(ipc.Retract{FromBatchID: 1})
+		h.handOff(ipc.Committed{Commitment: f}, fws...)
+		h.sync()
+		return h, c, cws, f, fws
+	}
+	answers := func(h *cursorHarness, edit func(ch *chainFake)) {
+		h.chain.set(func(ch *chainFake) {
+			ch.entryErr = nil
+			if edit != nil {
+				edit(ch)
+			}
+		})
+		holdRetries(h.st, false)
+	}
+	wantKept := func(t *testing.T, h *cursorHarness, n int) {
+		t.Helper()
+		h.st.mu.Lock()
+		defer h.st.mu.Unlock()
+		if len(h.st.kept) != n {
+			t.Fatalf("%d reports are kept, want %d", len(h.st.kept), n)
+		}
+	}
+
+	t.Run("a report kept through a read failure is stored once Settlement answers", func(t *testing.T) {
+		h, _, cws, f, fws := kept(t)
+		holdRetries(h.st, false)
+		h.sync() // still down
+		wantStoredEqual(t, h.wantStored(1, true), cws)
+		answers(h, nil)
+		h.sync()
+		b := h.wantStored(1, true)
+		if b.OutboxRoot != f.OutboxRoot {
+			t.Fatalf("stored root = %v, want %v", b.OutboxRoot, f.OutboxRoot)
+		}
+		wantStoredEqual(t, b, fws)
+		wantKept(t, h, 0)
+		h.finish()
+	})
+
+	t.Run("a kept report that another member's batch made wrong is dropped", func(t *testing.T) {
+		h, c, cws, _, _ := kept(t)
+		h.st.mu.Lock()
+		h.st.owed = nil // it is checked on its own
+		h.st.mu.Unlock()
+		answers(h, func(ch *chainFake) { ch.entries[1] = otherEntry(t, c) })
+		h.sync()
+		wantStoredEqual(t, h.wantStored(1, true), cws)
+		wantKept(t, h, 0)
+		h.finish()
+	})
+
+	t.Run("a later report takes the place of a kept one", func(t *testing.T) {
+		h, _, _, f, fws := kept(t)
+		h.send(ipc.Retract{FromBatchID: 1})
+		h.sync()
+		wantKept(t, h, 1) // Settlement accepted the batch
+		h.chain.set(func(ch *chainFake) { ch.entryErr = nil })
+		h.handOff(ipc.Committed{Commitment: f}, fws[:1]...)
+		h.wantFault("withdrawals fail verification")
+		wantKept(t, h, 1) // that report was not stored
+	})
+
+	t.Run("a stored report ends a kept one", func(t *testing.T) {
+		h, _, _, f, fws := kept(t)
+		h.chain.set(func(ch *chainFake) { ch.entryErr = nil })
+		h.send(ipc.Retract{FromBatchID: 1})
+		h.handOff(ipc.Committed{Commitment: f}, fws...)
+		h.sync()
+		wantKept(t, h, 0)
+		wantStoredEqual(t, h.wantStored(1, true), fws)
+		h.finish()
+	})
+
+	t.Run("the lowest of the unverified files and the kept reports is checked first", func(t *testing.T) {
+		for _, tc := range []struct{ file, first, second uint64 }{{1, 2, 3}, {3, 1, 2}} {
+			h := newCursorHarness(t)
+			captureLog(t)
+			holdRetries(h.st, true)
+			batches := map[uint64]StoredBatch{}
+			h.chain.set(func(ch *chainFake) {
+				ch.next = 5
+				for id := uint64(1); id <= 3; id++ {
+					c, ws := h.batch(id, 3, twoMessages(0))
+					ch.entries[id] = otherEntry(t, c)
+					batches[id] = StoredBatch{DomainID: 1, BatchID: id, Withdrawals: storedOf(ws)}
+				}
+			})
+			if err := h.st.withdrawals.Put(batches[tc.file]); err != nil {
+				t.Fatal(err)
+			}
+			keepReport(batches[tc.second], h.st)
+			keepReport(batches[tc.first], h.st)
+			for want := uint64(1); want <= 3; want++ {
+				holdRetries(h.st, false)
+				h.sync()
+				for id := uint64(1); id <= 3; id++ {
+					if verified, _ := h.st.withdrawals.Lookup(id); verified != (id <= want) {
+						t.Fatalf("file %d: after %d checks batch %d is verified %v", tc.file, want, id, verified)
+					}
+				}
+			}
+			wantKept(t, h, 0)
+			h.finish()
+		}
+	})
+
+	t.Run("the kept withdrawals are bounded", func(t *testing.T) {
+		logs := captureLog(t)
+		st := &workerState{}
+		keepReport(StoredBatch{DomainID: 1, BatchID: 1, Withdrawals: make([]StoredWithdrawal, ipc.MaxHandOffWithdrawals-1)}, st)
+		keepReport(StoredBatch{DomainID: 1, BatchID: 2, Withdrawals: make([]StoredWithdrawal, 2)}, st)
+		keepReport(StoredBatch{DomainID: 1, BatchID: 3, Withdrawals: make([]StoredWithdrawal, 1)}, st)
+		// A second report of batch 1 takes the place of the first.
+		keepReport(StoredBatch{DomainID: 1, BatchID: 1, Withdrawals: make([]StoredWithdrawal, ipc.MaxHandOffWithdrawals-2)}, st)
+		if n := len(st.kept[1].Withdrawals); n != ipc.MaxHandOffWithdrawals-2 {
+			t.Fatalf("batch 1 keeps %d withdrawals, want its second report's", n)
+		}
+		if len(st.kept) != 2 || countOf(logs, "batch 2: too many withdrawals wait") != 1 {
+			t.Fatalf("%d reports are kept, want batches 1 and 3:\n%s", len(st.kept), logs.String())
+		}
+	})
+
 	// unverifiedFile stores first, in an outage, as an unverified file.
 	unverifiedFile := func(t *testing.T, first func(c, f codec.BatchCommitment, cws, fws []ipc.Withdrawal) (codec.BatchCommitment, []ipc.Withdrawal)) (*cursorHarness, codec.BatchCommitment, []ipc.Withdrawal, codec.BatchCommitment, []ipc.Withdrawal) {
 		captureLog(t)
