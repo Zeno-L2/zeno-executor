@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2425,6 +2426,43 @@ func TestCommitAndLocalWriteFailures(t *testing.T) {
 		}
 		requireRestartCommits(t, cfg)
 	})
+}
+
+// brokenDiskDomain is a domain whose module store cannot be written at its
+// third input.
+type brokenDiskDomain struct {
+	scriptDomain
+	err error
+}
+
+func (d brokenDiskDomain) Apply(a domain.StateAccess, in domain.Input) (domain.Effects, error) {
+	if in.(scriptInput).idx == 2 {
+		return domain.Effects{}, fmt.Errorf("wasm: store module: %w", &os.PathError{Op: "write", Path: "wasm-code", Err: d.err})
+	}
+	return d.scriptDomain.Apply(a, in)
+}
+
+// TestDiskFailureInTheDomainIsTransient fails a write of the domain
+// plugin. A full or failing disk ends the run unhalted, and the next run
+// goes on; any other error of the domain halts it.
+func TestDiskFailureInTheDomainIsTransient(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		halts bool
+	}{{syscall.ENOSPC, false}, {syscall.EDQUOT, false}, {syscall.EIO, false}, {syscall.EACCES, true}} {
+		t.Run(tc.err.Error(), func(t *testing.T) {
+			src := &chainSource{}
+			src.set(buildChain(t, 10, 0), 12)
+			cfg := validConfig(t, src)
+			err := runUntilWith(t, cfg, brokenDiskDomain{err: tc.err}, func() bool { return false })
+			if !errors.Is(err, tc.err) || errors.Is(err, recovery.ErrHalted) != tc.halts || errors.Is(err, recovery.ErrSourceUnavailable) {
+				t.Fatalf("Run = %v, want the disk's error, halted %v", err, tc.halts)
+			}
+			if !tc.halts {
+				requireRestartCommits(t, cfg)
+			}
+		})
+	}
 }
 
 // requireRestartCommits runs cfg again without its OnRecover hook

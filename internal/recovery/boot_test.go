@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/chain/nom"
@@ -611,6 +612,76 @@ func TestBootBundleStatFailureIsNotAHalt(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustBoot(t, cfg)
+}
+
+// TestBootDiskFailureIsNotAHalt boots what a commit that stopped before
+// its cursor left, and fails one directory sync after the other. A full or
+// failing disk ends the boot, and the next one goes on from there.
+func TestBootDiskFailureIsNotAHalt(t *testing.T) {
+	saved := syncDir
+	t.Cleanup(func() { syncDir = saved })
+	interrupted := func(t *testing.T) (Config, Position) {
+		cfg := buildTree(t, 4, 3)
+		cfg.Momenta = newChainSource(9, 0)
+		want, _, err := ReadCursor(cfg.Layout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeSnapshotAt(t, cfg, Position{LastInputSeq: 5, MomentumHeight: 5, NextBatchID: 4}, 0x55, testSTF)
+		var w []MomentumRef
+		for h := uint64(1); h <= 5; h++ {
+			w = append(w, MomentumRef{Height: h, Hash: canonHash(h, 0)})
+		}
+		if err := writeMomentumWindow(cfg.Layout, w); err != nil {
+			t.Fatal(err)
+		}
+		return cfg, want
+	}
+	// failAt makes the n-th sync from now fail with err, and reports whether
+	// one did.
+	failAt := func(n int, err error) (failed *bool) {
+		failed = new(bool)
+		syncDir = func(dir string) error {
+			if n--; n == 0 {
+				*failed = true
+				return &os.PathError{Op: "sync", Path: dir, Err: err}
+			}
+			return saved(dir)
+		}
+		return failed
+	}
+
+	for _, errno := range []syscall.Errno{syscall.ENOSPC, syscall.EDQUOT, syscall.EIO} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			for n := 1; ; n++ {
+				cfg, want := interrupted(t)
+				failed := failAt(n, errno)
+				_, err := Boot(cfg)
+				syncDir = saved
+				if !*failed {
+					if err != nil {
+						t.Fatalf("Boot: %v", err)
+					}
+					if n == 1 {
+						t.Fatal("the boot syncs nothing")
+					}
+					return
+				}
+				if !errors.Is(err, errno) || errors.Is(err, ErrHalted) {
+					t.Fatalf("sync %d: Boot = %v, want the disk's error and no halt", n, err)
+				}
+				if rdy := mustBoot(t, cfg); rdy.Position != want {
+					t.Fatalf("sync %d: the next boot is at %+v, want %+v", n, rdy.Position, want)
+				}
+			}
+		})
+	}
+
+	t.Run("another error halts", func(t *testing.T) {
+		cfg, _ := interrupted(t)
+		failAt(1, syscall.EACCES)
+		mustHalt(t, cfg)
+	})
 }
 
 func TestBootRemovesStaleTemporaryFiles(t *testing.T) {

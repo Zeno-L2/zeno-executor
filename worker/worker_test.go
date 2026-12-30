@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -439,21 +441,29 @@ func TestStatuses(t *testing.T) {
 		}
 	})
 
-	t.Run("newPlugin error", func(t *testing.T) {
-		storagePath := t.TempDir()
-		cfg := validWorkerConfig(storagePath)
-		a, b := net.Pipe()
-		defer a.Close()
-		go func() {
-			ipc.WriteMessage(b, cfg)
-			b.Close()
-		}()
-		failingPlugin := func(ipc.WorkerConfig) (domain.Domain, error) { return nil, errors.New("boom") }
-		status := run(context.Background(), a, failingPlugin)
-		if status != ipc.ExitConfig {
-			t.Fatalf("status = %d, want %d", status, ipc.ExitConfig)
-		}
-	})
+	for name, tc := range map[string]struct {
+		err    error
+		status int
+	}{
+		"newPlugin error":               {errors.New("boom"), ipc.ExitConfig},
+		"newPlugin error of the disk":   {fmt.Errorf("code store: %w", &os.PathError{Op: "mkdir", Path: "wasm-code", Err: syscall.ENOSPC}), 1},
+		"newPlugin error of the access": {fmt.Errorf("code store: %w", &os.PathError{Op: "mkdir", Path: "wasm-code", Err: syscall.EACCES}), ipc.ExitConfig},
+	} {
+		t.Run(name, func(t *testing.T) {
+			storagePath := t.TempDir()
+			cfg := validWorkerConfig(storagePath)
+			a, b := net.Pipe()
+			defer a.Close()
+			go func() {
+				ipc.WriteMessage(b, cfg)
+				b.Close()
+			}()
+			failingPlugin := func(ipc.WorkerConfig) (domain.Domain, error) { return nil, tc.err }
+			if status := run(context.Background(), a, failingPlugin); status != tc.status {
+				t.Fatalf("status = %d, want %d", status, tc.status)
+			}
+		})
+	}
 
 	t.Run("genesis root mismatch", func(t *testing.T) {
 		var logs bytes.Buffer
