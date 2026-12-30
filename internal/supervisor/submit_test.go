@@ -1501,6 +1501,98 @@ func TestSubmitFollowsAForgottenSend(t *testing.T) {
 		}
 	})
 
+	// rejectedRelay has a relay that was re-priced and then rejected, and
+	// returns its two blocks.
+	rejectedRelay := func(t *testing.T) (h *submitHarness, first, second *nom.AccountBlock) {
+		h, _ = newRelayHarness(t, 1, twoMsgs()...)
+		h.node.momentum = testMomentum(3, 1000)
+		h.step()
+		first = h.lastBlock()
+		h.atMomentum(3, 1500, 43)
+		h.step()
+		h.wantPublished(2)
+		second = h.lastBlock()
+		h.receiveSend(second)
+		h.step()
+		return h, first, second
+	}
+	oneRejection := func(t *testing.T, h *submitHarness) {
+		t.Helper()
+		if rr := h.sub.relayRetry[1]; rr == nil || rr.rejections != 1 {
+			t.Fatalf("relayRetry = %+v, want one rejection", rr)
+		}
+	}
+
+	t.Run("a copy that another node still pools counts nothing", func(t *testing.T) {
+		h, first, _ := rejectedRelay(t)
+		h.advance(time.Hour)
+		h.node.frontierFn = func(int) *nom.AccountBlock { return first }
+		h.step()
+		h.node.frontierFn = nil
+		if p := h.sub.pending[laneWithdrawal]; p == nil || p.r.Hash != first.Hash {
+			t.Fatalf("pending = %+v, want the copy", p)
+		}
+		h.step()
+		if h.sub.pending[laneWithdrawal] != nil || !h.logHas("send "+first.Hash.String()+" finished rejected before") {
+			t.Fatalf("pending = %+v, log = %q", h.sub.pending[laneWithdrawal], h.out.String())
+		}
+		if r, _ := h.last(); r.Hash != first.Hash || r.Outcome != OutcomeRejected {
+			t.Fatalf("Last = %+v, want the copy rejected", r)
+		}
+		oneRejection(t, h)
+		h.node.frontierFn = func(int) *nom.AccountBlock { return first }
+		h.step()
+		h.wantPublished(2)
+		if h.sub.pending[laneWithdrawal] != nil {
+			t.Fatalf("pending = %+v, want the copy refused", h.sub.pending[laneWithdrawal])
+		}
+	})
+
+	t.Run("a momentum of another node counts nothing", func(t *testing.T) {
+		h, _, second := rejectedRelay(t)
+		h.atMomentum(1, 0, h.sub.settled[second.Hash]+h.sub.threshold())
+		h.advance(time.Hour)
+		h.behind(h.step)
+		h.step()
+		if !h.logHas("send " + second.Hash.String() + " finished rejected before") {
+			t.Fatalf("log = %q", h.out.String())
+		}
+		oneRejection(t, h)
+	})
+
+	t.Run("a batch that is read again clears nothing", func(t *testing.T) {
+		h := newSubmitHarness(t, 1)
+		c := h.hold(1, 0)
+		h.step()
+		b := h.lastBlock()
+		h.accept(c, b)
+		h.step()
+		h.sub.follow(SendRecord{DomainID: 1, Method: definition.SettlementSubmitBatchMethodName, Height: b.Height, Hash: b.Hash, DataHash: types.NewHash(b.Data)}, nil)
+		h.sub.retry[1] = &retryState{batchID: 1, rejections: 2}
+		h.step()
+		if h.sub.pending[laneBatch] != nil || h.unresolved(1) != nil {
+			t.Fatalf("pending = %+v, unresolved = %+v, want neither", h.sub.pending[laneBatch], h.unresolved(1))
+		}
+		if rs := h.sub.retry[1]; rs == nil || rs.rejections != 2 {
+			t.Fatalf("retry = %+v, want batch 1's left alone", rs)
+		}
+	})
+
+	t.Run("a receive at another height counts", func(t *testing.T) {
+		h, _, second := rejectedRelay(t)
+		at := h.sub.settled[second.Hash]
+		r, ok := sendRecordOf(testKeyPair(t), second)
+		if !ok {
+			t.Fatal("the relay has no record")
+		}
+		h.sub.follow(r, nil)
+		h.node.statuses[second.Hash] = znnd.SendStatus{Block: second, Received: true, ReceiveHeight: at + 1}
+		h.step()
+		if rr := h.sub.relayRetry[1]; rr == nil || rr.rejections != 2 {
+			t.Fatalf("relayRetry = %+v, want two rejections", rr)
+		}
+	})
+
 	t.Run("nor the block its replacement did not reach", func(t *testing.T) {
 		h := newSubmitHarness(t, 1, 2)
 		h.node.momentum = testMomentum(3, 1000)

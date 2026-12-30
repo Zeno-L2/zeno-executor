@@ -180,7 +180,7 @@ type sendCheck struct {
 	Frontier    *nom.Momentum     // the node's frontier momentum; set with Unconfirmed
 	Fault       error             // wraps ErrInconsistent: a contradiction for r.DomainID
 
-	Received      types.Hash // the block whose receive was read, the send or a copy; zero while Unconfirmed and with an Outcome that comes from no receive
+	Received      types.Hash // the block whose receive a momentum holds, the send or a copy; zero while Unconfirmed and with an Outcome that comes from no receive
 	ReceiveHeight uint64     // the momentum height of that receive
 }
 
@@ -1042,8 +1042,9 @@ func (u *submitter) check(p *pendingSend) {
 	} else {
 		ck = sendCheck{Fault: fmt.Errorf("%w: domain %d %s: send %s in the submission log cannot be read by this build: %w; it is recorded abandoned and not followed", ErrInconsistent, d, sendLabel(p.r), p.r.Hash, p.unreadable)}
 	}
-	if err == nil {
-		u.settle(ck)
+	if err == nil && u.settle(p, ck) {
+		u.again(p, st, ck)
+		return
 	}
 	switch {
 	case err != nil:
@@ -1304,11 +1305,33 @@ func (u *submitter) dropRetry(st *workerState, d uint32) {
 	st.mu.Unlock()
 }
 
-// settle notes the block whose receive gave ck its outcome.
-func (u *submitter) settle(ck sendCheck) {
-	if ck.Outcome != "" && ck.Received != (types.Hash{}) {
-		u.settled[ck.Received] = ck.ReceiveHeight
+// settle notes the block whose receive gave ck its outcome, and p's own
+// block, which can be a copy that another node still pools. It reports
+// whether that receive had given its outcome before.
+func (u *submitter) settle(p *pendingSend, ck sendCheck) (again bool) {
+	if ck.Outcome == "" || ck.Received == (types.Hash{}) {
+		return false
 	}
+	h := u.settled[ck.Received]
+	u.settled[ck.Received], u.settled[p.r.Hash] = ck.ReceiveHeight, ck.ReceiveHeight
+	return h != 0 && h == ck.ReceiveHeight
+}
+
+// again ends p, whose receive gave its outcome before: a node that is
+// behind made the submitter follow the send again. Nothing is counted.
+func (u *submitter) again(p *pendingSend, st *workerState, ck sendCheck) {
+	r := p.r
+	r.Outcome = ck.Outcome
+	if st != nil && lane(r) == laneBatch {
+		st.mu.Lock()
+		st.unresolved = nil
+		st.mu.Unlock()
+	}
+	if err := u.log.Resolved(r); err != nil {
+		u.logFailed(err)
+	}
+	u.release(p)
+	log.Printf("supervisor: domain %d %s: send %s finished %s before", r.DomainID, sendLabel(r), r.Hash, r.Outcome)
 }
 
 // finish closes the pending send with outcome o. other names the block
