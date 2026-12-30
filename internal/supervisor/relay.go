@@ -174,7 +174,8 @@ func (u *submitter) visitWithdrawals(ctx context.Context, i int) bool {
 				delete(u.relayRetry, d)
 				return idle()
 			}
-			if !u.removeWithdrawals(st, d, rb.id) {
+			if err := st.withdrawals.Remove(rb.id); err != nil {
+				u.warnf(fmt.Sprintf("relay-remove-%d", d), "supervisor: domain %d WARN: withdrawal store: removing batch %d: %v; retrying", d, rb.id, err)
 				return idle()
 			}
 			delete(u.relays, d)
@@ -202,7 +203,9 @@ func (u *submitter) visitWithdrawals(ctx context.Context, i int) bool {
 			log.Printf("supervisor: domain %d batch %d: %d skipped withdrawals are not registered as far as this executor has proven; its withdrawals file is kept until a restart reads their flags again, and relays move to the next batch", d, rb.id, rb.skips)
 			return idle()
 		}
-		if u.removeWithdrawals(st, d, rb.id) {
+		if err := st.withdrawals.Remove(rb.id); err != nil {
+			u.warnf(fmt.Sprintf("relay-remove-%d", d), "supervisor: domain %d WARN: withdrawal store: removing batch %d: %v; retrying", d, rb.id, err)
+		} else {
 			log.Printf("supervisor: domain %d batch %d: every withdrawal is registered or not relayable; its withdrawals file is removed", d, rb.id)
 			delete(u.relays, d)
 			delete(u.relayRetry, d)
@@ -268,22 +271,6 @@ func (u *submitter) visitWithdrawals(ctx context.Context, i int) bool {
 		return false
 	}
 	return u.sendWithdrawal(ctx, i, SendRecord{DomainID: d, Method: definition.SettlementRelayMessageMethodName, BatchID: rb.id, OutboxID: id}, data)
-}
-
-// removeWithdrawals removes batch id's file and reports whether the store
-// is without it, which it is also when only the sync failed.
-func (u *submitter) removeWithdrawals(st *workerState, d uint32, id uint64) bool {
-	err := st.withdrawals.Remove(id)
-	if err == nil {
-		return true
-	}
-	_, held := st.withdrawals.Lookup(id)
-	next := "the file is gone, and a loss of power can bring it back"
-	if held {
-		next = "retrying"
-	}
-	u.warnf(fmt.Sprintf("relay-remove-%d", d), "supervisor: domain %d WARN: withdrawal store: removing batch %d: %v; %s", d, id, err, next)
-	return !held
 }
 
 // relayBatchFor returns the cached batch of domain d's lowest verified

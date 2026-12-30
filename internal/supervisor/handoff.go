@@ -511,11 +511,8 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 			return fault(st, fmt.Errorf("%w: domain %d batch %d stored withdrawals differ from Settlement's accepted entry: %w", ErrInconsistent, w.DomainID, id, err))
 		}
 		if rerr := st.withdrawals.Remove(id); rerr != nil {
-			if _, held := st.withdrawals.Lookup(id); held {
-				recordRetryFailure(w.DomainID, id, rerr, st)
-				return nil
-			}
-			log.Printf("supervisor: domain %d WARN: withdrawal store: removing batch %d: %v; the file is gone, and a loss of power can bring it back", w.DomainID, id, rerr)
+			recordRetryFailure(w.DomainID, id, rerr, st)
+			return nil
 		}
 		log.Printf("supervisor: domain %d batch %d: stored unverified withdrawals are not those of Settlement's accepted batch (%v); another member's batch was accepted at or below it; the file is removed", w.DomainID, id, err)
 		st.mu.Lock()

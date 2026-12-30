@@ -358,8 +358,8 @@ func TestWithdrawalStoreRemoveWithoutASync(t *testing.T) {
 	saved := syncFile
 	t.Cleanup(func() { syncFile = saved })
 	syncFile = func(f *os.File) error { return &os.PathError{Op: "sync", Path: f.Name(), Err: syscall.EIO} }
-	if err := s.Remove(2); !errors.Is(err, syscall.EIO) {
-		t.Fatalf("Remove = %v, want EIO", err)
+	if err := s.Remove(2); err != nil {
+		t.Fatalf("Remove = %v, want nil: the file is gone", err)
 	}
 	syncFile = saved
 	if _, ok, err := s.Batch(2); ok || err != nil {
