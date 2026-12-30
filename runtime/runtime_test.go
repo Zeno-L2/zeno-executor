@@ -2449,7 +2449,7 @@ func TestDiskFailureInTheDomainIsTransient(t *testing.T) {
 	for _, tc := range []struct {
 		err   error
 		halts bool
-	}{{syscall.ENOSPC, false}, {syscall.EDQUOT, false}, {syscall.EIO, false}, {syscall.EACCES, true}} {
+	}{{syscall.ENOSPC, false}, {syscall.EDQUOT, false}, {syscall.EIO, false}, {syscall.EROFS, false}, {syscall.EACCES, true}} {
 		t.Run(tc.err.Error(), func(t *testing.T) {
 			src := &chainSource{}
 			src.set(buildChain(t, 10, 0), 12)

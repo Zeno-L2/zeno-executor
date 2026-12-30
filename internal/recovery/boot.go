@@ -247,11 +247,12 @@ func asHalt(err error) error {
 	return fmt.Errorf("%w: %w", ErrHalted, err)
 }
 
-// DiskFailed reports whether err is that of a full or failing disk. It is
+// DiskFailed reports whether err is that of a full or failing disk, or of
+// a file system that the kernel made read-only after such a failure. It is
 // no consistency fault: the files of the domain directory are as the last
 // completed step left them, and a later run goes on from the last commit.
 func DiskFailed(err error) bool {
-	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.EIO)
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS)
 }
 
 // tmpPrefix starts the name of the temporary file writeFileAtomic
@@ -311,7 +312,8 @@ func enter(state string) { log.Printf("recovery: %s", state) }
 // retry budget returns an error wrapping ErrSourceUnavailable instead.
 // A bundle the file system fails to read or stat returns an error
 // wrapping ErrBundleRead instead, and the error of a full or failing disk
-// is returned unhalted.
+// (DiskFailed) is returned unhalted, except that a snapshot it needs and
+// cannot read is a halt.
 func Boot(cfg Config) (Ready, error) {
 	if err := cfg.validate(needDomain | needMomenta | needAnchors | needBundles | needAccepted); err != nil {
 		return Ready{}, err

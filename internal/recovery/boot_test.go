@@ -651,7 +651,7 @@ func TestBootDiskFailureIsNotAHalt(t *testing.T) {
 		return failed
 	}
 
-	for _, errno := range []syscall.Errno{syscall.ENOSPC, syscall.EDQUOT, syscall.EIO} {
+	for _, errno := range []syscall.Errno{syscall.ENOSPC, syscall.EDQUOT, syscall.EIO, syscall.EROFS} {
 		t.Run(errno.Error(), func(t *testing.T) {
 			for n := 1; ; n++ {
 				cfg, want := interrupted(t)

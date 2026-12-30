@@ -78,7 +78,8 @@ func deriveModuleErr(assembled []byte) (instrumented []byte, codeHash types.Hash
 // and, on success, memoizes the assembled module under preCodeHash,
 // its pre-instrumentation code_hash, and the instrumented module and
 // its shape under the CodeHash. The caller computes preCodeHash. ok
-// false is VALIDATION_FAILED; an error is a halt.
+// false is VALIDATION_FAILED; an error ends the run, as a halt unless the
+// disk failed.
 func (p *Plugin) deriveAndStore(assembled []byte, preCodeHash types.Hash) (codeHash types.Hash, ok bool, err error) {
 	instrumented, derivedHash, ok := p.deriveModule(assembled)
 	if !ok {
@@ -130,7 +131,7 @@ func (p *Plugin) deployEffects(ctx domain.InputContext, meta codec.ContractMetad
 // applyUpgrade replaces contractID's code with the module prepare
 // derives. preCodeHash is that module's pre-instrumentation code_hash.
 // prepare returns the derived CodeHash, with ok false for a pipeline
-// failure; its error is a halt.
+// failure; its error ends the run, as a halt unless the disk failed.
 func (p *Plugin) applyUpgrade(state domain.StateAccess, ctx domain.InputContext, contractID, preCodeHash types.Hash, prepare func() (codeHash types.Hash, ok bool, err error)) (domain.Effects, error) {
 	// Unconditional, in this fixed order, before any branch — the witness set is committed in
 	// DAHash and must not depend on which authorization branch is taken.

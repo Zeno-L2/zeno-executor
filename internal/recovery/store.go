@@ -944,24 +944,20 @@ var afterReplacedRecord = func(uint64) error { return nil }
 // dropRenumbered removes every snapshot whose position's NextBatchID is
 // above from and whose position is not keep. Such a snapshot numbers
 // the batches above from the way the replaced records did, so a
-// rollback to it would resume under the wrong ids. It syncs snapshots/
-// after the removals, so a power loss cannot bring one back.
+// rollback to it would resume under the wrong ids. It always syncs
+// snapshots/, so a power loss cannot bring one back, not even one that a
+// run removed whose sync failed.
 func dropRenumbered(l Layout, from uint64, keep Position) error {
 	snaps, err := listPositioned(l)
 	if err != nil {
 		return err
 	}
-	removed := false
 	for _, s := range snaps {
 		if s.pos.NextBatchID > from && s.pos != keep {
 			if err := removeSnapshot(l, s.info.Name); err != nil {
 				return err
 			}
-			removed = true
 		}
-	}
-	if !removed {
-		return nil
 	}
 	return syncDir(l.Snapshots)
 }
