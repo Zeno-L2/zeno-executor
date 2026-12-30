@@ -363,9 +363,9 @@ type Chain struct {
 	configs   *configTimeline
 	cfgWindow uint64
 	// read is the confirmed momentum of the last poll that read
-	// Settlement, zero until then. belowLog is when to log next that
-	// the node is below it, zero while it is not. Poll is their only
-	// user.
+	// Settlement, or before the first one the index's read, zero until
+	// then. belowLog is when to log next that the node is below it, zero
+	// while it is not. Poll is their only user.
 	read     momentumRef
 	belowLog time.Time
 }
@@ -741,7 +741,7 @@ func (c *Chain) Poll(ctx context.Context) error {
 	c.mu.Lock()
 	c.view = view
 	c.mu.Unlock()
-	if c.below(h) {
+	if c.below(ctx, h) {
 		return nil
 	}
 	tv := timedView{ctx: ctx, timeout: c.readTimeout, view: view}
@@ -826,12 +826,21 @@ const (
 )
 
 // below reports whether the node's confirmed height h is below the
-// momentum the last poll read at. Once that has lasted belowLogAfter
-// the domain is SYNCING.
-func (c *Chain) below(h uint64) bool {
+// momentum the last poll read at and the poll has to wait for it. Once
+// that has lasted belowLogAfter the domain is SYNCING.
+func (c *Chain) below(ctx context.Context, h uint64) bool {
 	if h >= c.read.height {
 		c.belowLog = time.Time{}
 		return false
+	}
+	if len(c.batches) == 0 {
+		// After a boot, or with every batch final. The engine holds no
+		// batch above the finalized one, so the poll can go on as soon as
+		// the node can say whether the chain has the momentum.
+		if _, err := c.inChain(ctx, c.read); err == nil {
+			c.belowLog = time.Time{}
+			return false
+		}
 	}
 	now := c.now()
 	if c.belowLog.IsZero() {
@@ -840,7 +849,7 @@ func (c *Chain) below(h uint64) bool {
 	if !now.Before(c.belowLog) {
 		c.belowLog = now.Add(belowLogInterval)
 		c.setStatus(StatusSyncing)
-		c.cfg.Logf("gateway: WARN: domain %d: the node's confirmed height is %d, but the gateway has read Settlement at %d; the domain does not move until the node is there again; status SYNCING. If a wrong node answered at that height, restart the gateway", c.cfg.DomainID, h, c.read.height)
+		c.cfg.Logf("gateway: WARN: domain %d: the node's confirmed height is %d, but the gateway has read Settlement at %d; the domain does not move until the node is there again; status SYNCING. If a wrong node answered at that height, restart the gateway, and remove the domain's cache if that does not help", c.cfg.DomainID, h, c.read.height)
 	}
 	return true
 }
@@ -867,6 +876,13 @@ func (c *Chain) takeBack(v timedView, h uint64) error {
 		}
 	}
 	if ok {
+		if last.height > h && c.cfg.Index != nil {
+			// From here on the polls compare with a lower momentum, and a
+			// reorg of those above it would go unnoticed.
+			if err := c.indexErr(c.base(), c.cfg.Index.takeBackAbove(h)); err != nil {
+				return err
+			}
+		}
 		c.read = now
 		return nil
 	}
@@ -906,12 +922,18 @@ func (c *Chain) takeBack(v timedView, h uint64) error {
 // firstReplaced returns the index of the first of batches[lo:hi], all
 // verified or all pending, that a reorg may have changed, or hi. While
 // the chain has the momentum of one batch, it has those of the batches
-// below it too, so it halves the range and reads one momentum in each
-// step.
+// below it too.
 func (c *Chain) firstReplaced(ctx context.Context, lo, hi int) (int, error) {
+	return firstNotHeld(lo, hi, func(i int) (bool, error) { return c.inChain(ctx, c.batches[i].in) })
+}
+
+// firstNotHeld returns the lowest index in [lo, hi) for which held is
+// false, or hi, when held is true for every index below one it is true
+// for. It halves the range and calls held once in each step.
+func firstNotHeld(lo, hi int, held func(int) (bool, error)) (int, error) {
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		ok, err := c.inChain(ctx, c.batches[mid].in)
+		ok, err := held(mid)
 		if err != nil {
 			return 0, err
 		}
@@ -924,11 +946,16 @@ func (c *Chain) firstReplaced(ctx context.Context, lo, hi int) (int, error) {
 	return lo, nil
 }
 
+// inChain is the function inChain over the engine's Settlement.
+func (c *Chain) inChain(ctx context.Context, m momentumRef) (bool, error) {
+	return inChain(ctx, c.cfg.Settlement, c.readTimeout, m)
+}
+
 // inChain reads the momentum at m's height and reports whether it is m,
 // which the engine has read Settlement at.
-func (c *Chain) inChain(ctx context.Context, m momentumRef) (bool, error) {
-	v, err := withDeadline(ctx, c.readTimeout, func() (SettlementView, error) {
-		return c.cfg.Settlement.At(m.height)
+func inChain(ctx context.Context, s Settlement, timeout time.Duration, m momentumRef) (bool, error) {
+	v, err := withDeadline(ctx, timeout, func() (SettlementView, error) {
+		return s.At(m.height)
 	})
 	if errors.Is(err, settlement.ErrNoStateRoot) {
 		return false, nil // m has one
@@ -1076,7 +1103,7 @@ func (c *Chain) accept(p *poll, id uint64) (stop bool, err error) {
 
 	if c.nVerified < len(c.batches) {
 		if c.batches[c.nVerified].want == want {
-			if err := c.indexAccept(id); err != nil {
+			if err := c.indexAccept(id, p.momentum()); err != nil {
 				return false, err
 			}
 			c.mu.Lock()
@@ -1171,7 +1198,7 @@ func (c *Chain) accept(p *poll, id uint64) (stop bool, err error) {
 		}
 		return false, fmt.Errorf("gateway: domain %d: batch %d: %w", dom, id, err)
 	}
-	if err := c.indexAdd(p, id, want, ck, true); err != nil {
+	if err := c.indexAdd(p, id, want, ck, in, true); err != nil {
 		if errors.Is(err, errIndexConflict) || errors.Is(err, errNotDomainInput) {
 			c.markInconsistent(id, err)
 			return true, nil
@@ -1410,7 +1437,7 @@ func (c *Chain) pending(p *poll) error {
 					}
 					return fmt.Errorf("gateway: domain %d: pending batch %d: %w", c.cfg.DomainID, id, err)
 				}
-				if err := c.indexAdd(p, id, want, ck, false); err != nil {
+				if err := c.indexAdd(p, id, want, ck, p.momentum(), false); err != nil {
 					if errors.Is(err, errIndexConflict) {
 						return nil
 					}
@@ -1478,8 +1505,9 @@ func recordHasReceiptRoot(rec recovery.BatchRecord, receiptRoot types.Hash) bool
 	return err == nil && cm.ReceiptRoot == receiptRoot
 }
 
-// indexAdd writes batch id to the index, when the engine has one.
-func (c *Chain) indexAdd(p *poll, id uint64, want expect, ck checked, accepted bool) error {
+// indexAdd writes batch id, checked against momentum in, to the index,
+// when the engine has one.
+func (c *Chain) indexAdd(p *poll, id uint64, want expect, ck checked, in momentumRef, accepted bool) error {
 	if c.cfg.Index == nil {
 		return nil
 	}
@@ -1490,16 +1518,19 @@ func (c *Chain) indexAdd(p *poll, id uint64, want expect, ck checked, accepted b
 		preStateRoot: c.baseVersion(id).Root(),
 		inputs:       ck.inputs,
 		confirmed:    p.h,
+		read:         p.momentum(),
+		in:           in,
 	}, accepted)
 	return c.indexErr(id, err)
 }
 
-// indexAccept marks batch id's manifest accepted.
-func (c *Chain) indexAccept(id uint64) error {
+// indexAccept marks batch id's manifest accepted in the chain of momentum
+// in.
+func (c *Chain) indexAccept(id uint64, in momentumRef) error {
 	if c.cfg.Index == nil {
 		return nil
 	}
-	return c.indexErr(id, c.cfg.Index.accept(id))
+	return c.indexErr(id, c.cfg.Index.accept(id, in))
 }
 
 // indexFinalize drops batch id's manifest and raises the index's

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -713,4 +714,215 @@ func TestRemoteTakesBackAReorg(t *testing.T) {
 	requireTags(t, doPollChain(t, c), 1, 1, -1, StatusOK)
 	s.height, s.next, s.hidden[2] = 12, 3, false
 	requireTags(t, doPollChain(t, c), 2, 2, -1, StatusOK)
+}
+
+// TestBootTakesBackAReorg replaces momenta while the gateway is stopped.
+func TestBootTakesBackAReorg(t *testing.T) {
+	pristine, cs := buildA(t)
+	hist := historyA()
+	hist[2][1].effects = success(put(pC, "other"))
+	otherDir := t.TempDir()
+	other := buildHistory(t, otherDir, nil, hist)
+
+	type setup struct {
+		exec, storage string
+		s             *fakeSettlement
+		c             *Chain
+	}
+	// start verifies batches 0 to 2, which momenta 2, 6 and 8 accepted, at
+	// height 10, leaves 3 and 4 pending, and stops.
+	start := func(t *testing.T) *setup {
+		t.Helper()
+		u := &setup{exec: t.TempDir(), storage: t.TempDir(), s: newFakeSettlement()}
+		copyDir(t, pristine, u.exec)
+		s := u.s
+		s.height = 10
+		s.admitted = honestA()
+		s.acceptAt = map[uint64]uint64{0: 2, 1: 6, 2: 8, 3: 12}
+		fork(s, 1, 0xA0)
+		s.accept(cs[0], 20)
+		s.accept(cs[1], 5000)
+		s.accept(cs[2], 5000)
+		u.c, _ = openTestChain(t, u.storage, u.exec, s)
+		if err := u.c.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		requireTags(t, u.c.Head(), 4, 2, -1, StatusOK)
+		closeChain(t, u.c)
+		return u
+	}
+	poll := func(t *testing.T, c *Chain) Head {
+		t.Helper()
+		if err := c.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return c.Head()
+	}
+	// likeNew requires c's index to hold what a new gateway's does.
+	likeNew := func(t *testing.T, u *setup, c *Chain) {
+		t.Helper()
+		fresh, _ := openTestChain(t, t.TempDir(), u.exec, u.s)
+		poll(t, fresh)
+		if a, b := indexDump(t, c.cfg.Index), indexDump(t, fresh.cfg.Index); !maps.Equal(a, b) {
+			t.Fatalf("the index holds\n%v\na new one\n%v", a, b)
+		}
+	}
+	// recut makes batch 2 the other one, in Settlement and with the
+	// executor.
+	recut := func(t *testing.T, u *setup) {
+		t.Helper()
+		u.s.accept(other[2], 5000)
+		copyBatch(t, otherDir, u.exec, other[2])
+		copyBatch(t, otherDir, u.exec, other[3])
+		removeRecord(t, u.exec, 4)
+	}
+
+	t.Run("another batch", func(t *testing.T) {
+		u := start(t)
+		fork(u.s, 7, 0xB0)
+		u.s.height = 12
+		recut(t, u)
+		c, log := openTestChain(t, u.storage, u.exec, u.s)
+		if log.count("WARN", "while the gateway was stopped; batch 2 and") != 1 {
+			t.Fatalf("boot lines:\n%s", log.dump())
+		}
+		requireMarker(t, c.cfg.Index, 1)
+		h := poll(t, c)
+		requireTags(t, h, 3, 2, -1, StatusOK)
+		if h.Latest.PostStateRoot != other[2].PostStateRoot {
+			t.Fatalf("latest has root %s, want %s", h.Latest.PostStateRoot, other[2].PostStateRoot)
+		}
+		likeNew(t, u, c)
+	})
+
+	t.Run("no batch yet", func(t *testing.T) {
+		// Settlement has no batch 2 any more, and the executor cut it anew.
+		u := start(t)
+		fork(u.s, 7, 0xB0)
+		u.s.height, u.s.next, u.s.hidden[2] = 12, 2, true
+		copyBatch(t, otherDir, u.exec, other[2])
+		copyBatch(t, otherDir, u.exec, other[3])
+		removeRecord(t, u.exec, 4)
+		c, _ := openTestChain(t, u.storage, u.exec, u.s)
+		requireTags(t, poll(t, c), 3, 1, -1, StatusOK)
+		likeNew(t, u, c)
+	})
+
+	t.Run("pending batches only", func(t *testing.T) {
+		u := start(t)
+		fork(u.s, 9, 0xB0)
+		u.s.height = 12
+		c, log := openTestChain(t, u.storage, u.exec, u.s)
+		if log.count("WARN", "batch 3 and") != 1 {
+			t.Fatalf("boot lines:\n%s", log.dump())
+		}
+		requireMarker(t, c.cfg.Index, 2)
+		requireTags(t, poll(t, c), 4, 2, -1, StatusOK)
+		likeNew(t, u, c)
+	})
+
+	t.Run("accepted after it was pending", func(t *testing.T) {
+		// Batch 2 was checked at height 7, and momentum 8 accepted it. The
+		// reorg replaces only the second.
+		u := &setup{exec: t.TempDir(), storage: t.TempDir(), s: newFakeSettlement()}
+		copyDir(t, pristine, u.exec)
+		s := u.s
+		s.height, s.next, s.hidden[2] = 7, 2, true
+		s.admitted = honestA()
+		s.acceptAt = map[uint64]uint64{0: 2, 1: 6, 2: 8, 3: 12}
+		fork(s, 1, 0xA0)
+		s.accept(cs[0], 5000)
+		s.accept(cs[1], 5000)
+		c, _ := openTestChain(t, u.storage, u.exec, s)
+		if h := poll(t, c); h.Pending == nil || h.Pending.BatchID < 2 {
+			t.Fatalf("setup: head = %+v, want batch 2 pending", h)
+		}
+		s.accept(cs[2], 5000)
+		s.height, s.hidden[2] = 10, false
+		requireTags(t, poll(t, c), 4, 2, -1, StatusOK)
+		closeChain(t, c)
+		fork(s, 8, 0xB0)
+		s.height = 12
+		recut(t, u)
+		if c, _ = openTestChain(t, u.storage, u.exec, s); c.Head().Status == StatusInconsistent {
+			t.Fatal("INCONSISTENT at boot")
+		}
+		requireTags(t, poll(t, c), 3, 2, -1, StatusOK)
+		likeNew(t, u, c)
+	})
+
+	t.Run("no reorg", func(t *testing.T) {
+		u := start(t)
+		u.s.height = 12
+		c, log := openTestChain(t, u.storage, u.exec, u.s)
+		if log.count("WARN") != 0 {
+			t.Fatalf("boot lines:\n%s", log.dump())
+		}
+		requireMarker(t, c.cfg.Index, 4)
+		requireTags(t, poll(t, c), 4, 2, -1, StatusOK)
+	})
+
+	t.Run("between the boot and the first poll", func(t *testing.T) {
+		u := start(t)
+		c, _ := openTestChain(t, u.storage, u.exec, u.s)
+		requireMarker(t, c.cfg.Index, 4)
+		fork(u.s, 7, 0xB0)
+		u.s.height = 12
+		recut(t, u)
+		requireTags(t, poll(t, c), 3, 2, -1, StatusOK)
+		likeNew(t, u, c)
+	})
+
+	t.Run("the node is behind", func(t *testing.T) {
+		// It has another batch 2, and is not where the gateway was. Only at
+		// height 10 can it say whether that is a reorg.
+		u := start(t)
+		fork(u.s, 7, 0xB0)
+		u.s.height, u.s.frontier = 9, 9
+		recut(t, u)
+		c, log := openTestChain(t, u.storage, u.exec, u.s)
+		requireMarker(t, c.cfg.Index, 4)
+		if h := poll(t, c); h.Status == StatusInconsistent || h.Latest != nil {
+			t.Fatalf("head = %+v, want no batch and no verdict", h)
+		}
+		u.s.height, u.s.frontier = 12, 12
+		requireTags(t, poll(t, c), 3, 2, -1, StatusOK)
+		if log.count("ALARM") != 0 {
+			t.Fatalf("an alarm:\n%s", log.dump())
+		}
+		likeNew(t, u, c)
+	})
+
+	t.Run("a manifest of an earlier build", func(t *testing.T) {
+		// It does not say which momentum it rests on.
+		u := start(t)
+		x, err := openIndex(u.storage, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for id := uint64(0); id <= 4; id++ {
+			m, ok := manifestOf(t, x, id)
+			if !ok {
+				t.Fatalf("no manifest %d", id)
+			}
+			m.Height, m.Momentum = 0, types.Hash{}
+			b, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := x.db.Put(ikey(pfxManifest, be64(id)), b, syncWrite); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := x.Close(); err != nil {
+			t.Fatal(err)
+		}
+		fork(u.s, 7, 0xB0)
+		u.s.height = 12
+		recut(t, u)
+		c, _ := openTestChain(t, u.storage, u.exec, u.s)
+		if h := c.Head(); h.Status != StatusInconsistent || *h.InconsistentAt != 2 {
+			t.Fatalf("head = %+v, want INCONSISTENT at 2", h)
+		}
+	})
 }

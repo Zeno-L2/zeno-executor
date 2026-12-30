@@ -326,9 +326,11 @@ var fixtureSTF = types.Hash{0x5F}
 type fakeSettlement struct {
 	mu           sync.Mutex
 	height, next uint64
-	entries      map[uint64]definition.BatchEntry
-	hidden       map[uint64]bool
-	reads        map[uint64]int
+	// frontier is the height above which At fails; 0 sets none.
+	frontier uint64
+	entries  map[uint64]definition.BatchEntry
+	hidden   map[uint64]bool
+	reads    map[uint64]int
 	// record is the domain record; nil makes it invisible. A non-nil
 	// recordAt replaces it: DomainRecord reports recordAt's answer for
 	// the view's height, and nil makes the record invisible there.
@@ -512,6 +514,9 @@ func (f *fakeSettlement) ConfirmedHeight() (uint64, error) {
 func (f *fakeSettlement) At(h uint64) (SettlementView, error) {
 	if h < f.stateRootFrom {
 		return nil, fmt.Errorf("settlement: StateRootSpork is not active at height %d: %w", h, settlement.ErrNoStateRoot)
+	}
+	if f.frontier != 0 && h > f.frontier {
+		return nil, fmt.Errorf("the node has no momentum at height %d", h)
 	}
 	return fakeView{f: f, h: h}, nil
 }
@@ -1060,7 +1065,8 @@ func newIndexedChainWith(t *testing.T, exec string, s *fakeSettlement, senders S
 }
 
 // indexEntries returns every key of x and its value, hex-encoded,
-// except the keys skip names.
+// except the keys skip names. It leaves out the momenta of the manifests
+// and of the senders, which say when the gateway checked a batch.
 func indexEntries(t *testing.T, x *Index, skip func(key string) bool) map[string]string {
 	t.Helper()
 	it := x.db.NewIterator(nil, nil)
@@ -1068,9 +1074,22 @@ func indexEntries(t *testing.T, x *Index, skip func(key string) bool) map[string
 	out := make(map[string]string)
 	for it.Next() {
 		k := string(it.Key())
-		if !skip(k) {
-			out[k] = hex.EncodeToString(it.Value())
+		if skip(k) || k == keyMetaSenders {
+			continue
 		}
+		value := it.Value()
+		if strings.HasPrefix(k, pfxManifest) {
+			var m manifestValue
+			if err := json.Unmarshal(value, &m); err != nil {
+				t.Fatalf("manifest %q: %v", k, err)
+			}
+			m.Height, m.Momentum = 0, types.Hash{}
+			var err error
+			if value, err = json.Marshal(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out[k] = hex.EncodeToString(value)
 	}
 	if err := it.Error(); err != nil {
 		t.Fatalf("iterate the index: %v", err)
