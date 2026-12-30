@@ -179,6 +179,9 @@ type sendCheck struct {
 	Pooled      *nom.AccountBlock // the block holding the send's height, the send or a copy, while no momentum holds it; set with Unconfirmed
 	Frontier    *nom.Momentum     // the node's frontier momentum; set with Unconfirmed
 	Fault       error             // wraps ErrInconsistent: a contradiction for r.DomainID
+
+	Received      types.Hash // the block whose receive was read, the send or a copy; zero while Unconfirmed and with an Outcome that comes from no receive
+	ReceiveHeight uint64     // the momentum height of that receive
 }
 
 // resolveSend checks the send r names, from r and reads of the node and Settlement alone. An
@@ -250,7 +253,11 @@ func resolveSend(node SendNode, anchors AnchorSource, executor types.Address, pi
 		}
 		return sendCheck{Unconfirmed: true, Age: age, Pooled: pooled, Frontier: m}, nil
 	}
-	return readOutcome(anchors, pillarName, r, ss)
+	ck, err := readOutcome(anchors, pillarName, r, ss)
+	if err == nil {
+		ck.Received, ck.ReceiveHeight = ss.Block.Hash, ss.ReceiveHeight
+	}
+	return ck, err
 }
 
 // readOutcome decides a send whose receive is in a momentum, by comparing the commitment in the
@@ -334,8 +341,6 @@ type pendingSend struct {
 	alerted    bool
 	unreadable error  // why this build cannot read the restored record; nil for every other send
 	pricedAt   uint64 // the frontier momentum height reprice last checked this send at; 0 before the first check
-
-	replaced []types.Hash // the blocks r's block was sent to replace, at the same height
 }
 
 // submitter sends each domain's held batches and withdrawal work from
@@ -373,8 +378,8 @@ type submitter struct {
 	// pass, and whether its status was logged.
 	following map[uint32]*followWait
 
-	settled   map[types.Hash]bool // the sends whose receive was read since the start
-	abandoned map[types.Hash]bool // the sends that ended OutcomeAbandoned since the start
+	settled   map[types.Hash]uint64 // the blocks whose receive gave an outcome since the start, with its height
+	abandoned map[types.Hash]bool   // the sends that ended OutcomeAbandoned since the start
 
 	plasmaHeld bool                           // the current pick's batch pass found a batch waiting out a backoff after its build lacked plasma
 	skipped    map[uint32]map[types.Hash]bool // each domain's withdrawals whose relay this executor skips; kept until the executor restarts
@@ -405,7 +410,7 @@ func newSubmitter(s *Supervisor) *submitter {
 		following: make(map[uint32]*followWait),
 		leftAt:    make(map[uint32]uint64),
 		stalled:   make(map[uint32]string),
-		settled:   make(map[types.Hash]bool),
+		settled:   make(map[types.Hash]uint64),
 		abandoned: make(map[types.Hash]bool),
 
 		skipped: make(map[uint32]map[types.Hash]bool),
@@ -804,7 +809,7 @@ func (u *submitter) send(ctx context.Context, i int, t settlement.Tip, c codec.B
 				u.outage(fmt.Errorf("supervisor: znnd reported frontier height %d for %s but no block at height %d", f.Height, executor, r.dropped))
 				return true
 			}
-			if blk.ToAddress == types.SettlementContract && types.NewHash(blk.Data) == dh && !u.settled[blk.Hash] {
+			if blk.ToAddress == types.SettlementContract && types.NewHash(blk.Data) == dh && u.settled[blk.Hash] == 0 {
 				b, adopted = blk, true
 			}
 		}
@@ -915,10 +920,11 @@ func (u *submitter) send(ctx context.Context, i int, t settlement.Tip, c codec.B
 // send pays less than the fusion price, since only a send that is followed
 // is re-priced. A send abandoned since the start is left alone. A node
 // that has no momentum for a send whose receive was read since the start
-// is behind, which is an error. It reports whether it follows one now.
-// Both passes call it before they build, and what they build has to stand
-// on frontier, the account frontier it read. reprice calls it for a block
-// that keeps a followed send waiting.
+// is behind, which is an error, unless its frontier is threshold momenta
+// above that receive: then a reorg took the receive back. It reports
+// whether it follows one now. Both passes call it before they build, and
+// what they build has to stand on frontier, the account frontier it read.
+// reprice calls it for a block that keeps a followed send waiting.
 func (u *submitter) followForgotten() (frontier *nom.AccountBlock, follows bool, err error) {
 	s := u.s
 	frontier, err = s.src.Node.FrontierAccountBlock(s.cfg.ExecutorAddress)
@@ -934,8 +940,14 @@ func (u *submitter) followForgotten() (frontier *nom.AccountBlock, follows bool,
 		if ss.Block != nil {
 			break
 		}
-		if u.settled[b.Hash] {
-			return nil, false, fmt.Errorf("supervisor: znnd has no momentum for send %s of %s at height %d, whose receive was read before", b.Hash, s.cfg.ExecutorAddress, b.Height)
+		if h := u.settled[b.Hash]; h != 0 {
+			m, err := s.src.Node.FrontierMomentum()
+			if err != nil {
+				return nil, false, err
+			}
+			if m.Height < h+u.threshold() {
+				return nil, false, fmt.Errorf("supervisor: znnd has no momentum for send %s of %s at height %d, whose receive was read in momentum %d", b.Hash, s.cfg.ExecutorAddress, b.Height, h)
+			}
 		}
 		if r, ok := sendRecordOf(s.key, b); ok && u.pending[lane(r)] == nil && !u.abandoned[r.Hash] {
 			found = &r
@@ -990,7 +1002,7 @@ func (u *submitter) frontierMoved(f, b *nom.AccountBlock) bool {
 		u.outage(fmt.Errorf("supervisor: account frontier of %s moved from height %d to %d while building", u.s.cfg.ExecutorAddress, height, b.Height-1))
 	case b.PreviousHash != hash:
 		u.outage(fmt.Errorf("supervisor: account block of %s at height %d changed from %s to %s while building", u.s.cfg.ExecutorAddress, height, hash, b.PreviousHash))
-	case u.settled[b.Hash]:
+	case u.settled[b.Hash] != 0:
 		u.outage(fmt.Errorf("supervisor: znnd reports account height %d for %s, below send %s, whose receive was read before", height, u.s.cfg.ExecutorAddress, b.Hash))
 	default:
 		return false
@@ -1029,6 +1041,9 @@ func (u *submitter) check(p *pendingSend) {
 		ck, err = resolveSend(s.src.Node, s.src.Anchors, s.cfg.ExecutorAddress, s.cfg.PillarName, p.r)
 	} else {
 		ck = sendCheck{Fault: fmt.Errorf("%w: domain %d %s: send %s in the submission log cannot be read by this build: %w; it is recorded abandoned and not followed", ErrInconsistent, d, sendLabel(p.r), p.r.Hash, p.unreadable)}
+	}
+	if err == nil {
+		u.settle(ck)
 	}
 	switch {
 	case err != nil:
@@ -1119,7 +1134,6 @@ func (u *submitter) reprice(p *pendingSend, old *nom.AccountBlock, m *nom.Moment
 	}
 
 	p.r = r
-	p.replaced = append(p.replaced, old.Hash)
 	if p.alerted {
 		p.alerted = false
 		u.mu.Lock()
@@ -1160,7 +1174,6 @@ func (u *submitter) abandon(p *pendingSend, st *workerState) {
 func (u *submitter) dropRemoved(p *pendingSend, ck sendCheck) {
 	r := p.r
 	r.Outcome = ck.Outcome
-	u.settle(p, r.Outcome)
 	if r.Outcome == "" {
 		r.Outcome = OutcomeAbandoned
 		u.abandoned[r.Hash] = true
@@ -1291,24 +1304,16 @@ func (u *submitter) dropRetry(st *workerState, d uint32) {
 	st.mu.Unlock()
 }
 
-// settle notes that the receive of p's send was read, when o is an
-// outcome that comes from one. A replacement may never have reached the
-// pool, so the receive can be that of a block it was to replace.
-func (u *submitter) settle(p *pendingSend, o Outcome) {
-	switch o {
-	case "", OutcomeDropped, OutcomeSuperseded:
-		return
-	}
-	u.settled[p.r.Hash] = true
-	for _, h := range p.replaced {
-		u.settled[h] = true
+// settle notes the block whose receive gave ck its outcome.
+func (u *submitter) settle(ck sendCheck) {
+	if ck.Outcome != "" && ck.Received != (types.Hash{}) {
+		u.settled[ck.Received] = ck.ReceiveHeight
 	}
 }
 
 // finish closes the pending send with outcome o. other names the block
 // that superseded it, or the replacement below it that dropped it.
 func (u *submitter) finish(p *pendingSend, st *workerState, o Outcome, other types.Hash) {
-	u.settle(p, o)
 	switch p.r.Method {
 	case definition.SettlementRelayMessageMethodName:
 		u.finishRelay(p, st, o, other)

@@ -1425,7 +1425,7 @@ func TestSubmitFollowsAForgottenSend(t *testing.T) {
 			h.advance(time.Hour)
 			h.behind(h.step)
 			h.wantPublished(1)
-			if h.sub.pending[laneWithdrawal] != nil || !h.logHas("whose receive was read before") {
+			if h.sub.pending[laneWithdrawal] != nil || !h.logHas("whose receive was read in momentum") {
 				t.Fatalf("pending = %+v, log = %q", h.sub.pending[laneWithdrawal], h.out.String())
 			}
 		}
@@ -1464,6 +1464,40 @@ func TestSubmitFollowsAForgottenSend(t *testing.T) {
 		h.wantPublished(2)
 		if got := h.lastBlock(); got.Height != 2 {
 			t.Fatalf("height = %d, want a new send at 2", got.Height)
+		}
+	})
+
+	t.Run("but one that a deeper reorg took back", func(t *testing.T) {
+		h := newSubmitHarness(t, 1, 2)
+		h.node.momentum = testMomentum(3, 1000)
+		h.hold(1, 0)
+		h.step()
+		r, _ := h.last()
+		b := h.lastBlock()
+		h.reject(1, b, 0)
+		h.step()
+		delete(h.node.statuses, b.Hash)
+		h.drop(1)
+		h.hold(2, 0)
+		at := uint64(0)
+		for _, v := range h.sub.settled {
+			at = v
+		}
+		h.atMomentum(3, 1500, at+h.sub.threshold()-1)
+		h.step()
+		h.wantPublished(1)
+		if h.sub.pending[laneBatch] != nil {
+			t.Fatalf("pending = %+v, want none yet", h.sub.pending[laneBatch])
+		}
+		h.atMomentum(3, 1500, at+h.sub.threshold())
+		h.step()
+		if p := h.sub.pending[laneBatch]; p == nil || p.r != r {
+			t.Fatalf("pending = %+v, want the send again", p)
+		}
+		h.step()
+		h.wantPublished(2)
+		if got := h.lastBlock(); got.Height != b.Height || got.FusedPlasma != 31500 {
+			t.Fatalf("published height %d fused %d, want the send at the new price", got.Height, got.FusedPlasma)
 		}
 	})
 
@@ -2255,6 +2289,10 @@ func (f *resolveFixture) mustResolve(want sendCheck) {
 		f.t.Fatalf("resolveSend frontier = %+v, want it set exactly for an unconfirmed send", got.Frontier)
 	}
 	got.Frontier = nil
+	if received := got.Received != (types.Hash{}); received != (got.ReceiveHeight != 0) || received && want.Unconfirmed {
+		f.t.Fatalf("resolveSend received = %s in momentum %d, unconfirmed %v", got.Received, got.ReceiveHeight, want.Unconfirmed)
+	}
+	got.Received, got.ReceiveHeight = types.Hash{}, 0
 	if got != want {
 		f.t.Fatalf("resolveSend = %+v, want %+v", got, want)
 	}
