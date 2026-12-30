@@ -237,7 +237,7 @@ func syncDir(dir string) error {
 		return err
 	}
 	defer d.Close()
-	return d.Sync()
+	return syncFile(d)
 }
 
 // append writes r as one line and fsyncs it. A failure is kept in l.err.

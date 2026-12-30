@@ -290,6 +290,9 @@ func TestSendLogSyncsWhatItReads(t *testing.T) {
 			writeLog(t, path, content)
 			var synced []string
 			syncFile = func(f *os.File) error {
+				if fi, err := f.Stat(); err != nil || fi.IsDir() {
+					return err
+				}
 				synced = append(synced, f.Name()+": "+readLog(t, path))
 				return nil
 			}
