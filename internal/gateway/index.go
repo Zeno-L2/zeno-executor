@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	lerrors "github.com/syndtr/goleveldb/leveldb/errors"
 	"github.com/syndtr/goleveldb/leveldb/iterator"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
@@ -759,7 +760,9 @@ func (x *Index) takeBack(id uint64) error {
 			batch.Reset()
 		}
 	}
-	if err := it.Error(); err != nil {
+	if err := it.Error(); lerrors.IsCorrupted(err) {
+		return damaged([]byte(pfxSender), err)
+	} else if err != nil {
 		return err
 	}
 	batch.Delete([]byte(keyMetaSenders))

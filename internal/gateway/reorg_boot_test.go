@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -394,5 +396,61 @@ func TestPollBelowWithEveryBatchFinal(t *testing.T) {
 	}
 	if n := log.count("WARN") + log.count("ALARM"); n != 0 {
 		t.Fatalf("lines:\n%s", log.dump())
+	}
+}
+
+// TestBootRebuildsOverDamagedSenders damages a block of kept senders. A boot
+// reads them only to delete them after a reorg, and has to rebuild the cache
+// then, not to fail each time.
+func TestBootRebuildsOverDamagedSenders(t *testing.T) {
+	u := newStopped(t, 2)
+	c, _ := u.open(t)
+	requireTags(t, pollOnce(t, c), 4, 2, -1, StatusOK)
+	// The senders of a longer history, in many blocks.
+	rng := rand.New(rand.NewSource(1))
+	var middle types.Hash
+	for i := range 2000 {
+		var h types.Hash
+		rng.Read(h[:])
+		h[0] = byte(i >> 3)
+		if i == 1000 {
+			middle = h
+		}
+		v := make([]byte, types.AddressSize+types.HashSize)
+		rng.Read(v)
+		if err := c.cfg.Index.db.Put(ikey(pfxSender, h[:]), v, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	closeChain(t, c)
+	c, _ = u.open(t) // the journal becomes a table
+	closeChain(t, c)
+
+	tables, err := filepath.Glob(filepath.Join(cachePathsFor(u.storage, 1).index, "*.ldb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hit := false
+	for _, p := range tables {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if at := bytes.Index(data, middle[4:20]); at >= 0 {
+			data[at] ^= 0xFF
+			hit = true
+			if err := os.WriteFile(p, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !hit {
+		t.Fatal("setup: no table holds the sender")
+	}
+	fork(u.s, 7, 0xB0)
+	u.s.height = 12
+	_, log := u.open(t)
+	if log.count("discarding", "the index is damaged") != 1 {
+		t.Fatalf("boot lines:\n%s", log.dump())
 	}
 }
