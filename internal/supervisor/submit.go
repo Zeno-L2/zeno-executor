@@ -617,12 +617,16 @@ func (u *submitter) visit(ctx context.Context, i int) bool {
 		}
 	}
 	delete(u.following, d)
+	remedy := ""
+	if t.Prev != nil {
+		remedy = ownBatchRemedy(st)
+	}
 	if t.FirstInput != c.FirstInputSeq {
-		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d starts at input %d, but Settlement's next input is %d", ErrInconsistent, d, n, c.FirstInputSeq, t.FirstInput))
+		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d starts at input %d, but Settlement's next input is %d%s", ErrInconsistent, d, n, c.FirstInputSeq, t.FirstInput, remedy))
 		return false
 	}
 	if c.PreStateRoot != prev {
-		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d preStateRoot %s differs from Settlement's previous postStateRoot %s", ErrInconsistent, d, n, c.PreStateRoot, prev))
+		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d preStateRoot %s differs from Settlement's previous postStateRoot %s%s", ErrInconsistent, d, n, c.PreStateRoot, prev, remedy))
 		return false
 	}
 	enc, err := c.Encode()

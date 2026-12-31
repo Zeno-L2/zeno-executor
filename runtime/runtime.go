@@ -99,7 +99,8 @@ type Config struct {
 	// when lower, the lowest id of a replacing commit boot finished
 	// before the run reported it. unfinalized is the stored commitment
 	// of each batch record boot read above the finalized anchor (each
-	// record when no batch has finalized) whose id is below
+	// record when no batch has finalized) and of each batch of the last
+	// commit, final or not, whose id is below
 	// nextBatchID, ascending by batchId, and OnCommit then receives
 	// those at or above it. After a replacing commit, nextBatchID is
 	// the lowest replaced id, unfinalized is empty, and OnCommit then

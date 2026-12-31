@@ -162,6 +162,11 @@ type Position struct {
 	// to there.
 	Trail       ledger.InputTrail `json:"inputTrail"`
 	NextBatchID uint64            `json:"nextBatchId"`
+	// Committed is how many batches the commit of this position wrote,
+	// those just below NextBatchID. A run can end before it has reported
+	// them, so each boot reports them again. It is 0 in a position of an
+	// earlier build.
+	Committed uint64 `json:"committed,omitempty"`
 }
 
 // ReadCursor returns the committed position. ok is false when no position has been committed.
@@ -435,7 +440,8 @@ type batchScan struct {
 	belowDA map[uint64]types.Hash
 	// above holds the records whose id is below the pass's next and
 	// whose LastInputSeq is above the anchor's input, or every such
-	// record when there is no anchor, ascending by BatchID.
+	// record when there is no anchor, ascending by BatchID. keepCommitted
+	// adds those of the position's own commit.
 	above []BatchRecord
 	// firstRecord is the lowest id among the records whose id is below
 	// the pass's next and that the pass does not list in below, valid
@@ -524,10 +530,51 @@ func scanBatches(l Layout, anchor Anchor, haveAnchor, prunable bool, next uint64
 	}
 }
 
+// keepCommitted moves the records of pos's own commit to above, wherever
+// the anchor is, so that boot reports them and deletes none. They can all
+// be final by now: when the run that wrote them ended before its report,
+// or was catching up. A record that is not there is left out.
+//
+// The commit before needs no such care. A commit leaves no input read
+// ahead, so the loop needs an answer from the supervisor before the next
+// one: the frontier for a new input, or Settlement's accepted entries for a
+// re-cut. The supervisor answers in order, so it has handled the report by
+// then.
+func (s *batchScan) keepCommitted(l Layout, pos Position) error {
+	var kept []BatchRecord
+	for id := pos.NextBatchID - min(pos.Committed, pos.NextBatchID); id < pos.NextBatchID; id++ {
+		if len(s.above) > 0 && id >= s.above[0].BatchID {
+			break
+		}
+		rec, ok, err := ReadBatchRecord(l, id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		kept = append(kept, rec)
+		if !s.haveRecords || id < s.firstRecord {
+			s.firstRecord, s.haveRecords = id, true
+		}
+		delete(s.belowDA, id)
+	}
+	s.above = append(kept, s.above...)
+	below := s.below[:0]
+	for _, id := range s.below {
+		if _, ok := s.belowDA[id]; ok {
+			below = append(below, id)
+		}
+	}
+	s.below = below
+	return nil
+}
+
 // pruneMark is pruned.json. BelowInputSeq is the highest finalized
 // anchor input a prune has deleted records under. That prune ran under
 // an anchor Reconcile verified, and it deleted, or was about to delete,
-// every batch record that then ended below BelowInputSeq.
+// every batch record that then ended below BelowInputSeq and was not
+// one of the position's own commit.
 // A boot that resumes below BelowInputSeq lowers it to just above its
 // position, and a boot from genesis removes the file.
 type pruneMark struct {

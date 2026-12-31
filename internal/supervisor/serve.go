@@ -624,6 +624,19 @@ func serveMomenta(conn io.ReadWriter, v ipc.MomentaRequest, src Sources, st *wor
 	return true
 }
 
+// forgetAccepted drops the cached entry when it is e, and reports whether
+// it was: what differs from it has to be compared with a new read (see
+// acceptedEntry).
+func forgetAccepted(e *definition.BatchEntry, st *workerState) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.accepted != e {
+		return false
+	}
+	st.accepted = nil
+	return true
+}
+
 // recordCommitted records a worker's Committed batch. handOff.close
 // calls it once the batch's hand-off is checked and stored. c is
 // already strictly decoded by ReadMessage (codec.DecodeBatchCommitment,
@@ -743,7 +756,7 @@ func logRecut(c codec.BatchCommitment, why error) {
 
 // compareEntry checks c against the chain's accepted entry for its
 // batchId. It reads the entry once and caches it, so repeated frames
-// for one batchId cost one read. An outage on the read leaves the
+// for the batch it accepted cost one read. An outage on the read leaves the
 // comparison owed to the next request frame. An entry that is missing
 // below nextBatchId is a consistency fault. So is a mismatch with an
 // entry naming this pillar, unless another member's entry lies among
@@ -751,7 +764,7 @@ func logRecut(c codec.BatchCommitment, why error) {
 // another member's batch superseded, a re-cut report, or one it leaves
 // owed again after a failed read below it. The caller holds no lock.
 func compareEntry(c codec.BatchCommitment, src Sources, st *workerState) (stale bool, err error) {
-	e, err := acceptedEntry(c.DomainID, c.BatchID, src, st)
+	e, err := acceptedEntry(c, src, st)
 	if err != nil {
 		if errors.Is(err, recovery.ErrHalted) {
 			return false, fault(st, fmt.Errorf("%w: domain %d batch %d has no readable accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, err))
@@ -782,20 +795,35 @@ func compareEntry(c codec.BatchCommitment, src Sources, st *workerState) (stale 
 		logRecut(c, diff)
 		return true, nil
 	}
-	return false, fault(st, fmt.Errorf("%w: domain %d batch %d differs from Settlement's accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, diff))
+	return false, fault(st, fmt.Errorf("%w: domain %d batch %d differs from Settlement's accepted entry: %w%s", ErrInconsistent, c.DomainID, c.BatchID, diff, ownBatchRemedy(st)))
 }
 
-// acceptedEntry returns the chain's accepted entry for batchID: the
-// cached one when it holds batchID, otherwise one read, cached on
-// success. The caller holds no lock.
-func acceptedEntry(domainID uint32, batchID uint64, src Sources, st *workerState) (*definition.BatchEntry, error) {
+// ownBatchRemedy ends the text of a halt over a batch that Settlement
+// accepted from this executor and that is not the one it holds. A send from
+// before a rollback can be accepted after it, while the worker has cut the
+// same inputs anew. A re-sync of the domain directory alone does not end
+// that: the withdrawal files of the batches as they were cut before would
+// halt the domain at each start.
+func ownBatchRemedy(st *workerState) string {
+	if st.withdrawals == nil {
+		return ""
+	}
+	return fmt.Sprintf("; after a rollback this can be an earlier send of this executor: stop the executor, remove the domain directory and %s, and re-sync", st.withdrawals.dir)
+}
+
+// acceptedEntry returns the chain's accepted entry for c's batchId: the
+// cached one when c is that batch, otherwise one read, cached on success.
+// A cached entry that differs from c proves nothing: a reorg deeper than
+// confirmationDepth may have put another batch in its place since. The
+// caller holds no lock.
+func acceptedEntry(c codec.BatchCommitment, src Sources, st *workerState) (*definition.BatchEntry, error) {
 	st.mu.Lock()
 	e := st.accepted
 	st.mu.Unlock()
-	if e != nil && e.BatchId == batchID {
+	if e != nil && e.BatchId == c.BatchID && settlement.EntryMatches(e, c) == nil {
 		return e, nil
 	}
-	e, err := src.Anchors.AcceptedEntry(domainID, batchID)
+	e, err := src.Anchors.AcceptedEntry(c.DomainID, c.BatchID)
 	if err != nil {
 		return nil, err
 	}
@@ -909,7 +937,8 @@ func (o *frameOrder) next(m ipc.Message) error {
 
 // settleOwed makes the comparison an outage left owed. serve calls it before each request frame.
 // The comparison runs even when the observed nextBatchId has risen since: an accepted entry does
-// not change on any compared field. The caller holds no lock.
+// not change on any compared field, unless a reorg replaces the batch, and then it is read again
+// (see acceptedEntry). The caller holds no lock.
 func settleOwed(src Sources, st *workerState) error {
 	st.mu.Lock()
 	o := st.owed
