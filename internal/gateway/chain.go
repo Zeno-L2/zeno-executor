@@ -676,9 +676,15 @@ func (p *poll) block(reason string) {
 // pending pass error returns after the poll publishes its status. An
 // index write or L1 sender read error also returns as an error, and the
 // next Poll opens the index again after a failed write, or returns why it
-// cannot. Poll also refreshes the cached domain record; a failed record read
+// cannot. When it meets damage in the index, it has the next boot rebuild the
+// domain, and its error says so. Poll also refreshes the cached domain record; a failed record read
 // returns after the poll publishes its status, like a snapshot error.
-func (c *Chain) Poll(ctx context.Context) error {
+func (c *Chain) Poll(ctx context.Context) (err error) {
+	defer func() {
+		if errors.Is(err, errIndexDamaged) && c.cfg.Index != nil {
+			err = c.cfg.Index.condemn(err)
+		}
+	}()
 	if c.boot != nil {
 		if err := c.boot(ctx); err != nil {
 			return err

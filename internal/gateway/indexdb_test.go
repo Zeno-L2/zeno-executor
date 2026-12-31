@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"maps"
+	mrand "math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -423,4 +425,225 @@ func TestBootRebuildsOverADamagedTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireTags(t, c.Head(), 4, 3, 2, StatusOK)
+}
+
+// damagedSetup is an index with the send hashes of a longer history, each
+// block of which is damaged, and a batch 2 that the next poll has to add. It is
+// accepted, or pending above a batch 1 that becomes final at height 35.
+type damagedSetup struct {
+	*keepSetup
+	index string
+}
+
+func newDamagedSetup(t *testing.T, pending bool) *damagedSetup {
+	t.Helper()
+	pristine, cs := buildA(t)
+	k := &keepSetup{exec: t.TempDir(), storage: t.TempDir(), cs: cs, s: newFakeSettlement(), senders: &fakeSenders{}}
+	d := &damagedSetup{k, cachePathsFor(k.storage, 1).index}
+	copyDir(t, pristine, k.exec)
+	k.s.height = 30
+	k.s.accept(cs[0], 20)
+	final := int64(1)
+	if pending {
+		k.s.accept(cs[1], 35)
+		final = 0
+	} else {
+		k.s.accept(cs[1], 21)
+	}
+	for id := uint64(2); id <= 4; id++ {
+		removeRecord(t, k.exec, id)
+	}
+	c, _ := k.reopen(t)
+	d.poll(t, c, 1, 1, final)
+	rng := mrand.New(mrand.NewSource(1))
+	for range 4000 {
+		var h types.Hash
+		rng.Read(h[:])
+		if err := c.cfg.Index.db.Put(ikey(pfxSendHash, h[:]), be64(1), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	closeChain(t, c)
+	c, _ = k.reopen(t) // the journal becomes a table
+	closeChain(t, c)
+
+	tables, err := filepath.Glob(filepath.Join(d.index, "*.ldb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	flipped := 0
+	for _, p := range tables {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if at := bytes.Index(data, []byte(pfxSendHash)); at >= 0 {
+			for at += 100; at < len(data)-6000; at += 2000 {
+				data[at] ^= 0xFF
+				flipped++
+			}
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if flipped < 50 {
+		t.Fatalf("setup: %d bytes flipped", flipped)
+	}
+	if !pending {
+		k.s.accept(cs[2], 22)
+	}
+	for id := 2; id <= 4; id++ {
+		copyBatch(t, pristine, k.exec, cs[id])
+	}
+	return d
+}
+
+// poll polls once and compares the tags.
+func (d *damagedSetup) poll(t *testing.T, c *Chain, pending, latest, final int64) {
+	t.Helper()
+	if err := c.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requireTags(t, c.Head(), pending, latest, final, StatusOK)
+}
+
+// rebuilds restarts the gateway twice: the first boot rebuilds the domain and
+// the second keeps it.
+func (d *damagedSetup) rebuilds(t *testing.T) {
+	t.Helper()
+	for boot, want := range []int{1, 0} {
+		c, log := d.reopen(t)
+		if n := log.count("discarding the gateway cache (the index is damaged"); n != want {
+			t.Fatalf("boot %d: %d caches discarded, want %d:\n%s", boot, n, want, log.dump())
+		}
+		d.poll(t, c, 4, 2, 2)
+		closeChain(t, c)
+	}
+}
+
+// TestPollMeetsADamagedBlock has a poll read a damaged block that no boot
+// reads. The next boot has to rebuild the domain, or it would never get on.
+func TestPollMeetsADamagedBlock(t *testing.T) {
+	d := newDamagedSetup(t, false)
+	c, log := d.reopen(t)
+	if log.count("discarding") != 0 {
+		t.Fatalf("setup: the boot found the damage:\n%s", log.dump())
+	}
+	for range 2 {
+		err := c.Poll(context.Background())
+		if !errors.Is(err, errIndexDamaged) || !strings.HasPrefix(err.Error(), "restart the gateway, which rebuilds the domain ") {
+			t.Fatalf("Poll = %v", err)
+		}
+		requireTags(t, c.Head(), 1, 1, 1, StatusSyncing)
+	}
+	closeChain(t, c)
+
+	// A disk that takes no write keeps the cache, also a damaged one.
+	probe := filepath.Join(d.index, probeFile)
+	if err := os.Mkdir(probe, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := OpenChain(context.Background(), d.storage, DomainConfig{DomainID: 1, Source: "LOCAL", ExecutorStoragePath: d.exec}, d.s, d.senders, t.Logf)
+	if err == nil || errors.Is(err, errIndexDamaged) || !strings.Contains(err.Error(), "the cache is kept") {
+		t.Fatalf("OpenChain = %v", err)
+	}
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	d.rebuilds(t)
+}
+
+// TestCompactionMeetsADamagedBlock has LevelDB's own compaction read the
+// blocks. It then refuses every write.
+func TestCompactionMeetsADamagedBlock(t *testing.T) {
+	d := newDamagedSetup(t, false)
+	c, _ := d.reopen(t)
+	rng := mrand.New(mrand.NewSource(1))
+	compact := func() {
+		t.Helper()
+		var err error
+		for i := 0; err == nil && i < 400; i++ {
+			b := make([]byte, 200_000)
+			rng.Read(b)
+			err = c.cfg.Index.db.Put(ikey(pfxSendHash, []byte{byte(i)}), b, nil)
+		}
+		if !errors.Is(err, errIndexDamaged) {
+			t.Fatalf("setup: the last write = %v", err)
+		}
+	}
+	poll := func() {
+		t.Helper()
+		if err := c.Poll(context.Background()); !errors.Is(err, errIndexDamaged) || !strings.HasPrefix(err.Error(), "restart the gateway") {
+			t.Fatalf("Poll = %v", err)
+		}
+	}
+	compact()
+	db := c.cfg.Index.db
+	poll()
+	poll()
+	if c.cfg.Index.db != db {
+		t.Error("a poll opened the index again, which only starts the same compaction")
+	}
+	_ = c.Close() // LevelDB returns the error once more
+	d.rebuilds(t)
+}
+
+// TestDamageThatCannotBeMarked names what to remove when the poll cannot tell
+// the next boot.
+func TestDamageThatCannotBeMarked(t *testing.T) {
+	d := newDamagedSetup(t, false)
+	c, _ := d.reopen(t)
+	if err := os.Mkdir(filepath.Join(d.index, damagedFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Poll(context.Background()); !errors.Is(err, errIndexDamaged) || !strings.HasPrefix(err.Error(), "stop the gateway and remove index/ and snapshots/ in "+filepath.Dir(d.index)) {
+		t.Fatalf("Poll = %v", err)
+	}
+}
+
+// TestDamageOnAPruningNode restarts a gateway whose node cannot serve a
+// rebuild. It must not lose what the index holds, nor fail to start.
+func TestDamageOnAPruningNode(t *testing.T) {
+	d := newDamagedSetup(t, false)
+	c, _ := d.reopen(t)
+	if err := c.Poll(context.Background()); !errors.Is(err, errIndexDamaged) {
+		t.Fatalf("Poll = %v", err)
+	}
+	closeChain(t, c)
+	d.s.pruned = fakeSubmittedAt + 1
+	c, log := d.reopen(t)
+	if log.count("discarding") != 0 || log.count("WARN", "the index is damaged", "StateTreeArchive") != 1 {
+		t.Fatalf("boot lines:\n%s", log.dump())
+	}
+	if h := c.Head(); tagID(h.Finalized) != 1 {
+		t.Fatalf("head = %+v, want batch 1 finalized", h)
+	}
+	closeChain(t, c)
+	d.s.pruned = 0
+	d.rebuilds(t)
+}
+
+// TestFullDiskAfterDamage has a pending batch meet the damage, which does not
+// stop the accepted ones, and then fails a write. The index has to take writes
+// again once the disk does.
+func TestFullDiskAfterDamage(t *testing.T) {
+	fault := onFullDisk(t, false)
+	d := newDamagedSetup(t, true)
+	c, _ := d.reopen(t)
+	if err := c.Poll(context.Background()); !errors.Is(err, errIndexDamaged) {
+		t.Fatalf("Poll = %v", err)
+	}
+	requireTags(t, c.Head(), 1, 1, 0, StatusOK)
+	d.s.height = 36
+	fault.set(syscall.ENOSPC, 1)
+	if err := c.Poll(context.Background()); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("Poll on a full disk = %v, want ENOSPC", err)
+	}
+	fault.set(0, 0)
+	// The pending batch waits a minute before it is tried again.
+	if err := c.Poll(context.Background()); err != nil && !errors.Is(err, errIndexDamaged) {
+		t.Fatalf("Poll once the disk has room = %v", err)
+	}
+	requireTags(t, c.Head(), 1, 1, 1, StatusOK)
 }

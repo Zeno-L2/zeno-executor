@@ -181,7 +181,7 @@ func (rc *readContext) FirstCodeInput(codeHash types.Hash) (domain.IndexedInput,
 	has := it.First()
 	rc.b.scan--
 	if !has {
-		return domain.IndexedInput{}, false, it.Error()
+		return domain.IndexedInput{}, false, readErr(prefix, it.Error())
 	}
 	g, err := suffixIndex(prefix, it.Key()[len(prefix):], inputCursor)
 	if err != nil {

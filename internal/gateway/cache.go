@@ -15,6 +15,7 @@ import (
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
+	"github.com/Zeno-L2/zeno-executor/internal/settlement"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 )
 
@@ -168,6 +169,14 @@ func openChainWith(ctx context.Context, storagePath string, d DomainConfig, s Se
 		bad, err = reconcileIndex(ctx, idx, d.DomainID, start, s, src, readTimeout, logf)
 		if diskFailed(err) {
 			err = diskErr(storagePath, d.DomainID, err)
+		}
+	}
+	if err == nil && idx.marked() {
+		// A domain that cannot be rebuilt still serves what its index holds.
+		if aerr := requireArchive(ctx, s, d.DomainID, readTimeout); errors.Is(aerr, settlement.ErrStateNotRetained) {
+			logf("gateway: WARN: domain %d: the index is damaged; the domain goes on over it, because a rebuild needs a znnd node that keeps every state-tree version (StateTreeArchive = true)", d.DomainID)
+		} else {
+			err = fmt.Errorf("%w: a poll of an earlier run met it", errIndexDamaged)
 		}
 	}
 	if errors.Is(err, errIndexDamaged) {

@@ -116,6 +116,9 @@ type Index struct {
 	// shut is set while db is closed because repair could not open it
 	// again.
 	shut bool
+	// condemned is set once condemn has marked the index. Only Poll's
+	// goroutine uses it.
+	condemned bool
 
 	// timeout bounds each sender read; openIndex sets readTimeout.
 	timeout time.Duration
@@ -379,13 +382,13 @@ func (v *indexView) scanDesc(prefix []byte, lo, hi uint64, before []byte, max in
 			return nil, visited, err
 		}
 		if !more {
-			return nil, visited, it.Error()
+			return nil, visited, readErr(prefix, it.Error())
 		}
 		if visited == max {
-			return suffix, visited, it.Error()
+			return suffix, visited, readErr(prefix, it.Error())
 		}
 	}
-	return nil, visited, it.Error()
+	return nil, visited, readErr(prefix, it.Error())
 }
 
 // indexBatch is one checked batch as the index stores it.
@@ -493,7 +496,7 @@ func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted 
 		}
 		has, err := v.r.Has(k, nil)
 		if err != nil || has {
-			return err
+			return readErr(k, err)
 		}
 		put(k, val)
 		wrote[string(k)] = true
