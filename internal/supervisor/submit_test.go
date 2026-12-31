@@ -501,9 +501,17 @@ func TestSubmitContradictionHaltsOnlyThatDomain(t *testing.T) {
 			tip.FirstInput = 5
 			h.tips[1] = tip
 		}},
-		{"preStateRoot", func(h *submitHarness) {
+		{"first input after an accepted batch", func(h *submitHarness) {
+			h.setTip(1, 1)
+			tip := h.tips[1]
+			tip.FirstInput++
+			h.tips[1] = tip
+			h.entries[entryKey{1, 0}] = tip.Prev
+		}},
+		{"preStateRoot after an accepted batch", func(h *submitHarness) {
 			h.setTip(1, 1)
 			h.tips[1].Prev.PostStateRoot = types.Hash{0x99}
+			h.entries[entryKey{1, 0}] = h.tips[1].Prev
 		}},
 		{"preStateRoot at batch 0", func(h *submitHarness) {
 			c := h.commitment(1, 0, 10)
@@ -518,7 +526,8 @@ func TestSubmitContradictionHaltsOnlyThatDomain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newSubmitHarness(t, 1, 2)
 			h.hold(1, 0)
-			if tc.name == "preStateRoot" {
+			later := strings.HasSuffix(tc.name, "after an accepted batch")
+			if later {
 				h.hold(1, 1)
 				h.setMark(1, 1)
 			}
@@ -529,6 +538,8 @@ func TestSubmitContradictionHaltsOnlyThatDomain(t *testing.T) {
 
 			if f := h.fault(1); !strings.Contains(f, ErrInconsistent.Error()) {
 				t.Fatalf("domain 1 fault = %q, want a consistency fault", f)
+			} else if strings.Contains(f, "remove the domain directory and "+h.st(1).withdrawals.dir+", and re-sync") != later {
+				t.Fatalf("domain 1 fault = %q, want the re-sync remedy: %v", f, later)
 			}
 			if h.fault(2) != "" {
 				t.Fatalf("domain 2 fault = %q, want none", h.fault(2))

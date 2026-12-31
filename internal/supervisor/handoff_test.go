@@ -762,12 +762,19 @@ func TestRetryFindsAMismatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, c, _, _ := unverifiedHarness(t)
 			holdRetries(h.st, false)
-			h.chain.set(func(ch *chainFake) { ch.entryErr = nil; tc.edit(t, ch, c) })
+			h.chain.set(func(ch *chainFake) {
+				ch.entryErr = nil
+				ch.entries[0] = entryFor(t, h.commitment(0, 0)) // this pillar's as well
+				tc.edit(t, ch, c)
+			})
 			h.send(ipc.FrontierRequest{})
 			h.wantFault(tc.name)
 			h.st.mu.Lock()
-			if !strings.Contains(h.st.fault, "batch 1") {
+			if !strings.Contains(h.st.fault, "batch 1 stored withdrawals differ") {
 				t.Fatalf("fault = %q, want it to name batch 1", h.st.fault)
+			}
+			if !strings.Contains(h.st.fault, "remove the domain directory and "+h.st.withdrawals.dir+", and re-sync") {
+				t.Fatalf("fault = %q, want the re-sync remedy", h.st.fault)
 			}
 			h.st.mu.Unlock()
 			h.wantStored(1, false)

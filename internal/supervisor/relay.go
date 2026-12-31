@@ -184,7 +184,7 @@ func (u *submitter) visitWithdrawals(ctx context.Context, i int) bool {
 			log.Printf("supervisor: domain %d batch %d: Settlement's accepted batch has outbox root %s, not the stored withdrawals' %s, and another member's batch was accepted at or below it; the file is removed", d, rb.id, rs.Entry.OutboxRoot, rb.root)
 			return idle()
 		}
-		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d: the stored withdrawals' outbox root %s differs from Settlement's accepted %s", ErrInconsistent, d, rb.id, rb.root, rs.Entry.OutboxRoot))
+		u.halt(st, d, fmt.Errorf("%w: domain %d batch %d: the stored withdrawals' outbox root %s differs from Settlement's accepted %s%s", ErrInconsistent, d, rb.id, rb.root, rs.Entry.OutboxRoot, ownBatchRemedy(st)))
 		return false
 	}
 	if !rs.Entry.IsFinalized(rs.Height) {

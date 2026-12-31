@@ -632,6 +632,9 @@ func TestServeEntryMismatchKeepsFirstFault(t *testing.T) {
 	if !errors.Is(err, ErrInconsistent) || !strings.Contains(err.Error(), "differs from Settlement's accepted entry") {
 		t.Fatalf("serve = %v, want ErrInconsistent naming the accepted entry", err)
 	}
+	if !strings.Contains(err.Error(), "remove the domain directory and "+h.st.withdrawals.dir+", and re-sync") {
+		t.Fatalf("serve = %v, want the re-sync remedy", err)
+	}
 	h.st.mu.Lock()
 	defer h.st.mu.Unlock()
 	if h.st.fault != preset {

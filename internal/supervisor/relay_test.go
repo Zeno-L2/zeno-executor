@@ -365,8 +365,8 @@ func TestRelayRootMismatch(t *testing.T) {
 		h.finalized(1, 0, types.Hash{0xee}, 0)
 		h.step()
 		h.wantPublished(0)
-		if f := h.fault(1); !strings.Contains(f, "outbox root") {
-			t.Fatalf("fault = %q, want the outbox root mismatch", f)
+		if f := h.fault(1); !strings.Contains(f, "outbox root") || !strings.Contains(f, "remove the domain directory and "+h.st(1).withdrawals.dir+", and re-sync") {
+			t.Fatalf("fault = %q, want the outbox root mismatch and its remedy", f)
 		}
 		if refs := h.st(1).withdrawals.Batches(); len(refs) != 1 {
 			t.Fatalf("stored batches = %v, want the file kept", refs)

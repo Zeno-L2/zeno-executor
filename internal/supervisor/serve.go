@@ -795,7 +795,20 @@ func compareEntry(c codec.BatchCommitment, src Sources, st *workerState) (stale 
 		logRecut(c, diff)
 		return true, nil
 	}
-	return false, fault(st, fmt.Errorf("%w: domain %d batch %d differs from Settlement's accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, diff))
+	return false, fault(st, fmt.Errorf("%w: domain %d batch %d differs from Settlement's accepted entry: %w%s", ErrInconsistent, c.DomainID, c.BatchID, diff, ownBatchRemedy(st)))
+}
+
+// ownBatchRemedy ends the text of a halt over a batch that Settlement
+// accepted from this executor and that is not the one it holds. A send from
+// before a rollback can be accepted after it, while the worker has cut the
+// same inputs anew. A re-sync of the domain directory alone does not end
+// that: the withdrawal files of the batches as they were cut before would
+// halt the domain at each start.
+func ownBatchRemedy(st *workerState) string {
+	if st.withdrawals == nil {
+		return ""
+	}
+	return fmt.Sprintf("; after a rollback this can be an earlier send of this executor: stop the executor, remove the domain directory and %s, and re-sync", st.withdrawals.dir)
 }
 
 // acceptedEntry returns the chain's accepted entry for c's batchId: the
