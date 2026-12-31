@@ -150,7 +150,7 @@ func openHandOff(c codec.BatchCommitment, committed bool, w WorkerConfig, execut
 		h = &handOff{c: c, committed: committed, src: src}
 	}
 
-	e, err := acceptedEntry(c.DomainID, c.BatchID, src, st)
+	e, err := acceptedEntry(c, src, st)
 	if err != nil {
 		if errors.Is(err, recovery.ErrHalted) {
 			return nil, fault(st, fmt.Errorf("%w: domain %d batch %d has no readable accepted entry: %w", ErrInconsistent, c.DomainID, c.BatchID, err))
@@ -328,7 +328,7 @@ func (h *handOff) unverifiedMismatch(st *workerState, cause error) error {
 		return nil
 	}
 
-	e, err := acceptedEntry(c.DomainID, c.BatchID, h.src, st)
+	e, err := acceptedEntry(c, h.src, st)
 	if err != nil {
 		if errors.Is(err, recovery.ErrHalted) {
 			return fault(st, cause)
@@ -493,6 +493,11 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 	ref, err := referenceOf(e)
 	if err == nil {
 		err = verifyBatch(ref, b.Withdrawals)
+	}
+	// An entry read some time ago can be one that a reorg replaced since.
+	late := done != nil && e == done.e
+	if err != nil && (forgetAccepted(e, st) || late) {
+		return retryUnverified(w, src, st)
 	}
 	if err != nil {
 		stale := e.ExecutorPillar != st.pillarName

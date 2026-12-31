@@ -87,6 +87,8 @@ The rollback refuses one case. A fork below every momentum the domain still has 
 
 If the reorg also moved Settlement's `nextBatchId` back, follow [Submission](submission.md#submission) for the submission log too.
 
+The reorg can also take back the registration of a withdrawal. Once every withdrawal of a batch is registered at the confirmed height, the supervisor removes the batch's file. This executor then relays such a withdrawal again only if the worker reports its batch again: at a start for the batches of its last commit, and after a rollback for those it derives again. Anyone can relay the others with the gateway's outbox proof.
+
 ## A withdrawal Settlement keeps rejecting
 
 The supervisor stops relaying a withdrawal after Settlement rejects it 5 consecutive times, and logs `supervisor: domain <d> ERROR: Settlement rejected the relay of batch <b> withdrawal <outboxId> 5 consecutive times ...`. The submission log holds each rejected outcome; see [Withdrawals](submission.md#withdrawals).
