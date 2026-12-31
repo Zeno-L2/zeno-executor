@@ -195,6 +195,9 @@ func startSimsWith(t *testing.T, srv *Server, bin string, cfg SimulationConfig, 
 	for id := range srv.chains {
 		srv.simBinary[id] = bin
 	}
+	// A simulator can take longer to start than the second a request
+	// waits for one: macOS checks a new binary at its first start.
+	srv.simTiming.queueWait = 10 * time.Second
 	if adjust != nil {
 		adjust(srv)
 	}
