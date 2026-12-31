@@ -449,6 +449,7 @@ func (l *loop) commitStep() error {
 		NextOrdinal:    cp.NextOrdinal,
 		Trail:          cp.Trail,
 		NextBatchID:    last.BatchID + 1,
+		Committed:      uint64(len(l.pending)),
 	}
 	recent := l.follower.RecentMomenta()
 	window := make([]recovery.MomentumRef, len(recent))

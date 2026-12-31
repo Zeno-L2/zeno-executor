@@ -1774,6 +1774,7 @@ func TestCommitWaitsForCarriedInput(t *testing.T) {
 	}
 	got, _ := cursorAt(t, cfg)
 	got.NextBatchID, refPos.NextBatchID = 0, 0
+	got.Committed, refPos.Committed = 0, 0
 	if got != refPos {
 		t.Fatalf("cursor = %+v, want %+v", got, refPos)
 	}

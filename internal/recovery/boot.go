@@ -217,8 +217,8 @@ type Ready struct {
 	// past it.
 	VerifyAnchor bool
 	// Unfinalized holds the batch records above Anchor, or every record
-	// when HaveAnchor is false, ascending by BatchID: the records Boot
-	// read in its one pass over batches/. Pass it to Unfinalized.
+	// when HaveAnchor is false, and those of Position's own commit,
+	// ascending by BatchID. Pass it to Unfinalized.
 	Unfinalized []BatchRecord
 	// Recut is set when boot found recut.json: a commit that replaced
 	// batch records and that the run has not reported yet. RecutFrom
@@ -288,15 +288,16 @@ func enter(state string) { log.Printf("recovery: %s", state) }
 // and returns the position to resume from. It lists its directories by
 // name in steps that call OnProgress. It reads every batch record once,
 // in one pass that calls OnProgress, and returns the records above the
-// anchor in Ready.Unfinalized. It first finishes a commit that
+// anchor in Ready.Unfinalized, with those of the position's own commit,
+// which it keeps wherever the anchor is. It first finishes a commit that
 // recut.json records. Once Reconcile has checked an anchor at or below
 // the position, it reads Settlement's accepted entries through
-// cfg.Accepted for every batch whose range ends below the anchor's
+// cfg.Accepted for every other batch whose range ends below the anchor's
 // input, and deletes those records only when each one has an entry at
 // its id with its DAHash. Otherwise it keeps every record, and
 // Ready.FirstRecord is the lowest. A read that fails deletes nothing.
 // Every consistency fault (a substituted or unloadable snapshot, an
-// anchor-root mismatch, a missing bundle for an un-finalized batch, a
+// anchor-root mismatch, a missing bundle for a batch it returns, a
 // reorg that replaced the cursor's momentum unless RollbackReorg names
 // the cursor's hash, or a reorg below the recorded window) returns an
 // error wrapping ErrHalted. A source still unavailable through its
@@ -432,6 +433,9 @@ func boot(cfg Config) (Ready, error) {
 	if err != nil {
 		return rdy, err
 	}
+	if err := scan.keepCommitted(cfg.Layout, rdy.Position); err != nil {
+		return rdy, err
+	}
 	afterBatchScan()
 
 	enter("RECONCILE_FINALIZED_ROOT")
@@ -525,7 +529,12 @@ func finishRecut(cfg Config, j recutJournal) error {
 	if err != nil {
 		return err
 	}
-	if !found || (cur != j.Prev && cur != j.Position) {
+	// 0.1.1 drops Committed from the cursor it copies into the journal.
+	at := func(p Position) bool {
+		p.Committed = cur.Committed
+		return cur == p
+	}
+	if !found || (!at(j.Prev) && !at(j.Position)) {
 		log.Printf("recovery: domain %d: recut.json names neither the cursor nor the one it replaced; the tree is left as it is", cfg.DomainID)
 		return nil
 	}
@@ -642,7 +651,7 @@ func withSourceRetry(p RetryPolicy, what string, fn func() error) error {
 }
 
 // checkBundles is AWAIT_DA: every record in records, the batch records
-// above the anchor, must have its bundle stored. It calls progress,
+// that boot returns, must have its bundle stored. It calls progress,
 // when non-nil, after each pruneStep records it checks. A stat failure
 // wraps ErrBundleRead and is not a halt.
 func checkBundles(cfg Config, records []BatchRecord, progress func()) error {

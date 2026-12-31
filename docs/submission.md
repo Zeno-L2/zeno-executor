@@ -35,7 +35,7 @@ The log is named after `executorAddress`. Changing `executorAddress` starts a ne
 
 ## Withdrawals
 
-After each committed or re-announced batch, the worker hands over every L1 withdrawal and burn with its inclusion proof. The supervisor checks order, position, proof and per-asset totals, then writes and fsyncs the batch's file before it holds the batch for submission.
+After each committed or re-announced batch, the worker hands over every L1 withdrawal and burn with its inclusion proof. At each start it re-announces the batches Settlement has not finalized and those of its last commit, finalized or not, because the run before may have ended between the two. The supervisor checks order, position, proof and per-asset totals, then writes and fsyncs the batch's file before it holds the batch for submission.
 
 A failed check halts the domain as a consistency fault. Only a zero-amount withdrawal or burn can be left out undetected, because the totals check cannot see it.
 
