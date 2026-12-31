@@ -189,6 +189,27 @@ func TestBootAfterAnUpgrade(t *testing.T) {
 	}
 }
 
+// TestAnUpgradeDropsTheSenders opens an index of an earlier build after a
+// reorg that accepted the same batches again. Send 6 made another input there,
+// and the sender that the earlier build kept hides it.
+func TestAnUpgradeDropsTheSenders(t *testing.T) {
+	u := newStopped(t, 2)
+	c, _ := u.open(t)
+	requireTags(t, pollOnce(t, c), 4, 2, -1, StatusOK)
+	if err := c.cfg.Index.db.Delete([]byte(keyMetaSenders), syncWrite); err != nil {
+		t.Fatal(err)
+	}
+	closeChain(t, c)
+	u.strip(t, 0, 1, 2, 3, 4)
+	fork(u.s, 7, 0xB0)
+	u.s.height = 12
+	u.anotherAttempt(6)
+	c, _ = u.open(t)
+	if h := pollOnce(t, c); h.Status != StatusInconsistent {
+		t.Errorf("status %s, latest %d: batch 2 holds an input that its send did not make on this chain", h.Status, tagID(h.Latest))
+	}
+}
+
 // TestBootWithMoreConfirmations boots below the height the index was checked
 // at, on a node that has the momentum. The domain need not wait.
 func TestBootWithMoreConfirmations(t *testing.T) {
