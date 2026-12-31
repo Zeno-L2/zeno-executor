@@ -164,7 +164,9 @@ if [[ -n "$(g status --porcelain --untracked-files=no)" ]]; then
   exit 1
 fi
 expect "same-size edit hidden by a clean filter" 1 "$gz"
-rm "$gz/.git/info/attributes"
+# That git status can record the edited file as clean in the index. Without
+# the file, checkout has to write it again.
+rm "$gz/.git/info/attributes" "$gz/notes.txt"
 g checkout -q -- notes.txt
 expect "clean again after the filter case" 0 "$gz"
 
