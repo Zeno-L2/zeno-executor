@@ -256,6 +256,7 @@ func resolveSend(node SendNode, anchors AnchorSource, executor types.Address, pi
 // readOutcome decides a send whose receive is in a momentum, by comparing the commitment in the
 // send's Data with what Settlement holds at the confirmed height.
 func readOutcome(anchors AnchorSource, pillarName string, r SendRecord, ss znnd.SendStatus) (sendCheck, error) {
+	r = restored(r, ss.Block)
 	if h := types.NewHash(ss.Block.Data); h != r.DataHash {
 		return sendCheck{}, fmt.Errorf("supervisor: znnd returned send %s whose data hash %s differs from the record's %s", ss.Block.Hash, h, r.DataHash)
 	}
@@ -314,6 +315,18 @@ func readOutcome(anchors AnchorSource, pillarName string, r SendRecord, ss znnd.
 		return sendCheck{Outcome: OutcomeRejected, Fault: fmt.Errorf("%w: domain %d batch %d differs from Settlement's accepted entry: %w", ErrInconsistent, r.DomainID, r.BatchID, err)}, nil
 	}
 	return sendCheck{Outcome: OutcomeAccepted}, nil
+}
+
+// restored returns r with the data, data hash and previous hash of b
+// when b is the block whose hash r records. That hash covers all three,
+// so a difference is damage in r's line of the submission log, which
+// would keep the send in its lane for good. A line without data is an
+// earlier build's and stays as it is.
+func restored(r SendRecord, b *nom.AccountBlock) SendRecord {
+	if r.DataHex != "" && b.Hash == r.Hash && b.ComputeHash() == b.Hash {
+		r.DataHash, r.DataHex, r.PreviousHex = types.NewHash(b.Data), hex.EncodeToString(b.Data), b.PreviousHash.String()
+	}
+	return r
 }
 
 // retryState is a batch's backoff after a rejection or a dropped send.
@@ -972,7 +985,7 @@ func (u *submitter) reprice(p *pendingSend, old *nom.AccountBlock, m *nom.Moment
 	}
 	p.pricedAt = m.Height
 
-	r := p.r
+	r := restored(p.r, old)
 	d := r.DomainID
 	label := sendLabel(r)
 	b, err := repriceSend(u.s.src.Node, u.s.key, u.s.cfg.NetworkName, r, old, m)

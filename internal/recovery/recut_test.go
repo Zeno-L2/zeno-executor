@@ -109,7 +109,13 @@ func TestCommitThatReplacesRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadMomentumWindow: %v", err)
 	}
-	want := recutJournal{From: 0, Prev: f.posA, Position: f.posB, Window: window, Records: f.recordsB}
+	summed := make([]BatchRecord, len(f.recordsB))
+	for i, r := range f.recordsB {
+		if summed[i], err = withChecksum(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := recutJournal{From: 0, Prev: f.posA, Position: f.posB, Window: window, Records: summed}
 	if got := readJournal(t, f.cfg.Layout); !reflect.DeepEqual(got, want) {
 		t.Fatalf("recut.json = %+v, want %+v", got, want)
 	}
