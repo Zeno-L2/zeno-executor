@@ -87,33 +87,37 @@ func (u *stopped) strip(t *testing.T, ids ...uint64) {
 	}
 }
 
-// TestReplacedHead looks for the first replaced momentum among heads of which
-// an earlier build wrote some, without one.
+// TestReplacedHead looks for the first replaced momentum among accepted and
+// pending heads.
 func TestReplacedHead(t *testing.T) {
 	s := newFakeSettlement()
 	fork(s, 1, 0xA0)
 	at := func(h uint64) manifestHead {
 		return manifestHead{Accepted: true, Height: h, Momentum: types.Hash{0xA0, byte(h)}}
 	}
-	old := manifestHead{Accepted: true}
-	fork(s, 5, 0xB0) // replaces 6 and up
+	pending := func(h uint64) manifestHead {
+		return manifestHead{Height: h, Momentum: types.Hash{0xA0, byte(h)}}
+	}
+	fork(s, 5, 0xB0) // replaces 5 and up
 	for name, heads := range map[string][]manifestHead{
-		"all known":        {at(2), at(6), at(8), at(9)},
-		"two of 0.1.1":     {at(2), at(6), old, old},
-		"one below two":    {at(6), old, old},
-		"pending, 0.1.1":   {{Height: 6, Momentum: types.Hash{0xA0, 6}}, {}, {}},
-		"known at the top": {old, old, at(6)},
+		"accepted":          {at(2), at(6), at(8), at(9)},
+		"the first":         {at(6), at(8)},
+		"the last":          {at(2), at(4), at(6)},
+		"a pending one":     {at(2), at(4), pending(6), pending(6)},
+		"both":              {at(2), at(6), pending(8)},
+		"pending ones only": {pending(4), pending(6)},
+		"none":              {at(2), pending(4)},
 	} {
 		first := 0
-		for heads[first].Height == 0 || heads[first].Height < 5 {
+		for first < len(heads) && heads[first].Height < 6 {
 			first++
 		}
 		k, err := replacedHead(context.Background(), s, readTimeout, heads)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if k > first {
-			t.Errorf("%s: keeps %d heads, but head %d names a replaced momentum", name, k, first)
+		if k != first {
+			t.Errorf("%s: keeps %d heads, want %d", name, k, first)
 		}
 	}
 }
@@ -141,31 +145,47 @@ func TestBootAfterADowngrade(t *testing.T) {
 	}
 }
 
-// TestBootAfterAnUpgrade opens manifests of an earlier build. A poll checks
-// every batch again, and from then on they have a momentum.
+// TestBootAfterAnUpgrade opens an index that an earlier build wrote, after a
+// reorg that this build cannot see from it. On the new chain Settlement has
+// another batch 2, or none yet, and the executor has written its files anew.
 func TestBootAfterAnUpgrade(t *testing.T) {
-	u := newStopped(t, 2)
-	c, _ := u.open(t)
-	requireTags(t, pollOnce(t, c), 4, 2, -1, StatusOK)
-	closeChain(t, c)
-	u.strip(t, 0, 1, 2, 3, 4)
-	c, _ = u.open(t)
-	requireTags(t, pollOnce(t, c), 4, 2, -1, StatusOK)
-	for id := uint64(0); id <= 4; id++ {
-		if m, _ := manifestOf(t, c.cfg.Index, id); m.Height == 0 {
-			t.Errorf("batch %d was checked again, and its manifest names no momentum", id)
+	for _, polled := range []bool{false, true} {
+		for _, accepted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("polled %v, accepted %v", polled, accepted), func(t *testing.T) {
+				u := newStopped(t, 2)
+				c, _ := u.open(t)
+				requireTags(t, pollOnce(t, c), 4, 2, -1, StatusOK)
+				closeChain(t, c)
+				u.strip(t, 0, 1, 2, 3, 4)
+				if polled { // this build ran before the reorg
+					c, _ = u.open(t)
+					requireTags(t, pollOnce(t, c), 4, 2, -1, StatusOK)
+					for id := uint64(0); id <= 4; id++ {
+						if m, _ := manifestOf(t, c.cfg.Index, id); m.Height == 0 {
+							t.Errorf("batch %d was checked again, and its manifest names no momentum", id)
+						}
+					}
+					closeChain(t, c)
+				}
+				fork(u.s, 7, 0xB0)
+				u.s.height = 12
+				latest := int64(1)
+				if accepted {
+					u.s.accept(u.other[2], 5000)
+					latest = 2
+				} else {
+					u.s.next, u.s.hidden[2] = 2, true
+				}
+				for id := 2; id <= 4; id++ {
+					copyBatch(t, u.otherDir, u.exec, u.other[id])
+				}
+				c, log := u.open(t)
+				requireTags(t, pollOnce(t, c), 4, latest, -1, StatusOK)
+				if n := log.count("an earlier build checked batch 0"); n != 0 == polled {
+					t.Errorf("%d lines about an earlier build:\n%s", n, log.dump())
+				}
+			})
 		}
-	}
-	closeChain(t, c)
-	fork(u.s, 7, 0xB0)
-	u.s.height = 12
-	u.s.accept(u.other[2], 5000)
-	copyBatch(t, u.otherDir, u.exec, u.other[2])
-	copyBatch(t, u.otherDir, u.exec, u.other[3])
-	removeRecord(t, u.exec, 4)
-	c, _ = u.open(t)
-	if h := c.Head(); h.Status == StatusInconsistent {
-		t.Errorf("INCONSISTENT at %d", *h.InconsistentAt)
 	}
 }
 

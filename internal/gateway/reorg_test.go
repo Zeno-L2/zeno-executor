@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -891,38 +890,5 @@ func TestBootTakesBackAReorg(t *testing.T) {
 			t.Fatalf("an alarm:\n%s", log.dump())
 		}
 		likeNew(t, u, c)
-	})
-
-	t.Run("a manifest of an earlier build", func(t *testing.T) {
-		// It does not say which momentum it rests on.
-		u := start(t)
-		x, err := openIndex(u.storage, 1, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for id := uint64(0); id <= 4; id++ {
-			m, ok := manifestOf(t, x, id)
-			if !ok {
-				t.Fatalf("no manifest %d", id)
-			}
-			m.Height, m.Momentum = 0, types.Hash{}
-			b, err := json.Marshal(m)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := x.db.Put(ikey(pfxManifest, be64(id)), b, syncWrite); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := x.Close(); err != nil {
-			t.Fatal(err)
-		}
-		fork(u.s, 7, 0xB0)
-		u.s.height = 12
-		recut(t, u)
-		c, _ := openTestChain(t, u.storage, u.exec, u.s)
-		if h := c.Head(); h.Status != StatusInconsistent || *h.InconsistentAt != 2 {
-			t.Fatalf("head = %+v, want INCONSISTENT at 2", h)
-		}
 	})
 }

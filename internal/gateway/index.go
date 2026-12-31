@@ -820,16 +820,13 @@ type manifestHead struct {
 // against a momentum the chain no longer has, or len(heads). As in
 // Chain.takeBack, while the chain has the momentum of an accepted batch,
 // the accepted ones below it are of this chain too, and the same holds for
-// the pending ones. A head without a momentum tells nothing and is left
-// out.
+// the pending ones.
 func replacedHead(ctx context.Context, s Settlement, timeout time.Duration, heads []manifestHead) (int, error) {
 	var accepted, pending []int
 	for i, m := range heads {
-		switch {
-		case m.Height == 0:
-		case m.Accepted:
+		if m.Accepted {
 			accepted = append(accepted, i)
-		default:
+		} else {
 			pending = append(pending, i)
 		}
 	}
@@ -857,7 +854,9 @@ func replacedHead(ctx context.Context, s Settlement, timeout time.Duration, head
 //
 // A reorg can have replaced momenta while the gateway was stopped. Then it
 // first takes back every batch from the first that was checked against a
-// replaced one, accepted ones included, and every kept sender. When the
+// replaced one, accepted ones included, and every kept sender. It does the
+// same from the first batch whose momentum an earlier build did not write,
+// and the polls check those again. When the
 // confirmed height is below the highest momentum the index names, it
 // leaves the index as it is. The first poll then waits until the node can
 // say whether the chain has that momentum, and takes back everything above
@@ -913,6 +912,20 @@ func reconcileIndex(ctx context.Context, x *Index, domainID uint32, start *Batch
 	senders, err := v.sendersRead()
 	if err != nil {
 		return nil, err
+	}
+	// An earlier build wrote no momentum, so nothing tells whether a reorg
+	// has replaced what it checked.
+	for i, mh := range heads {
+		if mh.Height > 0 {
+			continue
+		}
+		id := first + uint64(i)
+		logf("gateway: domain %d: index: an earlier build checked batch %d; it and every indexed batch above it are checked again", domainID, id)
+		if err := x.takeBack(id); err != nil {
+			return nil, fmt.Errorf("gateway: domain %d: index: %w", domainID, err)
+		}
+		heads, senders = heads[:i], momentumRef{}
+		break
 	}
 	if !hasF && len(heads) == 0 && senders.height == 0 {
 		return nil, nil
