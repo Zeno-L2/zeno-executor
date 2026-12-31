@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	lerrors "github.com/syndtr/goleveldb/leveldb/errors"
 	"github.com/syndtr/goleveldb/leveldb/iterator"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
@@ -32,7 +33,7 @@ const (
 	pfxDAHash    = "B/"  // daHash
 	pfxInput     = "n/"  // g
 	pfxSendHash  = "s/"  // sendHash, first writer wins
-	pfxSender    = "S/"  // sendHash: sender(20) ‖ bound input hash(32), kept for good
+	pfxSender    = "S/"  // sendHash: sender(20) ‖ bound input hash(32), kept until takeBack
 	pfxKind      = "k/"  // kind(1) g
 	pfxSenderIdx = "a/"  // sender(20) g
 	pfxContract  = "c/"  // contractId(32) g
@@ -51,6 +52,10 @@ const (
 	// Only the marker's batch writes it, so no manifest lists it and
 	// no retraction deletes it.
 	keyMetaSchema = "meta/schema"
+
+	// keyMetaSenders holds the momentum the last kept senders were read
+	// at: height ‖ hash(32). It is deleted with them.
+	keyMetaSenders = "meta/senders"
 )
 
 // indexSchema is the version of the index's key set and of the checks
@@ -59,12 +64,15 @@ const (
 const indexSchema = 4
 
 // manifestValue is one batch's manifest: the daHash and receiptRoot
-// it was indexed from, whether Settlement had accepted it, and every
-// key it added.
+// it was indexed from, whether Settlement had accepted it, the momentum
+// it was last checked against, and every key it added. A manifest of an
+// earlier build has no momentum.
 type manifestValue struct {
 	DAHash      types.Hash
 	ReceiptRoot types.Hash
 	Accepted    bool
+	Height      uint64
+	Momentum    types.Hash
 	Keys        [][]byte
 }
 
@@ -108,6 +116,11 @@ type Index struct {
 	senders SenderSource
 	// timeout bounds each sender read; openIndex sets readTimeout.
 	timeout time.Duration
+	// read is the momentum the boot checked the index against, or the
+	// highest one the index names when that is above it. It is zero when
+	// the index was empty. The first poll compares it as a later one does
+	// its predecessor's.
+	read momentumRef
 }
 
 // errIndexDamaged marks an index the gateway cannot use: it cannot be
@@ -225,6 +238,22 @@ func (v *indexView) marker() (uint64, bool, error) {
 
 func (v *indexView) finalized() (uint64, bool, error) {
 	return v.getU64([]byte(keyFinalized))
+}
+
+// sendersRead returns the momentum the last kept senders were read at,
+// zero when none is kept.
+func (v *indexView) sendersRead() (momentumRef, error) {
+	key := []byte(keyMetaSenders)
+	b, ok, err := v.get(key)
+	if err != nil || !ok {
+		return momentumRef{}, err
+	}
+	if len(b) != 8+types.HashSize {
+		return momentumRef{}, damaged(key, fmt.Errorf("value is %d bytes, not %d", len(b), 8+types.HashSize))
+	}
+	m := momentumRef{height: binary.BigEndian.Uint64(b)}
+	copy(m.hash[:], b[8:])
+	return m, nil
 }
 
 func (v *indexView) manifestAt(id uint64) (manifestValue, bool, error) {
@@ -352,7 +381,9 @@ type indexBatch struct {
 	want         expect
 	preStateRoot types.Hash
 	inputs       []batchInput
-	confirmed    uint64 // the confirmed height the batch is read at
+	confirmed    uint64      // the confirmed height the batch is read at
+	read         momentumRef // the momentum at that height
+	in           momentumRef // the momentum the batch was checked against
 }
 
 // sameIdentity reports whether a batch with daHash and receiptRoot is
@@ -406,10 +437,10 @@ func (x *Index) add(ctx context.Context, b indexBatch, accepted bool) error {
 			return fmt.Errorf("%w: batch %d has no manifest", errIndexDamaged, b.id)
 		}
 		if b.sameIdentity(mf.DAHash, mf.ReceiptRoot) {
-			if accepted && !mf.Accepted {
-				return x.accept(b.id)
+			if mf.Accepted && !accepted {
+				return nil // read below the momentum that accepted it
 			}
-			return nil
+			return x.mark(b.id, mf, accepted, b.in)
 		}
 		if mf.Accepted {
 			return b.conflict(mf.DAHash, mf.ReceiptRoot)
@@ -426,6 +457,9 @@ func (x *Index) add(ctx context.Context, b indexBatch, accepted bool) error {
 // write writes batch b, which the index does not hold, in one atomic
 // leveldb batch.
 func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted bool) error {
+	if err := x.db.Put([]byte(keyMetaSenders), append(be64(b.read.height), b.read.hash[:]...), &opt.WriteOptions{Sync: false}); err != nil {
+		return err
+	}
 	senders := make([]types.Address, len(b.inputs))
 	hashes := make([]types.Hash, len(b.inputs))
 	for i, in := range b.inputs {
@@ -509,7 +543,7 @@ func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted 
 	put(ikey(pfxBatch, be64(b.id)), bv)
 	put(ikey(pfxDAHash, b.want.daHash[:]), be64(b.id))
 	mfKey := ikey(pfxManifest, be64(b.id))
-	mf, err := json.Marshal(manifestValue{DAHash: b.want.daHash, ReceiptRoot: b.want.receiptRoot, Accepted: accepted, Keys: keys})
+	mf, err := json.Marshal(manifestValue{DAHash: b.want.daHash, ReceiptRoot: b.want.receiptRoot, Accepted: accepted, Height: b.in.height, Momentum: b.in.hash, Keys: keys})
 	if err != nil {
 		return err
 	}
@@ -580,8 +614,8 @@ func (x *Index) deployKeys(put func(k, v []byte), putFirst func(k, v []byte) err
 }
 
 // sender returns the L1 sender of send h once inputData, the input
-// data of a record that names h, is bound to it. The index keeps, for
-// good, h's sender and the hash of the input data the sender source
+// data of a record that names h, is bound to it. The index keeps, until
+// takeBack, h's sender and the hash of the input data the sender source
 // last bound to h. Input data with that hash is not read again. Any
 // other input data, or a kept value that holds a sender alone, is
 // bound by the sender source, and a successful bind replaces the kept
@@ -624,13 +658,22 @@ func (x *Index) sender(ctx context.Context, domainID uint32, h types.Hash, input
 	return addr, nil
 }
 
-// accept marks batch id's manifest accepted.
-func (x *Index) accept(id uint64) error {
+// accept marks batch id's manifest accepted in the chain of momentum in.
+func (x *Index) accept(id uint64, in momentumRef) error {
 	mf, ok, err := x.live().manifestAt(id)
 	if err != nil || !ok || mf.Accepted {
 		return err
 	}
-	mf.Accepted = true
+	return x.mark(id, mf, true, in)
+}
+
+// mark writes mf, batch id's manifest, with the momentum in that the batch
+// was last checked against.
+func (x *Index) mark(id uint64, mf manifestValue, accepted bool, in momentumRef) error {
+	if mf.Accepted == accepted && mf.Height == in.height && mf.Momentum == in.hash {
+		return nil
+	}
+	mf.Accepted, mf.Height, mf.Momentum = accepted, in.height, in.hash
 	b, err := json.Marshal(mf)
 	if err != nil {
 		return err
@@ -692,11 +735,114 @@ func (x *Index) retract(id uint64) error {
 	return x.db.Write(&batch, syncWrite)
 }
 
+// takeBack deletes batch id and every indexed batch above it, except
+// those the index holds as finalized, and every kept sender: the input
+// a send made can be another one on another chain. The senders go first,
+// and the momentum they were read at last of them: while that or a
+// manifest names the replaced momentum, a boot after a crash begins again.
+func (x *Index) takeBack(id uint64) error {
+	f, hasF, err := x.live().finalized()
+	if err != nil {
+		return err
+	}
+	if hasF && id <= f {
+		id = f + 1
+	}
+	it := x.db.NewIterator(util.BytesPrefix([]byte(pfxSender)), nil)
+	defer it.Release()
+	var batch leveldb.Batch
+	for it.Next() {
+		batch.Delete(it.Key())
+		if batch.Len() == 1<<12 {
+			if err := x.db.Write(&batch, syncWrite); err != nil {
+				return err
+			}
+			batch.Reset()
+		}
+	}
+	if err := it.Error(); lerrors.IsCorrupted(err) {
+		return damaged([]byte(pfxSender), err)
+	} else if err != nil {
+		return err
+	}
+	batch.Delete([]byte(keyMetaSenders))
+	if err := x.db.Write(&batch, syncWrite); err != nil {
+		return err
+	}
+	return x.retract(id)
+}
+
+// takeBackAbove takes back every batch from the first above the finalized
+// one that was checked against a momentum above height h, and every kept
+// sender when one was read above h.
+func (x *Index) takeBackAbove(h uint64) error {
+	v := x.live()
+	id := uint64(0)
+	if f, hasF, err := v.finalized(); err != nil {
+		return err
+	} else if hasF {
+		id = f + 1
+	}
+	m, ok, err := v.marker()
+	if err != nil {
+		return err
+	}
+	above := false
+	if ok && id <= m {
+		heads, err := manifestHeads(v, id, m)
+		if err != nil {
+			return err
+		}
+		for _, mh := range heads {
+			if above = mh.Height > h; above {
+				break
+			}
+			id++
+		}
+	}
+	senders, err := v.sendersRead()
+	if err != nil || !above && senders.height <= h {
+		return err
+	}
+	return x.takeBack(id)
+}
+
 // manifestHead is the part of a manifest the boot walk reads.
 type manifestHead struct {
 	DAHash      types.Hash
 	ReceiptRoot types.Hash
 	Accepted    bool
+	Height      uint64
+	Momentum    types.Hash
+}
+
+// replacedHead returns the index of the first of heads that was checked
+// against a momentum the chain no longer has, or len(heads). As in
+// Chain.takeBack, while the chain has the momentum of an accepted batch,
+// the accepted ones below it are of this chain too, and the same holds for
+// the pending ones.
+func replacedHead(ctx context.Context, s Settlement, timeout time.Duration, heads []manifestHead) (int, error) {
+	var accepted, pending []int
+	for i, m := range heads {
+		if m.Accepted {
+			accepted = append(accepted, i)
+		} else {
+			pending = append(pending, i)
+		}
+	}
+	for _, known := range [][]int{accepted, pending} {
+		n, err := firstNotHeld(0, len(known), func(i int) (bool, error) {
+			m := heads[known[i]]
+			return inChain(ctx, s, timeout, momentumRef{height: m.Height, hash: m.Momentum})
+		})
+		if err != nil {
+			return 0, err
+		}
+		if n < len(known) {
+			return known[n], nil
+		}
+	}
+	return len(heads), nil
 }
 
 // reconcileIndex checks the manifests above the index's finalized
@@ -705,6 +851,16 @@ type manifestHead struct {
 // when that is visible. It keeps the manifests that still match and
 // retracts from the first one that does not. It returns the batch at
 // which an accepted manifest's entry changed, or nil.
+//
+// A reorg can have replaced momenta while the gateway was stopped. Then it
+// first takes back every batch from the first that was checked against a
+// replaced one, accepted ones included, and every kept sender. It does the
+// same from the first batch whose momentum an earlier build did not write,
+// and the polls check those again. When the
+// confirmed height is below the highest momentum the index names, it
+// leaves the index as it is. The first poll then waits until the node can
+// say whether the chain has that momentum, and takes back everything above
+// the finalized batch if it does not.
 func reconcileIndex(ctx context.Context, x *Index, domainID uint32, start *BatchHead, s Settlement, src Source, timeout time.Duration, logf func(format string, args ...any)) (*uint64, error) {
 	v := x.live()
 	m, ok, err := v.marker()
@@ -741,22 +897,37 @@ func reconcileIndex(ctx context.Context, x *Index, domainID uint32, start *Batch
 			return nil, fmt.Errorf("%w: the index's finalized batch is %s, below the snapshot's batch %d", errIndexDamaged, fs, start.BatchID)
 		}
 	}
-	if !ok {
-		return nil, nil
-	}
 	first := uint64(0)
 	if hasF {
 		first = f + 1
 	}
 
 	var heads []manifestHead
-	if first <= m {
+	if ok && first <= m {
 		heads, err = manifestHeads(v, first, m)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if !hasF && len(heads) == 0 {
+	senders, err := v.sendersRead()
+	if err != nil {
+		return nil, err
+	}
+	// An earlier build wrote no momentum, so nothing tells whether a reorg
+	// has replaced what it checked.
+	for i, mh := range heads {
+		if mh.Height > 0 {
+			continue
+		}
+		id := first + uint64(i)
+		logf("gateway: domain %d: index: an earlier build checked batch %d; it and every indexed batch above it are checked again", domainID, id)
+		if err := x.takeBack(id); err != nil {
+			return nil, fmt.Errorf("gateway: domain %d: index: %w", domainID, err)
+		}
+		heads, senders = heads[:i], momentumRef{}
+		break
+	}
+	if !hasF && len(heads) == 0 && senders.height == 0 {
 		return nil, nil
 	}
 
@@ -769,6 +940,41 @@ func reconcileIndex(ctx context.Context, x *Index, domainID uint32, start *Batch
 		return nil, fmt.Errorf("gateway: domain %d: settlement: %w", domainID, err)
 	}
 	tv := timedView{ctx: ctx, timeout: timeout, view: view}
+
+	x.read = senders
+	for _, mh := range heads {
+		if mh.Height > x.read.height {
+			x.read = momentumRef{height: mh.Height, hash: mh.Momentum}
+		}
+	}
+	behind := x.read.height > h
+	if !behind {
+		k, err := replacedHead(ctx, s, timeout, heads)
+		if err != nil {
+			return nil, fmt.Errorf("gateway: domain %d: settlement: %w", domainID, err)
+		}
+		if k < len(heads) {
+			id := first + uint64(k)
+			logf("gateway: WARN: domain %d: a reorg deeper than confirmationDepth replaced the momentum %s at height %d while the gateway was stopped; batch %d and every indexed batch above it removed", domainID, heads[k].Momentum, heads[k].Height, id)
+			if err := x.takeBack(id); err != nil {
+				return nil, fmt.Errorf("gateway: domain %d: index: %w", domainID, err)
+			}
+			heads = heads[:k]
+		} else if senders.height > 0 {
+			held, err := inChain(ctx, s, timeout, senders)
+			if err != nil {
+				return nil, fmt.Errorf("gateway: domain %d: settlement: %w", domainID, err)
+			}
+			if !held {
+				// No batch rests on it, only senders do.
+				if err := x.takeBack(first + uint64(len(heads))); err != nil {
+					return nil, fmt.Errorf("gateway: domain %d: index: %w", domainID, err)
+				}
+			}
+		}
+		_, _, hash := view.Momentum()
+		x.read = momentumRef{height: h, hash: hash}
+	}
 
 	if hasF {
 		bv, has, err := v.batchAt(f)
@@ -787,6 +993,9 @@ func reconcileIndex(ctx context.Context, x *Index, domainID uint32, start *Batch
 		}
 	}
 
+	if behind {
+		return nil, nil
+	}
 	retractFrom := func(k uint64, reason string) (*uint64, error) {
 		if err := x.retract(k); err != nil {
 			return nil, fmt.Errorf("gateway: domain %d: index: %w", domainID, err)

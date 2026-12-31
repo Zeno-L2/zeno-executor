@@ -144,6 +144,7 @@ func deferredChain(storagePath string, d DomainConfig, s Settlement, src Source,
 		}
 		_ = c.cfg.Final.Close()
 		c.cfg.Final, c.cfg.Start, c.cfg.RuntimeConfig = nc.cfg.Final, nc.cfg.Start, nc.cfg.RuntimeConfig
+		c.read = nc.read
 		c.mu.Lock()
 		c.cfg.Index = nc.cfg.Index
 		c.finalized, c.finalVersion, c.current = nc.finalized, nc.finalVersion, nc.current
@@ -209,6 +210,7 @@ func openChainWith(ctx context.Context, storagePath string, d DomainConfig, s Se
 		RuntimeConfig: cur,
 		Logf:          logf,
 	})
+	c.read = idx.read
 	if bad != nil {
 		c.markInconsistent(*bad, errors.New("the accepted Settlement entry differs from the batch the gateway indexed"))
 	}

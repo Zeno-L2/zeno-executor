@@ -20,7 +20,8 @@ const (
 	evPending   batchEventKind = iota // added above latest
 	evLatest                          // accepted on Settlement
 	evFinalized                       // finalized
-	evRemoved                         // retracted
+	evRemoved                         // retracted while pending
+	evTakenBack                       // retracted after it was accepted
 )
 
 // batchEvent is one batch transition the chain reports. sends holds
@@ -304,7 +305,7 @@ func (s *Server) batchChanged(c *Chain, ev batchEvent) {
 			r.Tag, r.Verified = "latest", true
 		case evFinalized:
 			r.Tag, r.Verified = "finalized", true
-		case evRemoved:
+		case evRemoved, evTakenBack:
 			r.Tag, r.Removed = "pending", true
 		}
 		for _, sub := range recs {
@@ -319,10 +320,10 @@ func (s *Server) batchChanged(c *Chain, ev batchEvent) {
 		switch ev.kind {
 		case evLatest:
 			n.Verified = true
-		case evRemoved:
+		case evRemoved, evTakenBack:
 			n.Removed = true
 		}
-		if ev.kind != evRemoved && n.Count == 0 {
+		if !n.Removed && n.Count == 0 {
 			continue
 		}
 		if result, err := json.Marshal(n); err == nil {
@@ -341,10 +342,11 @@ func (s *Server) batchChanged(c *Chain, ev batchEvent) {
 
 // eventsConcerns reports whether an events subscription is told of a
 // batch event of kind k: every kind but finalized tells pending
-// subscribers, and an accepted batch tells the rest.
+// subscribers, and an accepted batch, also one that is taken back,
+// tells the rest.
 func eventsConcerns(sub *subscription, k batchEventKind) bool {
 	switch k {
-	case evLatest:
+	case evLatest, evTakenBack:
 		return true
 	case evPending, evRemoved:
 		return sub.pending

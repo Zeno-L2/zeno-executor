@@ -147,14 +147,14 @@ func (c *Chain) viewAt(p *poll, h uint64) (SettlementView, error) {
 // is the first in that span whose index is at least e's FirstInputSeq:
 // found by halving the ordinals proven at R-1, an absent one counting
 // as above, then by stepping through R's inputs when the halving ends
-// past the proven ones. r is the height of the momentum R that accepted
-// the batch. Every error is plain.
-func (c *Chain) acceptedInputs(p *poll, id uint64, e *definition.BatchEntry) (start uint64, read ordinalReader, r uint64, err error) {
+// past the proven ones. in is the momentum R that accepted the batch.
+// Every error is plain.
+func (c *Chain) acceptedInputs(p *poll, id uint64, e *definition.BatchEntry) (start uint64, read ordinalReader, in momentumRef, err error) {
 	dom := c.cfg.DomainID
 
 	f := e.SubmittedAtHeight
 	if f == 0 || f >= p.h {
-		return 0, nil, 0, fmt.Errorf("the batch's Settlement entry has submittedAtHeight %d, not between 0 and the confirmed height %d", f, p.h)
+		return 0, nil, momentumRef{}, fmt.Errorf("the batch's Settlement entry has submittedAtHeight %d, not between 0 and the confirmed height %d", f, p.h)
 	}
 
 	accepted := func(x uint64) (SettlementView, bool, error) {
@@ -179,7 +179,7 @@ func (c *Chain) acceptedInputs(p *poll, id uint64, e *definition.BatchEntry) (st
 		}
 		v, ok, err := accepted(x)
 		if err != nil {
-			return 0, nil, 0, err
+			return 0, nil, momentumRef{}, err
 		}
 		if ok {
 			hi, vR = x, v
@@ -192,7 +192,7 @@ func (c *Chain) acceptedInputs(p *poll, id uint64, e *definition.BatchEntry) (st
 		mid := lo + (hi-lo)/2
 		v, ok, err := accepted(mid)
 		if err != nil {
-			return 0, nil, 0, err
+			return 0, nil, momentumRef{}, err
 		}
 		if ok {
 			hi, vR = mid, v
@@ -200,38 +200,38 @@ func (c *Chain) acceptedInputs(p *poll, id uint64, e *definition.BatchEntry) (st
 			lo = mid
 		}
 	}
-	r = hi
+	r := hi
 	_, _, hashR := vR.Momentum()
 
 	vb, err := c.viewAt(p, r-1)
 	if err != nil {
-		return 0, nil, 0, err
+		return 0, nil, momentumRef{}, err
 	}
 	_, _, hashB := vb.Momentum()
 	parent, err := withDeadline(p.ctx, c.readTimeout, func() (types.Hash, error) {
 		return c.cfg.Settlement.ParentHash(r, hashR)
 	})
 	if err != nil {
-		return 0, nil, 0, err
+		return 0, nil, momentumRef{}, err
 	}
 	if parent != hashB {
-		return 0, nil, 0, fmt.Errorf("the momentum %d has parent %s, but the node served %s at height %d", r, parent, hashB, r-1)
+		return 0, nil, momentumRef{}, fmt.Errorf("the momentum %d has parent %s, but the node served %s at height %d", r, parent, hashB, r-1)
 	}
 	if r != p.h {
 		eR, ok, err := vR.BatchEntry(dom, id)
 		if err != nil {
-			return 0, nil, 0, err
+			return 0, nil, momentumRef{}, err
 		}
 		if !ok || entryExpect(id, eR) != entryExpect(id, e) {
-			return 0, nil, 0, fmt.Errorf("batch %d's Settlement entry at height %d differs from the one at the confirmed height %d", id, r, p.h)
+			return 0, nil, momentumRef{}, fmt.Errorf("batch %d's Settlement entry at height %d differs from the one at the confirmed height %d", id, r, p.h)
 		}
 	}
 	cur, err := vb.InputSequenceCursor(dom)
 	if err != nil {
-		return 0, nil, 0, err
+		return 0, nil, momentumRef{}, err
 	}
 	if cur.NextBatchId > id {
-		return 0, nil, 0, fmt.Errorf("the cursor's nextBatchId is %d at height %d, below the momentum %d that accepted batch %d", cur.NextBatchId, r-1, r, id)
+		return 0, nil, momentumRef{}, fmt.Errorf("the cursor's nextBatchId is %d at height %d, below the momentum %d that accepted batch %d", cur.NextBatchId, r-1, r, id)
 	}
 
 	proven := viewOrdinals(vb, dom)
@@ -278,7 +278,7 @@ func (c *Chain) acceptedInputs(p *poll, id uint64, e *definition.BatchEntry) (st
 			mid := lo + (hi-lo)/2
 			a, ok, err := proven(mid)
 			if err != nil {
-				return 0, nil, 0, err
+				return 0, nil, momentumRef{}, err
 			}
 			if !ok || a.gidx >= e.FirstInputSeq {
 				hi = mid
@@ -289,7 +289,7 @@ func (c *Chain) acceptedInputs(p *poll, id uint64, e *definition.BatchEntry) (st
 		for {
 			a, ok, err := read(lo)
 			if err != nil {
-				return 0, nil, 0, err
+				return 0, nil, momentumRef{}, err
 			}
 			if !ok || a.gidx >= e.FirstInputSeq {
 				break
@@ -297,7 +297,7 @@ func (c *Chain) acceptedInputs(p *poll, id uint64, e *definition.BatchEntry) (st
 			lo++
 		}
 	}
-	return lo, read, r, nil
+	return lo, read, momentumRef{height: r, hash: hashR}, nil
 }
 
 // pendingStart returns the ordinal of pending batch id's first input
