@@ -183,13 +183,13 @@ func ReadCursor(l Layout) (Position, bool, error) {
 	}
 	var pos Position
 	if err := json.Unmarshal(data, &pos); err != nil {
-		return Position{}, false, fmt.Errorf("recovery: read cursor: decode %s: %w", filepath.Base(l.Cursor), err)
+		return Position{}, false, fmt.Errorf("recovery: read cursor: decode %s: %w: %w", filepath.Base(l.Cursor), errDamaged, err)
 	}
 	var present struct {
 		PostStateRoot *json.RawMessage `json:"postStateRoot"`
 	}
 	if err := json.Unmarshal(data, &present); err != nil || present.PostStateRoot == nil {
-		return Position{}, false, fmt.Errorf("recovery: read cursor: %s has no postStateRoot field", filepath.Base(l.Cursor))
+		return Position{}, false, fmt.Errorf("recovery: read cursor: %w: %s has no postStateRoot field", errDamaged, filepath.Base(l.Cursor))
 	}
 	return pos, true, nil
 }
@@ -232,12 +232,48 @@ type BatchRecord struct {
 	// not zero, ascending by InputSeq. It is omitted when every fee is
 	// zero.
 	InputFees []InputFee `json:"inputFees,omitempty"`
+	// Checksum is the hash of the record's file with 64 zeros in the
+	// place of this value. Commit sets it, and a read checks and clears
+	// it. A record without one, or with zeros, is from an earlier build.
+	Checksum types.Hash `json:"checksum"`
 }
 
 // InputFee is the fee one input of a batch paid on L1.
 type InputFee struct {
 	InputSeq uint64   `json:"inputSeq"`
 	Fee      *big.Int `json:"fee"`
+}
+
+// withChecksum returns rec with its Checksum set for the file writeJSON
+// makes of it.
+func withChecksum(rec BatchRecord) (BatchRecord, error) {
+	rec.Checksum = types.Hash{}
+	data, err := encodeJSON(rec)
+	if err != nil {
+		return BatchRecord{}, err
+	}
+	rec.Checksum = types.NewHash(data)
+	return rec, nil
+}
+
+// readRecord returns the batch record in the file at path, which it
+// reads as readJSON does, with MaxBatchRecordSize. A file that does not
+// match its checksum is an error wrapping errDamaged. The checksum
+// covers the file's bytes, so fields this build does not know count too.
+func readRecord(path string) (BatchRecord, bool, error) {
+	var rec BatchRecord
+	data, found, err := readJSONFile(path, MaxBatchRecordSize, &rec)
+	if err != nil || !found {
+		return BatchRecord{}, false, err
+	}
+	if sum := rec.Checksum; sum != (types.Hash{}) {
+		zeros := []byte(types.Hash{}.String())
+		if types.NewHash(bytes.Replace(data, []byte(sum.String()), zeros, 1)) != sum {
+			return BatchRecord{}, false, fmt.Errorf("%s: %w: it does not match its checksum", filepath.Base(path), errDamaged)
+		}
+		rec.Checksum = types.Hash{}
+	}
+	return rec, true, nil
 }
 
 func batchPath(l Layout, id uint64) string {
@@ -260,10 +296,10 @@ func parseBatchFile(name string) (uint64, bool) {
 
 // ReadBatchRecord returns the batch record for id. ok is false when no
 // record file exists for id, and when the file's batchId differs from
-// id, which boot's pass over batches/ skips the same way.
+// id, which boot's pass over batches/ skips the same way. A record that
+// does not match its checksum is an error.
 func ReadBatchRecord(l Layout, id uint64) (BatchRecord, bool, error) {
-	var rec BatchRecord
-	found, err := readJSON(batchPath(l, id), MaxBatchRecordSize, &rec)
+	rec, found, err := readRecord(batchPath(l, id))
 	if err != nil {
 		return BatchRecord{}, false, fmt.Errorf("recovery: read batch record %d: %w", id, err)
 	}
@@ -290,7 +326,7 @@ func ReadMomentumWindow(l Layout) ([]MomentumRef, error) {
 		return nil, fmt.Errorf("recovery: read momentum window: %w", err)
 	}
 	if err := checkContiguous(w); err != nil {
-		return nil, fmt.Errorf("recovery: momentum window: %w", err)
+		return nil, fmt.Errorf("recovery: momentum window: %w: %w", errDamaged, err)
 	}
 	return w, nil
 }
@@ -454,9 +490,9 @@ type batchScan struct {
 // It deletes nothing. It collects below only when prunable is true. A
 // file whose name is not a batch id, a directory, and a record whose
 // content names another batch id are left out. It reads each record
-// through readJSON with MaxBatchRecordSize, so a record above
-// MaxBatchRecordSize, a symlink or any other non-regular file fails
-// the pass. A record whose id is at or above next is never
+// through readRecord, so a record above MaxBatchRecordSize, one that
+// does not match its checksum, a symlink or any other non-regular file
+// fails the pass. A record whose id is at or above next is never
 // in above. It also reports the lowest id below next among the records
 // it keeps, which are those it does not list in below, and the lowest
 // id below next among all of them. It records the DAHash of each
@@ -478,8 +514,7 @@ func scanBatches(l Layout, anchor Anchor, haveAnchor, prunable bool, next uint64
 			if !ok || e.IsDir() {
 				continue
 			}
-			var rec BatchRecord
-			found, rerr := readJSON(filepath.Join(l.Batches, e.Name()), MaxBatchRecordSize, &rec)
+			rec, found, rerr := readRecord(filepath.Join(l.Batches, e.Name()))
 			if rerr != nil {
 				return batchScan{}, fmt.Errorf("recovery: read batch record %s: %w", e.Name(), rerr)
 			}
@@ -859,6 +894,13 @@ func Commit(cfg Config, store *state.Store, pos Position, records []BatchRecord,
 		return err
 	}
 	replace := havePrev && len(records) > 0 && records[0].BatchID < prev.NextBatchID
+	summed := make([]BatchRecord, len(records))
+	for i, rec := range records {
+		if summed[i], err = withChecksum(rec); err != nil {
+			return fmt.Errorf("recovery: encode batch record %d: %w", rec.BatchID, err)
+		}
+	}
+	records = summed
 
 	meta, err := json.Marshal(pos)
 	if err != nil {
@@ -1056,24 +1098,36 @@ const maxBundleSize = 1 << 30
 // readJSON decodes the JSON file at path into v. It reads through
 // ReadRegularFile with maxSize, so a symlink, a FIFO, any other file
 // that is not regular, or a file above maxSize is an error. It
-// returns false and no error when the file does not exist.
+// returns false and no error when the file does not exist. A file that
+// does not decode is an error wrapping errDamaged.
 func readJSON(path string, maxSize int64, v any) (bool, error) {
+	_, found, err := readJSONFile(path, maxSize, v)
+	return found, err
+}
+
+// readJSONFile is readJSON that also returns the file's bytes.
+func readJSONFile(path string, maxSize int64, v any) ([]byte, bool, error) {
 	data, err := ReadRegularFile(path, maxSize)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if err := json.Unmarshal(data, v); err != nil {
-		return false, fmt.Errorf("decode %s: %w", filepath.Base(path), err)
+		return nil, false, fmt.Errorf("decode %s: %w: %w", filepath.Base(path), errDamaged, err)
 	}
-	return true, nil
+	return data, true, nil
 }
+
+// errDamaged is wrapped by the error of a file of the domain directory
+// that was read and does not hold what this package wrote. Boot adds
+// the re-sync remedy to it.
+var errDamaged = errors.New("the file is damaged")
 
 // MaxBatchRecordSize bounds a batch record file read through
 // ReadBatchRecord or by boot's pass over batches/. A record is indented
-// JSON under 10 KiB: its fields, three hex hashes, the base64 of a
+// JSON under 10 KiB: its fields, four hex hashes, the base64 of a
 // commitment of at most about 1.8 KB and at most 64 input fees. 64 KiB
 // is far above that.
 const MaxBatchRecordSize = 64 << 10
@@ -1144,12 +1198,15 @@ func readAtMost(r io.Reader, name string, size, maxSize int64) ([]byte, error) {
 }
 
 func writeJSON(path string, v any, perm os.FileMode) error {
-	data, err := json.MarshalIndent(v, "", "  ")
+	data, err := encodeJSON(v)
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(path, data, perm)
 }
+
+// encodeJSON returns the bytes writeJSON writes for v.
+func encodeJSON(v any) ([]byte, error) { return json.MarshalIndent(v, "", "  ") }
 
 // writeFileAtomic writes data to a temporary file in path's directory, syncs and closes it, then
 // renames it over path and syncs the containing directory, so the rename itself is durable and

@@ -312,6 +312,9 @@ func Boot(cfg Config) (Ready, error) {
 		if rdy.Store != nil {
 			rdy.Store.Close()
 		}
+		if errors.Is(err, errDamaged) {
+			err = fmt.Errorf("%w: "+resyncRemedy, err, cfg.Layout.Root)
+		}
 		return Ready{}, asHalt(err)
 	}
 	enter("READY")
@@ -361,7 +364,7 @@ func boot(cfg Config) (Ready, error) {
 		rdy = Ready{Store: store, Fresh: true}
 	} else {
 		if err := validatePosition(pos); err != nil {
-			return rdy, halted("cursor is malformed: %v", err)
+			return rdy, halted("cursor is malformed: %v: "+resyncRemedy, err, cfg.Layout.Root)
 		}
 		if err := PruneAbove(cfg.Layout, pos, cfg.progress(pos.LastInputSeq)); err != nil {
 			return rdy, err
@@ -530,8 +533,16 @@ func finishRecut(cfg Config, j recutJournal) error {
 		return nil
 	}
 	log.Printf("recovery: domain %d: finishing the commit recut.json records", cfg.DomainID)
-	for _, rec := range j.Records {
-		if err := writeJSON(batchPath(cfg.Layout, rec.BatchID), rec, readFileMode); err != nil {
+	// Each record is written as the file holds it, with fields this build
+	// does not know, which its checksum covers.
+	var raw struct {
+		Records []json.RawMessage `json:"records"`
+	}
+	if _, err := readJSON(cfg.Layout.Recut, maxRecutSize, &raw); err != nil {
+		return err
+	}
+	for i, rec := range j.Records {
+		if err := writeJSON(batchPath(cfg.Layout, rec.BatchID), raw.Records[i], readFileMode); err != nil {
 			return fmt.Errorf("recovery: write batch record %d: %w", rec.BatchID, err)
 		}
 	}
@@ -587,7 +598,8 @@ func loadSnapshot(cfg Config, pos Position) (*state.Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("recovery: %w", err)
 	}
-	var wrongTag, wrongRoot, unloadable int
+	var wrongTag, wrongRoot int
+	var unloadable error
 	found := 0
 	for _, info := range infos {
 		if info.Header.InputSeq != pos.LastInputSeq {
@@ -600,7 +612,7 @@ func loadSnapshot(cfg Config, pos Position) (*state.Store, error) {
 		}
 		store, _, err := state.OpenSnapshotHeader(cfg.Layout.Snapshots, info.Name, cfg.STFSpecHash, cfg.progress(info.Header.InputSeq))
 		if err != nil {
-			unloadable++
+			unloadable = err
 			continue
 		}
 		root, err := store.Root()
@@ -614,11 +626,22 @@ func loadSnapshot(cfg Config, pos Position) (*state.Store, error) {
 	case found == 0:
 		return nil, halted("no snapshot at input sequence %d: the cursor's durable state image is missing", pos.LastInputSeq)
 	case wrongRoot > 0:
-		return nil, halted("snapshot at input sequence %d is rooted differently from the cursor's postStateRoot %s", pos.LastInputSeq, pos.PostStateRoot)
-	case wrongTag > 0 && unloadable == 0:
+		return nil, halted("snapshot at input sequence %d is rooted differently from the cursor's postStateRoot %s: "+resyncRemedy, pos.LastInputSeq, pos.PostStateRoot, cfg.Layout.Root)
+	case wrongTag > 0 && unloadable == nil:
 		return nil, halted("snapshot at input sequence %d is tagged for another stfSpecHash than %s", pos.LastInputSeq, cfg.STFSpecHash)
 	}
-	return nil, halted("snapshot at input sequence %d could not be loaded", pos.LastInputSeq)
+	return nil, haltUnloadable(cfg.Layout, pos, unloadable)
+}
+
+// haltUnloadable is the halt over pos's snapshot, which failed to load
+// with err. It names the re-sync remedy unless the file system failed to
+// read the file, which may then be sound.
+func haltUnloadable(l Layout, pos Position, err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return halted("snapshot at input sequence %d could not be loaded: %v", pos.LastInputSeq, err)
+	}
+	return halted("snapshot at input sequence %d could not be loaded: %v: "+resyncRemedy, pos.LastInputSeq, err, l.Root)
 }
 
 // withSourceRetry runs fn up to policy.SourceAttempts times, SourceInterval apart. An error
@@ -771,8 +794,11 @@ func verifyAgainstRecord(cfg Config, anchor Anchor, rec *BatchRecord) error {
 	if errors.Is(err, ErrBundleRead) {
 		return fmt.Errorf("recovery: bundle of batch %d covering finalized input %d: %w", rec.BatchID, anchor.LastInputSeq, err)
 	}
-	if err != nil {
+	if errors.Is(err, ErrBundleMissing) {
 		return halted("bundle of batch %d covering finalized input %d: %v", rec.BatchID, anchor.LastInputSeq, err)
+	}
+	if err != nil {
+		return halted("bundle of batch %d covering finalized input %d: %v: "+resyncRemedy, rec.BatchID, anchor.LastInputSeq, err, cfg.Layout.Root)
 	}
 	widest := codec.WidestRuntimeConfig()
 	inputs, err := codec.DecodeBundle(bundle, widest)
