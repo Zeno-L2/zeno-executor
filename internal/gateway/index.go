@@ -10,9 +10,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	lerrors "github.com/syndtr/goleveldb/leveldb/errors"
 	"github.com/syndtr/goleveldb/leveldb/iterator"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
@@ -104,16 +106,28 @@ func ikey(prefix string, parts ...[]byte) []byte {
 // Index is one domain's on-disk index. Poll is its only writer; views
 // of it are safe from any goroutine.
 type Index struct {
-	db      *leveldb.DB
+	dir     string
 	senders SenderSource
+
+	// mu is held for reading by every view and for writing while repair
+	// replaces db.
+	mu sync.RWMutex
+	db *indexDB
+	// shut is set while db is closed because repair could not open it
+	// again.
+	shut bool
+	// condemned is set once condemn has marked the index. Only Poll's
+	// goroutine uses it.
+	condemned bool
+
 	// timeout bounds each sender read; openIndex sets readTimeout.
 	timeout time.Duration
 }
 
-// errIndexDamaged marks an index the gateway cannot use: it cannot be
-// opened, a value does not decode, or its markers or manifests
-// disagree with each other or with the snapshot. OpenChain discards
-// the domain's cache on it.
+// errIndexDamaged marks an index the gateway cannot use: LevelDB finds
+// its files corrupted, a value does not decode, or its markers or
+// manifests disagree with each other or with the snapshot. OpenChain
+// discards the domain's cache on it.
 var errIndexDamaged = errors.New("the index is damaged")
 
 // errIndexConflict reports a batch that differs from the one the
@@ -134,15 +148,29 @@ func openIndex(storagePath string, domainID uint32, senders SenderSource) (*Inde
 	if err := secureLeaf(p.index, euid()); err != nil {
 		return nil, fmt.Errorf("gateway: domain %d: %w", domainID, err)
 	}
-	db, err := leveldb.OpenFile(p.index, nil)
-	if err != nil {
+	if err := probe(p.index); err != nil {
+		return nil, diskErr(storagePath, domainID, fmt.Errorf("the index's disk takes no write: %w", err))
+	}
+	db, err := openIndexDB(p.index)
+	if lerrors.IsCorrupted(err) {
 		return nil, fmt.Errorf("%w: the index cannot be opened: %v", errIndexDamaged, err)
 	}
-	return &Index{db: db, senders: senders, timeout: readTimeout}, nil
+	if err != nil {
+		return nil, diskErr(storagePath, domainID, fmt.Errorf("the index cannot be opened: %w", err))
+	}
+	return &Index{dir: p.index, db: db, senders: senders, timeout: readTimeout}, nil
 }
 
+// errIndexShut reports a read of an index that repair could not open again.
+var errIndexShut = errors.New("the index is shut")
+
 // Close closes the index.
-func (x *Index) Close() error { return x.db.Close() }
+func (x *Index) Close() error {
+	if x.shut {
+		return nil
+	}
+	return x.db.Close()
+}
 
 // kv is the read side that *leveldb.DB and *leveldb.Snapshot share.
 type kv interface {
@@ -156,16 +184,23 @@ type kv interface {
 type indexView struct {
 	r    kv
 	snap *leveldb.Snapshot // nil for the live view
+	x    *Index            // whose mu the view holds; nil for the live view
 }
 
 // view returns a read of the index as it stands now; later writes do
 // not change it. The caller must call Release.
 func (x *Index) view() (*indexView, error) {
+	x.mu.RLock()
+	if x.shut {
+		x.mu.RUnlock()
+		return nil, errIndexShut
+	}
 	s, err := x.db.GetSnapshot()
 	if err != nil {
+		x.mu.RUnlock()
 		return nil, err
 	}
-	return &indexView{r: s, snap: s}, nil
+	return &indexView{r: s, snap: s, x: x}, nil
 }
 
 // live returns a view of the live database. Only Poll's goroutine
@@ -174,8 +209,10 @@ func (x *Index) live() *indexView { return &indexView{r: x.db} }
 
 // Release releases the view's snapshot, when it has one.
 func (v *indexView) Release() {
-	if v.snap != nil {
+	if v.x != nil {
 		v.snap.Release()
+		v.x.mu.RUnlock()
+		v.x = nil
 	}
 }
 
@@ -186,13 +223,22 @@ func (v *indexView) get(key []byte) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, false, readErr(key, err)
 	}
 	return b, true, nil
 }
 
 func damaged(key []byte, err error) error {
 	return fmt.Errorf("%w: key %q: %v", errIndexDamaged, key, err)
+}
+
+// readErr is the error err of a read at key. A block that LevelDB finds
+// corrupted is damage.
+func readErr(key []byte, err error) error {
+	if lerrors.IsCorrupted(err) {
+		return damaged(key, err)
+	}
+	return err
 }
 
 // getJSON decodes the JSON value of key into out.
@@ -336,13 +382,13 @@ func (v *indexView) scanDesc(prefix []byte, lo, hi uint64, before []byte, max in
 			return nil, visited, err
 		}
 		if !more {
-			return nil, visited, it.Error()
+			return nil, visited, readErr(prefix, it.Error())
 		}
 		if visited == max {
-			return suffix, visited, it.Error()
+			return suffix, visited, readErr(prefix, it.Error())
 		}
 	}
-	return nil, visited, it.Error()
+	return nil, visited, readErr(prefix, it.Error())
 }
 
 // indexBatch is one checked batch as the index stores it.
@@ -450,7 +496,7 @@ func (x *Index) write(ctx context.Context, v *indexView, b indexBatch, accepted 
 		}
 		has, err := v.r.Has(k, nil)
 		if err != nil || has {
-			return err
+			return readErr(k, err)
 		}
 		put(k, val)
 		wrote[string(k)] = true
@@ -845,7 +891,7 @@ func manifestHeads(v *indexView, first, last uint64) ([]manifestHead, error) {
 		next++
 	}
 	if err := it.Error(); err != nil {
-		return nil, err
+		return nil, readErr(prefix, err)
 	}
 	if next != last+1 {
 		return nil, fmt.Errorf("%w: batch %d has no manifest", errIndexDamaged, next)

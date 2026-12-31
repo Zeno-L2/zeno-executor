@@ -15,6 +15,7 @@ import (
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
+	"github.com/Zeno-L2/zeno-executor/internal/settlement"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
 )
 
@@ -166,6 +167,17 @@ func openChainWith(ctx context.Context, storagePath string, d DomainConfig, s Se
 	idx, err := openIndex(storagePath, d.DomainID, senders)
 	if err == nil {
 		bad, err = reconcileIndex(ctx, idx, d.DomainID, start, s, src, readTimeout, logf)
+		if diskFailed(err) {
+			err = diskErr(storagePath, d.DomainID, err)
+		}
+	}
+	if err == nil && idx.marked() {
+		// A domain that cannot be rebuilt still serves what its index holds.
+		if aerr := requireArchive(ctx, s, d.DomainID, readTimeout); errors.Is(aerr, settlement.ErrStateNotRetained) {
+			logf("gateway: WARN: domain %d: the index is damaged; the domain goes on over it, because a rebuild needs a znnd node that keeps every state-tree version (StateTreeArchive = true)", d.DomainID)
+		} else {
+			err = fmt.Errorf("%w: a poll of an earlier run met it", errIndexDamaged)
+		}
 	}
 	if errors.Is(err, errIndexDamaged) {
 		if idx != nil {
@@ -307,6 +319,9 @@ func (c *Chain) Close() error {
 	return errors.Join(idxErr, finalErr)
 }
 
+// openSnapshot is state.OpenSnapshot. Tests set it to fail a read.
+var openSnapshot = state.OpenSnapshot
+
 // openFinal opens the finalized state for domainID and returns the
 // batch it holds, nil at genesis. Each Settlement read it makes
 // fails after timeout or when ctx ends. rec is the record OpenChain
@@ -355,6 +370,9 @@ func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settl
 	if errors.Is(err, state.ErrSnapshotFormat) {
 		return discard(err.Error())
 	}
+	if diskFailed(err) {
+		return nil, nil, diskErr(storagePath, domainID, err)
+	}
 	if err != nil {
 		return discard(fmt.Sprintf("the snapshot directory cannot be read: %v", err))
 	}
@@ -390,7 +408,10 @@ func openFinal(ctx context.Context, storagePath string, domainID uint32, s Settl
 	if err := guardCache(cacheRoot); err != nil {
 		return nil, nil, fmt.Errorf("gateway: domain %d: %w", domainID, err)
 	}
-	store, err := state.OpenSnapshot(p.snapshots, info.Name, rec.StfSpecHash)
+	store, err := openSnapshot(p.snapshots, info.Name, rec.StfSpecHash)
+	if diskFailed(err) {
+		return nil, nil, diskErr(storagePath, domainID, err)
+	}
 	if err != nil {
 		return discard(err.Error())
 	}
