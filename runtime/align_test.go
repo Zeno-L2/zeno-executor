@@ -268,7 +268,7 @@ func TestAlignedBatchMismatchHalts(t *testing.T) {
 	if !errors.Is(err, recovery.ErrHalted) {
 		t.Fatalf("Run = %v, want ErrHalted", err)
 	}
-	for _, want := range []string{"batch 2", "postStateRoot", layoutOf(t, cfg).Root} {
+	for _, want := range []string{"batch 2", "postStateRoot", "networkName", layoutOf(t, cfg).Root} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Run = %v, want it to name %q", err, want)
 		}

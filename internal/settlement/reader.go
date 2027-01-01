@@ -33,7 +33,7 @@ func NewReader(c *znnd.Client) *Reader {
 // it no longer holds the state version at that height: its state tree
 // is pruned. Replaying Settlement's history needs a node that keeps
 // every version.
-var ErrStateNotRetained = errors.New("the node no longer holds that state version; the gateway needs a znnd node that keeps every state-tree version (StateTreeArchive = true)")
+var ErrStateNotRetained = errors.New("the node no longer holds that state version; reading it needs a znnd node that keeps every state-tree version (StateTreeArchive = true)")
 
 // ErrNoStateRoot marks a momentum before the StateRootSpork: its
 // header carries no state root, so no Settlement state can be proven
