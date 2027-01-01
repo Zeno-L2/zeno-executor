@@ -26,7 +26,7 @@ A devnet executor is built with `go build -tags devnet -o <dir>/ ./cmd/...`, so 
 | `workerBinaries` | object | Required, non-empty; maps a runtimeKind ordinal as a decimal string (`"0"` WASM, `"1"` EVM) to the absolute path of the worker binary for domains of that kind; each must be an executable regular file. Before each start the supervisor reads the domain's runtimeKind from its record; a kind with no entry stops that domain in CONFIG_ERROR, and its last exit names the kind. |
 | `workers` | array | Required, non-empty; one entry per domain. |
 | `workers[].domainId` | integer | Unique within the file; also sets the worker's uid (`10000 + domainId`) when uids are separated. |
-| `workers[].stfSpecHash` | 32-byte hex hash | Required. |
+| `workers[].stfSpecHash` | 32-byte hex hash | Required. It tags the snapshots in the domain directory. The executor does not compare it with the `stfSpecHash` of the domain record, which Settlement derives anew when the domain's runtimeConfig changes. Keep this value then. With another one, a domain that has a snapshot halts at its next boot, until you set the old one back and restart the executor. A boot that rolls back under `-rollback-reorg` does not halt on it: it deletes every snapshot and batch record and rebuilds the domain from batch 0. |
 | `workers[].memoryLimit` | integer, bytes | Required, positive; sets the worker's `GOMEMLIMIT` (90% of this value) and, where enforced, its cgroup `memory.max`. |
 | `workers[].cpuLimit` | number, CPUs | Required, 0.01 to 1024; sets the worker's cgroup `cpu.max` where enforced. |
 

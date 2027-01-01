@@ -33,7 +33,7 @@ Three kinds of existing data directory halt the domain on their first boot under
 - A directory with batch records but no stored commitments, from a build that did not submit batches yet.
 - A directory whose snapshot is tagged for another `stfSpecHash` than the configured one.
 
-The remedy in each case: stop the executor, remove that domain's directory and re-sync. Any other directory is read as it is, so keep it on an upgrade.
+The remedy in each case: stop the executor, remove that domain's directory and re-sync. If only the configured `stfSpecHash` was changed, set it back and restart the executor instead. Any other directory is read as it is, so keep it on an upgrade.
 
 While a worker rebuilds batches below Settlement's `nextBatchId`, it closes each one exactly at the accepted entry's input range and checks it against that entry: the protocol version, the input range, the four roots, the data-availability hash and mode, the asset flow summary, the fee total and the proof data. A re-sync from an empty domain directory therefore reproduces the accepted batches and continues past them. While it rebuilds, the worker reads ahead only to the end of the batch it is rebuilding, so it commits after every accepted batch that ends at the domain's last input in its momentum. A history this executor built therefore commits during a re-sync as often as it did when it was first built.
 
