@@ -46,7 +46,7 @@ type enforcer interface {
 	CheckPids(workers int) error
 }
 
-// simTiming holds the waits a pool uses; tests shorten them.
+// simTiming holds the waits a pool uses; tests change them.
 type simTiming struct {
 	queueWait, restartBase time.Duration
 }
