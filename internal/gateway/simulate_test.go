@@ -195,8 +195,8 @@ func startSimsWith(t *testing.T, srv *Server, bin string, cfg SimulationConfig, 
 	for id := range srv.chains {
 		srv.simBinary[id] = bin
 	}
-	// A simulator can take longer to start than the second a request
-	// waits for one: macOS checks a new binary at its first start.
+	// On a busy machine a simulator can take longer to start than the
+	// second a request waits for one.
 	srv.simTiming.queueWait = 10 * time.Second
 	if adjust != nil {
 		adjust(srv)
@@ -1069,6 +1069,8 @@ func TestSimulateCaps(t *testing.T) {
 	})
 	t.Run("hanging node", func(t *testing.T) {
 		r, rec := setup(t, SimulationConfig{MaxConcurrent: 1, TimeoutMs: 1000}, nil)
+		// The simulator's start is not part of the time below.
+		simulateOK(t, r.srv, simCallJSON("", 1000), "")
 		r.set.capsHang = make(chan struct{})
 		t.Cleanup(func() { close(r.set.capsHang) })
 		start := time.Now()

@@ -215,7 +215,7 @@ type Server struct {
 	sim SimulationConfig
 	// simBinary maps a domain id to its workerBinary.
 	simBinary map[uint32]string
-	// simTiming holds the pools' waits; tests shorten them.
+	// simTiming holds the pools' waits; tests change them.
 	simTiming simTiming
 	// simCapsSem holds one slot per simulation caps read running.
 	simCapsSem chan struct{}
