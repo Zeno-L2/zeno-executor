@@ -257,6 +257,47 @@ func TestDeferredBootServing(t *testing.T) {
 	})
 }
 
+// A client that subscribes to heads and reads the head while the boot
+// waits for the node sees an empty one. It is told what the boot then
+// loads, also when no batch has moved since.
+func TestDeferredBootHeadNote(t *testing.T) {
+	exec, cs := buildA(t)
+	storage := t.TempDir()
+	s := newFakeSettlement()
+	s.height = 30
+	acceptFinal(s, cs, 4)
+	a, _ := openTestChain(t, storage, exec, s)
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	requireTags(t, a.Head(), 4, 4, 4, StatusOK)
+	closeChain(t, a)
+
+	setRecordErr(s, errors.New("record boom"))
+	c, _ := openTestChain(t, storage, exec, s)
+	srv, _, _ := newTestServer(t, nil, c)
+	_, addr := serveHTTP(t, srv, nil)
+	ws := newWSClient(t, addr)
+	id := ws.subscribeOK(`["heads",1]`)
+	requireTags(t, c.Head(), -1, -1, -1, StatusSyncing)
+
+	if err := c.Poll(context.Background()); err == nil {
+		t.Fatal("Poll = nil, want the boot's error")
+	}
+	ws.none(100 * time.Millisecond)
+
+	setRecordErr(s, nil)
+	if err := c.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	requireTags(t, c.Head(), 4, 4, 4, StatusOK)
+	requireHeadNote(t, ws, srv, id)
+	if err := c.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	ws.none(100 * time.Millisecond)
+}
+
 func TestRefusedConfigIsolatesDomain(t *testing.T) {
 	dir, _ := buildA(t)
 	sBad := newFakeSettlement()

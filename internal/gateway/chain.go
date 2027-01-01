@@ -673,14 +673,8 @@ func (p *poll) block(reason string) {
 // also refreshes the cached domain record; a failed record read
 // returns after the poll publishes its status, like a snapshot error.
 func (c *Chain) Poll(ctx context.Context) error {
-	if c.boot != nil {
-		if err := c.boot(ctx); err != nil {
-			return err
-		}
-	}
-	if c.inconsistent() {
-		return nil
-	}
+	// The head a boot loads moves it too: a subscriber can have read the
+	// empty one before.
 	before := c.Head()
 	defer func() {
 		if s := c.notify.Load(); s != nil {
@@ -689,6 +683,14 @@ func (c *Chain) Poll(ctx context.Context) error {
 			}
 		}
 	}()
+	if c.boot != nil {
+		if err := c.boot(ctx); err != nil {
+			return err
+		}
+	}
+	if c.inconsistent() {
+		return nil
+	}
 	id := c.cfg.DomainID
 	h, err := withDeadline(ctx, c.readTimeout, c.cfg.Settlement.ConfirmedHeight)
 	if err != nil {
